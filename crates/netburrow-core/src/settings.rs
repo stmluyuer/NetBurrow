@@ -71,7 +71,7 @@ pub struct Settings {
     pub minimize_on_close: bool,
     #[serde(default = "enabled_by_default")]
     pub notifications_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "enabled_by_default")]
     pub auto_check_updates: bool,
     #[serde(default)]
     pub auto_crash_capture: bool,
@@ -101,7 +101,7 @@ impl Default for Settings {
             display_name: String::new(),
             minimize_on_close: false,
             notifications_enabled: true,
-            auto_check_updates: false,
+            auto_check_updates: true,
             auto_crash_capture: false,
             crash_capture_consent: false,
             window_placement: None,

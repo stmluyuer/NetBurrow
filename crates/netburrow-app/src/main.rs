@@ -16,6 +16,10 @@ mod preview;
 mod diagnostics_bundle;
 mod crash_capture;
 mod update_check;
+#[cfg(windows)]
+mod update_package;
+#[cfg(windows)]
+mod update_transport;
 mod theme;
 mod art;
 mod widgets;
@@ -33,6 +37,8 @@ use theme::*;
 const WINDOW_TITLE: &str = "NetBurrow";
 
 fn main() {
+    #[cfg(windows)]
+    velopack::VelopackApp::build().set_auto_apply_on_startup(false).run();
     let smoke_test = std::env::args().any(|argument| argument == "--smoke-test");
     if !smoke_test {
         if let Ok(settings) = netburrow_core::load_settings() {
@@ -89,6 +95,8 @@ struct NetBurrowApp {
     startup_enabled: bool,
     update_check: update_check::UpdateCheck,
     update_check_at: Option<Instant>,
+    #[cfg(windows)]
+    installing_update: Option<update_package::PreparedUpdate>,
     client: Option<Client>,
     last_snapshot: Snapshot,
     notice: Option<String>,
@@ -154,6 +162,8 @@ impl NetBurrowApp {
         let quit_requested = Arc::new(AtomicBool::new(false));
         let update_check_at = (!smoke_test && !cfg!(test) && settings.auto_check_updates)
             .then(|| Instant::now() + Duration::from_millis(500));
+        let mut update_check = update_check::UpdateCheck::default();
+        if !smoke_test && !cfg!(test) { update_check.restore(); }
         let mut app = Self {
             instance,
             saved_settings: settings.clone(),
@@ -162,8 +172,10 @@ impl NetBurrowApp {
             preflight: None,
             preflight_report: None,
             startup_enabled: false,
-            update_check: update_check::UpdateCheck::default(),
+            update_check,
             update_check_at,
+            #[cfg(windows)]
+            installing_update: None,
             client: None,
             last_snapshot: Snapshot::default(),
             notice: font_notice,
@@ -232,11 +244,12 @@ impl NetBurrowApp {
     }
 
     fn start(&mut self) {
+        if self.update_check.activity == update_check::Activity::Preparing { return; }
         self.begin_preflight(true);
     }
 
     fn activate_checked(&mut self) {
-        if self.client.is_some() {
+        if self.client.is_some() || self.update_check.activity == update_check::Activity::Preparing {
             return;
         }
         if let Err(error) = self.settings.validate() {
@@ -396,11 +409,31 @@ impl eframe::App for NetBurrowApp {
         self.poll_core();
         self.poll_diagnostic_bundle();
         self.poll_crash_capture(context);
-        if self.update_check_at.is_some_and(|at| Instant::now() >= at) {
+        if self.update_check_at.is_some_and(|at| Instant::now() >= at) && !self.update_check.is_busy() {
             self.update_check_at = None;
             self.update_check.begin();
         }
         self.update_check.poll();
+        #[cfg(windows)]
+        if let Some(prepared) = self.update_check.take_prepared() {
+            let result = (|| {
+                update_package::ensure_game_exited()?;
+                self.stop();
+                update_package::ensure_game_exited()?;
+                if let Some(placement) = window_state::capture() {
+                    netburrow_core::save_window_placement(placement)?;
+                }
+                prepared.launch()
+            })();
+            match result {
+                Ok(()) => {
+                    self.installing_update = Some(prepared);
+                    self.quit_requested.store(true, Ordering::Release);
+                    context.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(error) => self.update_check.action_error = Some(error),
+            }
+        }
         self.preview_tick(context);
 
         if self

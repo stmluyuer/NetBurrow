@@ -693,14 +693,13 @@ impl NetBurrowApp {
                     Ok(()) => {
                         self.settings.auto_check_updates = auto_check;
                         self.saved_settings.auto_check_updates = auto_check;
-                        self.update_check_at = None;
-                        if auto_check { self.update_check.begin(); }
+                        self.update_check_at = auto_check.then(Instant::now);
                     }
                     Err(error) => self.notice = Some(error),
                 }
             }
             ui.horizontal(|ui| {
-                let idle = !self.update_check.is_checking() && live;
+                let idle = !self.update_check.is_busy() && live;
                 if ui
                     .add_enabled_ui(idle, |ui| {
                         widgets::button(ui, widgets::Kind::Secondary, None, netburrow_core::text!("检查更新", "Check for updates"), Vec2::new(0.0, 30.0))
@@ -716,6 +715,8 @@ impl NetBurrowApp {
                     ui.label(RichText::new(netburrow_core::text!("正在检查…", "Checking…")).size(13.0).color(pal().muted));
                 }
             });
+            let mut download_clicked = false;
+            let mut install_clicked = false;
             if let Some(result) = &self.update_check.result {
                 ui.add_space(6.0);
                 match result {
@@ -728,16 +729,43 @@ impl NetBurrowApp {
                         widgets::check_row(ui, check, &text, "");
                         if checked.comparison == std::cmp::Ordering::Greater {
                             ui.horizontal(|ui| {
-                                ui.hyperlink_to(netburrow_core::text!("下载新版 ↗", "Download update ↗"), checked.release.download_url());
+                                if self.update_check.downloaded {
+                                    install_clicked = ui.add_enabled_ui(live && !self.update_check.is_busy(), |ui| {
+                                        widgets::button(ui, widgets::Kind::Primary, None, netburrow_core::text!("重启并更新", "Restart and update"), Vec2::new(0.0, 32.0))
+                                    }).inner.clicked();
+                                } else {
+                                    download_clicked = ui.add_enabled_ui(live && !self.update_check.is_busy(), |ui| {
+                                        widgets::button(ui, widgets::Kind::Primary, None, netburrow_core::text!("下载更新", "Download update"), Vec2::new(0.0, 32.0))
+                                    }).inner.clicked();
+                                }
+                                ui.hyperlink_to(netburrow_core::text!("手动下载 ↗", "Manual download ↗"), checked.release.download_url());
                                 ui.hyperlink_to(netburrow_core::text!("发行说明 ↗", "Release notes ↗"), checked.release.page_url());
                             });
                             egui::ScrollArea::vertical().id_salt("update-notes").max_height(140.0).show(ui, |ui| {
                                 ui.add(egui::Label::new(&checked.release.notes).wrap());
                             });
-                            ui.add(egui::Label::new(RichText::new(netburrow_core::text!("退出游戏和 NetBurrow，将完整 ZIP 解压到新文件夹后启动。现有设置会保留。", "Close the game and NetBurrow, extract the full ZIP into a new folder, then launch it. Your settings are kept.")).small().color(pal().muted)).wrap());
+                            ui.add(egui::Label::new(RichText::new(netburrow_core::text!("下载后可稍后更新。安装前请完全退出游戏；工具会结束连接、保留设置并重新启动。", "You can update later after downloading. Fully exit the game before installing; the app will disconnect, preserve settings, and restart.")).small().color(pal().muted)).wrap());
                         }
                     }
                     Err(error) => widgets::check_row(ui, widgets::Check::Fail, netburrow_core::text!("无法检查更新", "Could not check for updates"), error),
+                }
+            }
+            if self.update_check.activity == update_check::Activity::Downloading {
+                ui.add(egui::ProgressBar::new(self.update_check.percent as f32 / 100.0).show_percentage());
+            } else if self.update_check.activity == update_check::Activity::Preparing || self.update_check.activity == update_check::Activity::Restoring {
+                ui.horizontal(|ui| { ui.spinner(); ui.label(netburrow_core::text!("正在校验更新包…", "Verifying update package…")); });
+            } else if self.update_check.downloaded {
+                ui.small(netburrow_core::text!("更新已下载，可重启安装。", "Update downloaded and ready to install."));
+            }
+            if let Some(error) = &self.update_check.action_error {
+                widgets::check_row(ui, widgets::Check::Fail, netburrow_core::text!("更新未完成", "Update not completed"), error);
+            }
+            if download_clicked { self.update_check.download(); }
+            if install_clicked {
+                #[cfg(windows)]
+                match update_package::ensure_game_exited() {
+                    Ok(()) => self.update_check.prepare_install(),
+                    Err(error) => self.update_check.action_error = Some(error),
                 }
             }
         });

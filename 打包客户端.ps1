@@ -6,7 +6,9 @@ param(
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')]
     [string]$Version,
     [ValidateNotNullOrEmpty()]
-    [string]$ReleaseNotesPath
+    [string]$ReleaseNotesPath,
+    [ValidateNotNullOrEmpty()]
+    [string]$SigningKeyPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +27,7 @@ try {
     $packageArgs = @{ ClientOnly = $true; KeepVersion = $KeepVersion }
     if ($Version) { $packageArgs.Version = $Version }
     if ($PSBoundParameters.ContainsKey('ReleaseNotesPath')) { $packageArgs.ReleaseNotesPath = $ReleaseNotesPath }
+    if ($PSBoundParameters.ContainsKey('SigningKeyPath')) { $packageArgs.SigningKeyPath = $SigningKeyPath }
     & $packageScript @packageArgs
     Write-Host ''
     Write-Host '打包成功！文件路径见上方“已生成”，产物目录：' -ForegroundColor Green

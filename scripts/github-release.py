@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import time
 import tomllib
@@ -17,6 +18,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 import zipfile
+import xml.etree.ElementTree as ET
 
 
 def request_bytes(request):
@@ -60,16 +62,26 @@ def validate_version(version):
         raise ValueError(f"Invalid release version: {version}")
 
 
-def validate_assets(version, files):
+def validate_assets(version, files, *, legacy=False):
     validate_version(version)
     expected = {"latest.json", f"NetBurrow-{version}-win-x64.zip"}
+    if not legacy:
+        expected |= {"releases.win.json", "releases.win.json.sig", f"NetBurrow-{version}-full.nupkg"}
     if set(files) != expected:
         raise ValueError(f"Expected exactly {sorted(expected)}, received {sorted(files)}")
+    for path in files.values():
+        if not path.is_file():
+            raise ValueError(f"Missing release asset: {path.name}")
     metadata = files["latest.json"].read_bytes()
     manifest = json.loads(metadata.decode("utf-8-sig"))
-    if (len(metadata) > 65536 or manifest["version"] != version
-            or not manifest["notes"].strip() or len(manifest["notes"]) > 12000):
+    if (len(metadata) > 65536 or not isinstance(manifest, dict)
+            or manifest.get("version") != version or not isinstance(manifest.get("notes"), str)
+            or not manifest["notes"].strip() or len(manifest["notes"]) > 12000
+            or (not legacy and set(manifest) != {"version", "notes"})):
         raise ValueError("Invalid update manifest")
+    if not legacy:
+        validate_signed_bundle(version, files)
+        return
     with zipfile.ZipFile(files[f"NetBurrow-{version}-win-x64.zip"]) as archive:
         # Older packages also contained license/readme files; keep them intact.
         names = {Path(name.replace("\\", "/")).name for name in archive.namelist()}
@@ -78,6 +90,66 @@ def validate_assets(version, files):
         damaged = archive.testzip()
         if damaged:
             raise ValueError(f"Corrupt ZIP entry: {damaged}")
+
+
+def validate_signed_bundle(version, files):
+    feed_path = files["releases.win.json"]
+    signature_path = files["releases.win.json.sig"]
+    if not 0 < feed_path.stat().st_size <= 1024 * 1024 or signature_path.stat().st_size != 64:
+        raise ValueError("Invalid signed feed or signature size")
+    signer = Path(".local/target/x86_64-pc-windows-msvc/release/sign-update.exe")
+    public_key = Path("crates/netburrow-app/assets/update-public-key.bin")
+    try:
+        subprocess.run([str(signer), "verify", str(public_key), str(feed_path), str(signature_path)], check=True)
+    except subprocess.CalledProcessError as error:
+        raise ValueError("Update feed signature verification failed") from error
+    feed = json.loads(feed_path.read_bytes())
+    assets = feed.get("Assets") if isinstance(feed, dict) else None
+    if not isinstance(assets, list) or len(assets) != 1 or not isinstance(assets[0], dict):
+        raise ValueError("Expected one signed full release asset")
+    asset = assets[0]
+    package_name = f"NetBurrow-{version}-full.nupkg"
+    if (asset.get("PackageId") != "NetBurrow" or asset.get("Version") != version
+            or asset.get("Type") != "Full" or asset.get("FileName") != package_name
+            or type(asset.get("Size")) is not int or not 0 < asset["Size"] <= 512 * 1024 * 1024
+            or not isinstance(asset.get("SHA256"), str)
+            or not re.fullmatch(r"[0-9A-Fa-f]{64}", asset["SHA256"])
+            or not isinstance(asset.get("NotesMarkdown"), str) or len(asset["NotesMarkdown"]) > 12000):
+        raise ValueError("Signed package metadata does not match this release")
+    package_path = files[package_name]
+    if (package_path.stat().st_size != asset["Size"]
+            or hashlib.sha256(package_path.read_bytes()).hexdigest() != asset["SHA256"].lower()):
+        raise ValueError("Full package size or SHA-256 does not match the signed feed")
+
+    runtime = {"NetBurrow.exe", "netburrow-injector.exe", "netburrow_hook.dll", "sq.version"}
+    portable_names = {".portable", "NetBurrow.exe", "Update.exe"} | {f"current/{name}" for name in runtime}
+    full_names = {"[Content_Types].xml", "NetBurrow.nuspec", "setup.ico", "_rels/.rels",
+                  "lib/app/NetBurrow_ExecutionStub.exe", "lib/app/Squirrel.exe"}
+    full_names |= {f"lib/app/{name}" for name in runtime}
+    with zipfile.ZipFile(files[f"NetBurrow-{version}-win-x64.zip"]) as portable, zipfile.ZipFile(package_path) as full:
+        for archive, expected in [(portable, portable_names), (full, full_names)]:
+            entries = archive.infolist()
+            names = [entry.filename for entry in entries if not entry.is_dir()]
+            if set(names) != expected or len(names) != len(expected):
+                raise ValueError(f"Unexpected Velopack package layout: {archive.filename}")
+            for entry in entries:
+                parts = entry.filename.split("/")
+                if entry.filename.startswith("/") or "\\" in entry.filename or ":" in entry.filename or ".." in parts:
+                    raise ValueError("Unsafe path in release archive")
+            damaged = archive.testzip()
+            if damaged:
+                raise ValueError(f"Corrupt ZIP entry: {damaged}")
+        for name in runtime:
+            if portable.read(f"current/{name}") != full.read(f"lib/app/{name}"):
+                raise ValueError(f"Portable and full package differ: {name}")
+        for portable_name, full_name in [("NetBurrow.exe", "NetBurrow_ExecutionStub.exe"), ("Update.exe", "Squirrel.exe")]:
+            if portable.read(portable_name) != full.read(f"lib/app/{full_name}"):
+                raise ValueError(f"Portable and full package differ: {portable_name}")
+        for data in [portable.read("current/sq.version"), full.read("NetBurrow.nuspec")]:
+            document = ET.fromstring(data)
+            expected = {"id": "NetBurrow", "version": version, "channel": "win", "rid": "win-x64", "mainExe": "NetBurrow.exe"}
+            if any(document.findtext(f"./{{*}}metadata/{{*}}{name}") != value for name, value in expected.items()):
+                raise ValueError("Velopack bundle manifest does not match this release")
 
 
 def find_release(repo, tag):
@@ -93,8 +165,8 @@ def find_release(repo, tag):
     return None
 
 
-def publish(repo, version, title, notes, files, latest, dry_run):
-    validate_assets(version, files)
+def publish(repo, version, title, notes, files, latest, dry_run, *, legacy=False):
+    validate_assets(version, files, legacy=legacy)
     for name, path in files.items():
         print(f"{repo} v{version}: {name} {digest(path.read_bytes())}", flush=True)
     if dry_run:
@@ -111,6 +183,8 @@ def publish(repo, version, title, notes, files, latest, dry_run):
     if release["prerelease"]:
         raise ValueError(f"Refusing to replace a prerelease: {tag}")
     existing = {asset["name"]: asset for asset in release["assets"]}
+    if set(existing) - set(files):
+        raise ValueError(f"Release contains unexpected assets; review them before publishing: {tag}")
     for name, path in files.items():
         data = path.read_bytes()
         asset = existing.get(name)
@@ -165,15 +239,16 @@ def main():
     if args.command == "publish":
         version, notes = current_notes()
         archive = Path(f".local/dist/NetBurrow-{version}-win-x64.zip")
-        with zipfile.ZipFile(archive) as package:
-            if set(package.namelist()) != {"NetBurrow.exe", "netburrow-injector.exe", "netburrow_hook.dll"}:
-                raise ValueError("New client package must contain only the three runtime files")
+        updates = Path(f".local/dist/updates/{version}")
         commit = os.environ["GITHUB_SHA"]
         notes += (f"\n## 下载与源码\n\nWindows x64：`{archive.name}`，请完整解压。\n\n"
                   f"SHA-256: `{digest(archive.read_bytes()).split(':')[1]}`\n\n"
                   f"构建源码：[{commit}](https://github.com/{repo}/commit/{commit})。\n\n"
                   "GitHub 自动生成的 Source code 压缩包是源码，不是客户端。\n")
-        files = {archive.name: archive, "latest.json": Path(f".local/dist/updates/{version}/latest.json")}
+        files = {archive.name: archive}
+        files.update({name: updates / name for name in [
+            "latest.json", "releases.win.json", "releases.win.json.sig", f"NetBurrow-{version}-full.nupkg",
+        ]})
         publish(repo, version, f"NetBurrow v{version}", notes, files, True, args.dry_run)
         return
     if not args.source or not args.tags or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.source):
@@ -205,7 +280,7 @@ def main():
                 prefix = (f"> 旧客户端升级过渡包，与[主仓库发行版]({release['html_url']})附件完全相同。"
                           "升级到本版后，将从主仓库检查后续更新。\n\n")
             publish(repo, version, release["name"], prefix + (release["body"] or ""),
-                    files, not args.historical, args.dry_run)
+                    files, not args.historical, args.dry_run, legacy=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,4 @@
+# Preserve the exact Ed25519 key bytes on every checkout.
+crates/netburrow-app/assets/update-public-key.bin binary
+# Generated notices preserve upstream license text, including trailing spaces.
+THIRD_PARTY_LICENSES.txt whitespace=-blank-at-eol

@@ -19,8 +19,8 @@
 需要 **64 位 Windows** 和 **32 位 `isaac-ng.exe`**。同一局的朋友都要开启 NetBurrow，使用相同的服务器地址和完整组码。
 
 1. 向管理员取得 Relay 地址和已授权的组码。自建服务器请先看[部署说明](docs/server-ai-handoff.md)；地址格式为 `主机名或IP:端口`，默认端口是 `24872`，TCP 和 UDP 共用该端口。
-2. 下载并完整解压 `NetBurrow-<版本>-win-x64.zip`。把 `NetBurrow.exe`、`netburrow-injector.exe`、`netburrow_hook.dll` 留在同一文件夹，不要混用不同版本。开源许可原文内置在程序中，可在“设置 → 关于 → 开源许可”查看。
-3. 打开 `NetBurrow.exe`，填写服务器地址和组码，确认游戏路径指向实际的 `isaac-ng.exe`。传输方式先用默认的 TCP。
+2. 下载并完整解压 `NetBurrow-<版本>-win-x64.zip` 到可写的新文件夹，保留完整目录结构。`current` 目录中的 `NetBurrow.exe`、`netburrow-injector.exe`、`netburrow_hook.dll` 必须来自同一版本，根目录的更新程序也需要保留。开源许可原文内置在程序中，可在“设置 → 关于 → 开源许可”查看。
+3. 打开解压后根目录的 `NetBurrow.exe`，填写服务器地址和组码，确认游戏路径指向实际的 `isaac-ng.exe`。传输方式先用默认的 TCP。
 4. 点击“启用联机”，出现“等待游戏”后，从 Steam 启动游戏，邀请朋友并开局。
 
 “新建组”只会在本机生成组码。新组码须由管理员加入服务器白名单，并在没有对局时重启 Relay 后才能使用。组码相当于入组凭据，请只私下分享给同组朋友；它不验证 Steam 账号，Relay 通信也没有 TLS 加密。
@@ -33,7 +33,9 @@
 - 双方客户端和 Relay 都支持 UDP 时，可以选择“UDP 优先”，可靠消息仍走 TCP。
 - 成员列表显示各人到 Relay 的往返延迟。
 
-在“关于”页检查更新，也可开启默认关闭的“启动时检查更新”。下载后先退出游戏和工具，把新版完整解压到新文件夹，本机设置会保留。服务器更新由管理员在当前对局结束后处理，步骤见[部署说明](docs/server-ai-handoff.md)。
+默认启动后自动检查更新，也可在“设置 → 关于”手动检查或关闭自动检查。发现新版后可在程序内下载并查看进度；下载完成后，由你确认安装并重启。安装前需要断开联机并完全退出游戏，工具会再次确认安全状态，避免覆盖仍在使用的接入组件；下载或校验失败时可重试，也可前往发布页手动下载。
+
+已经使用旧版三文件 ZIP 的用户，需要先手动下载一次新版便携包，退出游戏和工具后完整解压到新文件夹，不要直接覆盖旧目录。以后保留整个便携目录即可使用应用内更新。设置继续保存在本机原位置，首次迁移及后续更新都会保留。服务器更新由管理员在当前对局结束后处理，步骤见[部署说明](docs/server-ai-handoff.md)。
 
 ## 遇到问题
 
@@ -83,26 +85,45 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\打包客户端.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
 ```
 
-产物在 `.local\dist`。默认将版本末位加 1；可用 `-Version` 指定版本，重复打包或失败后重试用 `-KeepVersion`。保留版本会覆盖同版本 ZIP，已经分发的包有变化时应使用新版本。工具链和依赖缓存齐全时，`scripts\package.ps1` 可加 `-Offline`。
+产物在 `.local\dist`。默认将版本末位加 1；可用 `-Version` 指定版本，重复打包或失败后重试用 `-KeepVersion`。保留版本会覆盖同版本产物，已经分发的包有变化时应使用新版本。工具链和依赖缓存齐全时，`scripts\package.ps1` 可加 `-Offline`。`-SkipBuild` 只复用版本、文件哈希、Velopack 版本及内置公钥都匹配的构建记录；旧版构建记录需要先用 `-KeepVersion` 重新构建。
 
-打包需要根目录的 `LICENSE` 和 `THIRD_PARTY_LICENSES.txt`：客户端构建时把两者压缩内置到 `NetBurrow.exe`（“关于”页可查看），客户端 ZIP 只含运行文件；Relay 源码包仍附带这两个文件。
+打包使用固定版本的 Velopack CLI `1.2.161`，脚本优先读取 `.local\tools\velopack\vpk.exe`，也可使用 PATH 中同版本的 `vpk.exe`。缺少时先安装 .NET SDK，然后执行一次 `dotnet tool install vpk --version 1.2.161 --tool-path .local\tools\velopack`。脚本不会安装或下载工具，也不会发布到网络。Velopack 使用 `NetBurrow` 包标识、`win` 通道、`win-x64` 目标，生成完整更新包和支持应用内更新的便携 ZIP；当前不生成增量包或安装程序。
+
+打包需要根目录的 `LICENSE` 和 `THIRD_PARTY_LICENSES.txt`：客户端构建时把两者压缩内置到 `NetBurrow.exe`（“关于”页可查看），客户端 ZIP 包含运行文件和 Velopack 更新组件；Relay 源码包仍附带这两个许可文件。
 
 <details>
 <summary>发布客户端更新</summary>
 
-从 0.2.6 起，源码、[客户端下载](https://github.com/stmluyuer/NetBurrow/releases)和问题反馈统一在本仓库，客户端也从本仓库检查更新。准备非空的 UTF-8 更新说明（最多 12000 个字符），执行：
+从 0.2.6 起，源码、[客户端下载](https://github.com/stmluyuer/NetBurrow/releases)和问题反馈统一在本仓库，客户端也从本仓库检查更新。正式更新以 Ed25519 签名验证 `releases.win.json` 原始字节，再核对全量包的 SHA-256 和大小。公钥为仓库中的 `crates/netburrow-app/assets/update-public-key.bin`；私钥是 32 字节随机种子，默认只存于 Git 忽略的 `.local/keys/update-signing.key`，也可用 `-SigningKeyPath` 或 `NETBURROW_UPDATE_SIGNING_KEY` 指定外部私钥文件。私钥必须另行安全备份，不要提交、上传到 Release 或放进客户端包。
+
+当前发行公钥已经固定。接手构建时从维护者取得匹配的私钥，不要重新生成；首次建立独立发行项目且尚未发布时，才执行下面的密钥初始化命令。工具用 `create_new` 创建文件，已有公钥或私钥时会拒绝覆盖：
+
+```powershell
+cargo run --locked --target x86_64-pc-windows-msvc -p netburrow-app --bin sign-update -- keygen .local\keys\update-signing.key crates\netburrow-app\assets\update-public-key.bin
+```
+
+独立发行项目还须更改客户端更新地址和可信公钥。发布过的私钥一旦丢失，不能通过替换清单或公钥让旧客户端信任新密钥，需要另行设计迁移。
+
+准备非空的 UTF-8 更新说明（最多 12000 个字符），执行：
 
 ```powershell
 .\打包客户端.ps1 -ReleaseNotesPath .\更新说明.txt
 ```
 
-在本仓库创建 `v<版本>` 的 Draft Release，标签指向实际构建的源码提交，上传脚本提示的客户端 ZIP 和 `.local\dist\updates\<版本>\latest.json`。核对标签、清单和程序版本后再发布并标记 Latest，注明对应的源码提交；不要把测试包设为最新正式版。
+脚本在变更版本及替换发行文件前检查签名材料，缺私钥或私钥不匹配时停止。未传入更新说明时，仍可生成本地便携包用于验收，但不会签名或生成正式发布所需的 `latest.json`。
 
-也可使用本仓库 Actions 中的 **Publish Windows client**：先更新 `Cargo.toml`、`Cargo.lock` 和 `CHANGELOG.md` 中的版本段，再运行工作流。合入主分支的版本号改动会自动触发同一流程；它运行更新检查的现有测试、构建 x64 客户端及 x86 接入组件，校验包内容后才发布正式版。已发布版本不会被覆盖；失败后可在 Actions 中重跑。
+在本仓库创建 `v<版本>` 的 Draft Release，标签指向实际构建的源码提交，按脚本提示上传以下五个附件，核对标签、清单和程序版本后再发布并标记 Latest，注明对应的源码提交：
 
-发布后，确认未登录也能下载[更新清单](https://github.com/stmluyuer/NetBurrow/releases/latest/download/latest.json)和 ZIP，再用客户端检查。若需要同步更新 Relay，须在更新说明中写明。当前客户端不校验 ZIP 签名，也不检查 Relay 协议兼容性；分支项目自行发行时需要修改客户端更新地址。
+- `NetBurrow-<版本>-win-x64.zip`：保留旧客户端认识的下载名称，内容是新的便携目录。
+- `.local\dist\updates\<版本>` 中唯一的 `*-full.nupkg`：应用内更新使用的全量包。
+- 同目录的 `releases.win.json` 和 `releases.win.json.sig`：原始清单与 64 字节二进制签名。
+- 同目录的 `latest.json`：继续仅包含 `version` / `notes`，供旧版客户端检查更新和读取说明。
 
-**旧版升级过渡：** [NetBurrow-Releases](https://github.com/stmluyuer/NetBurrow-Releases) 保留历史版本及 0.2.6 的 ZIP 和更新清单。0.2.5 及更早版本的检查与下载地址固定在旧仓库，必须保留同名完整 ZIP，不能只在清单中放一个新链接。旧版升级到 0.2.6 后便使用本仓库，旧仓库不再承担后续正式版本发布。历史迁移标签只用于保留下载入口，不代表原包的准确构建源码，详见对应发行说明。
+不要编辑签名后的 `releases.win.json`，不要把特别版或测试包设为最新正式版。发布后，确认未登录也能下载全部五个附件，再用旧客户端检查和新版便携客户端验证更新。若需要同步更新 Relay，须在更新说明中写明；客户端不会代替管理员更新 Relay，也不自动判断 Relay 协议兼容性。更新清单签名用于客户端校验更新来源，不是 Windows 代码签名证书。
+
+也可使用本仓库 Actions 中的 **Publish Windows client**。先在仓库 Secret NETBURROW_UPDATE_SIGNING_KEY_BASE64 配置上述同一份 32 字节私钥的 Base64 编码；不要重新生成密钥。版本提交触发测试和构建验证；缺少 Secret 时明确跳过签名打包与发布。只有手动运行工作流并勾选 publish 才会发布，普通 push 不公开 Release。工作流固定安装 vpk 1.2.161，验证签名、全量包哈希、版本和五个附件后再发布，已发布版本不会被覆盖。
+
+**旧版升级过渡：** [NetBurrow-Releases](https://github.com/stmluyuer/NetBurrow-Releases) 保留历史版本及 0.2.6 的 ZIP 和更新清单。0.2.5 及更早版本先升级到 0.2.6，再从本仓库手动下载支持应用内更新的新便携包；旧仓库不再承担后续正式版本发布。历史迁移标签只用于保留下载入口，不代表原包的准确构建源码，详见对应发行说明。
 
 </details>
 

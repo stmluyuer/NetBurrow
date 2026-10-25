@@ -36,7 +36,10 @@ UPSTREAM_FILES = {
     "rust-windowing/android-ndk-rs": ("LICENSE-APACHE", "LICENSE-MIT"),
     "madsmtm/objc2": ("LICENSE.txt", "LICENSE.md"),
     "aclysma/profiling": ("LICENSE-APACHE", "LICENSE-MIT"),
+    "velopack/velopack": ("LICENSE",),
 }
+# This crate omits .cargo_vcs_info.json; the official 1.2.161 tag resolves here.
+UPSTREAM_COMMITS = {("velopack", "1.2.161"): "92d6a1c91716729d449034df5c50307dcce39493"}
 
 
 def fetch(url):
@@ -75,8 +78,10 @@ def font_notices(path):
 
 
 def upstream_notices(manifest, directory):
-    vcs = json.loads((directory / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
-    sha = vcs["git"]["sha1"]
+    sha = UPSTREAM_COMMITS.get((manifest["name"], manifest["version"]))
+    if sha is None:
+        vcs = json.loads((directory / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
+        sha = vcs["git"]["sha1"]
     repository = manifest.get("repository", "")
     match = re.match(r"https?://github.com/([^/]+/[^/]+)", repository)
     if not match or not re.fullmatch(r"[0-9a-f]{40}", sha):
@@ -211,7 +216,8 @@ def generate(registry):
         "non-Windows dependencies. Listing a package does not mean every distributed",
         "binary links it. NetBurrow workspace crates are covered by LICENSE separately.",
         "Notices are copied from downloaded crate sources and, where omitted by crate",
-        "packaging, official upstream repositories at .cargo_vcs_info.json commits.",
+        "packaging, official upstream repositories at .cargo_vcs_info.json commits",
+        "or the exact release-tag commits pinned in the generator.",
         "Embedded default font notices and Khronos registry notices are included.",
         "SPDX expressions below are upstream declarations, not replacement license text.",
         "Alternative licenses remain alternatives; copying all supplied texts does not",

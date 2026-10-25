@@ -2,6 +2,12 @@ name: Publish Windows client
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified release as Latest
+        type: boolean
+        required: true
+        default: false
   push:
     branches: [main]
     paths:
@@ -25,6 +31,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Prepare optional release signing key
+        id: signing
+        env:
+          UPDATE_SIGNING_KEY_BASE64: ${{ secrets.NETBURROW_UPDATE_SIGNING_KEY_BASE64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:UPDATE_SIGNING_KEY_BASE64)) {
+            Write-Output '::notice::NETBURROW_UPDATE_SIGNING_KEY_BASE64 is not configured; tests will run, but packaging and publishing are skipped.'
+            'available=false' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $key = [Convert]::FromBase64String($env:UPDATE_SIGNING_KEY_BASE64)
+          if ($key.Length -ne 32) { throw 'The update signing secret must decode to exactly 32 bytes.' }
+          $keyPath = Join-Path $env:RUNNER_TEMP ('netburrow-signing-' + [Guid]::NewGuid().ToString('N') + '.key')
+          "NETBURROW_UPDATE_SIGNING_KEY=$keyPath" >> $env:GITHUB_ENV
+          [IO.File]::WriteAllBytes($keyPath, $key)
+          [Array]::Clear($key, 0, $key.Length)
+          'available=true' >> $env:GITHUB_OUTPUT
       - name: Prepare Rust Windows targets
         run: |
           rustup update stable --no-self-update
@@ -33,13 +56,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Check existing update parsing and download-link tests
-        run: cargo test --locked --target x86_64-pc-windows-msvc -p netburrow-app update_check::tests
+      - name: Check signed updates, cache integrity, and game guard
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p netburrow-app --bin NetBurrow update_package::tests
+      - name: Install pinned Velopack CLI
+        if: steps.signing.outputs.available == 'true'
+        run: dotnet tool install vpk --version 1.2.161 --tool-path .local/tools/velopack
       - name: Prepare release notes
+        if: steps.signing.outputs.available == 'true'
         run: python scripts/github-release.py notes
       - name: Build and package the Windows client
+        if: steps.signing.outputs.available == 'true'
         run: ./scripts/package.ps1 -ClientOnly -KeepVersion -ReleaseNotesPath .local/release-notes.txt
+      - name: Verify all five release assets without publishing
+        if: steps.signing.outputs.available == 'true'
+        run: python scripts/github-release.py publish --dry-run
       - name: Publish verified complete release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == true && steps.signing.outputs.available == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/github-release.py publish
+      - name: Remove temporary signing key
+        if: always()
+        run: |
+          if ($env:NETBURROW_UPDATE_SIGNING_KEY -and (Test-Path -LiteralPath $env:NETBURROW_UPDATE_SIGNING_KEY)) {
+            Remove-Item -LiteralPath $env:NETBURROW_UPDATE_SIGNING_KEY -Force
+          }
