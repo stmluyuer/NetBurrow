@@ -1330,3 +1330,334 @@ enum Flush {
     Sent,
     Dropped,
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs};
+
+    use quinn::crypto::rustls::QuicClientConfig;
+    use rustls::pki_types::CertificateDer;
+
+    use super::*;
+
+    const GROUP_A: Group = [1; 32];
+    const GROUP_B: Group = [2; 32];
+    const TLS_NAME: &str = "netburrow.test";
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct IdentityDir(PathBuf);
+
+    impl IdentityDir {
+        fn new() -> Self {
+            let mut random = [0; 8];
+            getrandom::fill(&mut random).unwrap();
+            let directory = env::temp_dir().join(format!(
+                "netburrow-lan-relay-{}-{:016x}",
+                std::process::id(),
+                u64::from_le_bytes(random)
+            ));
+            fs::create_dir(&directory).unwrap();
+            Self(directory)
+        }
+    }
+
+    impl Drop for IdentityDir {
+        fn drop(&mut self) {
+            for name in ["lan-cert.der", "lan-key.der", "lan-server.json"] {
+                let _ = fs::remove_file(self.0.join(name));
+            }
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    struct Loopback {
+        server: Endpoint,
+        client: Endpoint,
+        allowed: AllowedGroups,
+        identity: IdentityDir,
+    }
+
+    impl Loopback {
+        fn new() -> Self {
+            let identity = IdentityDir::new();
+            lan_identity::init_lan_identity(&identity.0, "127.0.0.1:24873", TLS_NAME).unwrap();
+            let cert = identity.0.join("lan-cert.der");
+            let allowed = AllowedGroups::parse(&format!(
+                "NB1-{}\nNB1-{}\n",
+                "01".repeat(32),
+                "02".repeat(32)
+            ))
+            .unwrap();
+            let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(fs::read(&cert).unwrap())).unwrap();
+            let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            tls.alpn_protocols = vec![lan::ALPN.to_vec()];
+            let mut client = Endpoint::client(bind).unwrap();
+            client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+                QuicClientConfig::try_from(tls).unwrap(),
+            )));
+            let server = Config {
+                bind,
+                allowed_groups: allowed.clone(),
+                cert,
+                key: identity.0.join("lan-key.der"),
+            }
+            .bind()
+            .unwrap();
+            Self { server, client, allowed, identity }
+        }
+
+        async fn connect(
+            &self,
+            state: &mut State,
+            message: Message,
+            now: Instant,
+        ) -> Result<Peer, ErrorCode> {
+            let pending = self.client.connect(self.server.local_addr().unwrap(), TLS_NAME).unwrap();
+            let incoming = async { self.server.accept().await.unwrap().await.unwrap() };
+            let (client, server) = time::timeout(TEST_TIMEOUT, async { tokio::join!(pending, incoming) })
+                .await
+                .expect("loopback TLS handshake timed out");
+            let (outbound, mut controls) = mpsc::channel(MAX_CONTROL_QUEUE);
+            let link = Link::new(server, outbound, Arc::new(Notify::new()));
+            let existing_token = match &message {
+                Message::Resume { token, .. } => Some(*token),
+                _ => None,
+            };
+            let session = state.admit(message, link, &self.allowed, now)?;
+            let token = match controls.try_recv().unwrap() {
+                Message::Welcome { token, .. } => token,
+                Message::Resumed { .. } => existing_token.unwrap(),
+                _ => panic!("missing LAN admission reply"),
+            };
+            Ok(Peer { session, token, client: client.unwrap(), controls })
+        }
+    }
+
+    struct Peer {
+        session: Session,
+        token: ResumeToken,
+        client: Connection,
+        controls: mpsc::Receiver<Message>,
+    }
+
+    impl Peer {
+        fn resume(&self, group: Group) -> Message {
+            Message::Resume {
+                version: lan::VERSION,
+                group,
+                member: self.session.member,
+                token: self.token,
+            }
+        }
+
+        fn acknowledge(&self) -> Message {
+            Message::ResumeAck { connection: self.session.generation }
+        }
+
+        fn message<T>(&mut self, mut matches: impl FnMut(Message) -> Option<T>) -> T {
+            while let Ok(message) = self.controls.try_recv() {
+                if let Some(value) = matches(message) {
+                    return value;
+                }
+            }
+            panic!("missing expected LAN control message");
+        }
+
+        async fn packet(&self) -> Packet {
+            time::timeout(TEST_TIMEOUT, async {
+                let mut assembler = Assembler::default();
+                loop {
+                    let bytes = self.client.read_datagram().await.unwrap();
+                    if let Some(packet) = assembler.push(Fragment::decode(&bytes).unwrap(), Instant::now()).unwrap() {
+                        return packet;
+                    }
+                }
+            })
+            .await
+            .expect("loopback game datagram timed out")
+        }
+    }
+
+    fn join(group: Group) -> Message {
+        Message::Join { version: lan::VERSION, group, name: "Player".into() }
+    }
+
+    fn fragments(route: Route, payload: Vec<u8>) -> Vec<Vec<u8>> {
+        lan::fragment_packet(&Packet { route, sequence: 1, payload }, lan::MIN_DATAGRAM_CAPACITY)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn lan_resume_replaces_generation_without_extending_held_seats() {
+        let loopback = Loopback::new();
+        let key = loopback.identity.0.join("lan-key.der");
+        let saved_key = fs::read(&key).unwrap();
+        let result = lan_identity::init_lan_identity(&loopback.identity.0, "127.0.0.1:24873", TLS_NAME);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(fs::read(key).unwrap() == saved_key, "existing LAN private key changed");
+
+        let mut state = State::default();
+        let now = Instant::now();
+        let mut peers = Vec::new();
+        for _ in 0..lan::MAX_MEMBERS {
+            peers.push(loopback.connect(&mut state, join(GROUP_A), now).await.unwrap());
+        }
+        assert!(matches!(
+            loopback.connect(&mut state, join([3; 32]), now).await,
+            Err(ErrorCode::Unauthorized)
+        ));
+        let original = &mut peers[0];
+        assert!(state.control(original.session, Message::OpenRoom { request: 1, expected_room: None }, now));
+        let room = original.message(|message| match message {
+            Message::RoomGranted { request: 1, room } => Some(room),
+            _ => None,
+        });
+        assert!(state.control(original.session, Message::HostReady { room }, now));
+        assert!(matches!(
+            loopback.connect(&mut state, original.resume(GROUP_B), now).await,
+            Err(ErrorCode::ResumeUnavailable)
+        ));
+        let mut wrong_token = original.token;
+        wrong_token.0[0] ^= 1;
+        let invalid = Message::Resume {
+            version: lan::VERSION,
+            group: GROUP_A,
+            member: original.session.member,
+            token: wrong_token,
+        };
+        assert!(matches!(
+            loopback.connect(&mut state, invalid, now).await,
+            Err(ErrorCode::ResumeUnavailable)
+        ));
+        let old_link = state.groups[&GROUP_A].online(original.session.member).unwrap().connection.clone();
+        let restored = loopback.connect(&mut state, original.resume(GROUP_A), now).await.unwrap();
+        assert!(old_link.close_reason().is_some(), "previous QUIC connection was not replaced");
+        assert_ne!(restored.session.generation, original.session.generation);
+        state.detach(original.session, now);
+        assert!(!state.control(original.session, Message::Leave, now));
+        assert!(state.groups[&GROUP_A].is_current(restored.session));
+        assert!(state.groups[&GROUP_A].online(restored.session.member).is_none());
+        assert!(state.groups[&GROUP_A].snapshot().room.is_some_and(|held| {
+            held.id == room && held.host == restored.session.member && held.state == RoomState::Suspended
+        }));
+        assert!(matches!(
+            loopback.connect(&mut state, join(GROUP_A), now).await,
+            Err(ErrorCode::GroupFull)
+        ));
+        assert!(state.control(restored.session, restored.acknowledge(), now));
+        assert!(state.groups[&GROUP_A].open_room().is_some_and(|restored| restored.id == room));
+
+        let still_recovering = &peers[1];
+        let first = loopback.connect(&mut state, still_recovering.resume(GROUP_A), now).await.unwrap();
+        let deadline = now + lan::RESUME_TIMEOUT;
+        let later = loopback.connect(
+            &mut state, still_recovering.resume(GROUP_A), deadline - Duration::from_secs(1),
+        ).await.unwrap();
+        assert!(!state.control(first.session, first.acknowledge(), deadline - Duration::from_secs(1)));
+        assert!(!state.control(later.session, later.acknowledge(), deadline));
+        assert!(state.groups[&GROUP_A].online(restored.session.member).is_some());
+        assert!(matches!(
+            loopback.connect(&mut state, still_recovering.resume(GROUP_A), deadline).await,
+            Err(ErrorCode::ResumeUnavailable)
+        ));
+        assert!(loopback.connect(&mut state, join(GROUP_A), deadline).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn lan_host_handoff_and_restart_authorize_only_the_current_guest_route() {
+        let loopback = Loopback::new();
+        let mut state = State::default();
+        let now = Instant::now();
+        let mut host = loopback.connect(&mut state, join(GROUP_A), now).await.unwrap();
+        let mut guest = loopback.connect(&mut state, join(GROUP_A), now).await.unwrap();
+        let mut other_guest = loopback.connect(&mut state, join(GROUP_A), now).await.unwrap();
+        let other_group = loopback.connect(&mut state, join(GROUP_B), now).await.unwrap();
+        assert!(state.control(host.session, Message::OpenRoom { request: 1, expected_room: None }, now));
+        let room = host.message(|message| match message {
+            Message::RoomGranted { request: 1, room } => Some(room),
+            _ => None,
+        });
+        assert!(state.control(other_guest.session, Message::OpenRoom { request: 2, expected_room: None }, now));
+        other_guest.message(|message| match message {
+            Message::Error { request: Some(2), code: ErrorCode::RoomTaken } => Some(()),
+            _ => None,
+        });
+        assert!(state.control(guest.session, Message::LocalReady { room, ready: true }, now));
+        let guest_id = guest.session.member;
+        let pending = guest.message(|message| match message {
+            Message::Members(snapshot) if snapshot.room.is_some_and(|room| room.state == RoomState::Preparing) => {
+                snapshot.members.iter().find(|member| member.id == guest_id).and_then(|member| member.route)
+            }
+            _ => None,
+        });
+        let from_guest = vec![23; lan::MAX_PACKET_SIZE];
+        let split = fragments(pending, from_guest.clone());
+        state.receive(guest.session, Fragment::decode(&split[0]), now);
+        assert!(matches!(state.flush(host.session, now), Flush::Idle));
+
+        assert!(state.control(host.session, Message::HostReady { room }, now));
+        let route = host.message(|message| match message {
+            Message::GuestAdded { route } => Some(route),
+            _ => None,
+        });
+        assert_eq!(pending, route);
+        assert!(state.control(host.session, Message::HostFlowReady { route, ready: true }, now));
+        guest.message(|message| match message {
+            Message::GuestReady { route: ready } if ready == route => Some(()),
+            _ => None,
+        });
+
+        for sender in [other_guest.session, other_group.session] {
+            for frame in &split {
+                state.receive(sender, Fragment::decode(frame), now);
+            }
+        }
+        assert!(matches!(state.flush(host.session, now), Flush::Idle));
+        state.receive(guest.session, Fragment::decode(&split[0]), now);
+        assert!(matches!(state.flush(host.session, now), Flush::Idle));
+        state.receive(guest.session, Fragment::decode(&split[1]), now);
+        assert!(matches!(state.flush(host.session, now), Flush::Sent));
+        let packet = host.packet().await;
+        assert_eq!(packet.route, route);
+        assert_eq!(packet.payload, from_guest);
+
+        let reply = b"host reply";
+        let response = fragments(route, reply.to_vec());
+        state.receive(host.session, Fragment::decode(&response[0]), now);
+        assert!(matches!(state.flush(other_guest.session, now), Flush::Idle));
+        assert!(matches!(state.flush(guest.session, now), Flush::Sent));
+        assert_eq!(guest.packet().await.payload.as_slice(), reply);
+
+        assert!(state.control(host.session, Message::RestartRoom { request: 3, room }, now));
+        let restarted = host.message(|message| match message {
+            Message::RoomGranted { request: 3, room } => Some(room),
+            _ => None,
+        });
+        assert_ne!(room, restarted);
+        for frame in &split {
+            state.receive(guest.session, Fragment::decode(frame), now);
+        }
+        assert!(matches!(state.flush(host.session, now), Flush::Idle));
+        assert!(state.control(host.session, Message::HostReady { room }, now));
+        host.message(|message| match message {
+            Message::Error { request: None, code: ErrorCode::Stale } => Some(()),
+            _ => None,
+        });
+        assert!(state.control(host.session, Message::HostReady { room: restarted }, now));
+        assert!(state.control(guest.session, Message::LocalReady { room: restarted, ready: true }, now));
+        let restarted_route = host.message(|message| match message {
+            Message::GuestAdded { route } => Some(route),
+            _ => None,
+        });
+        assert_eq!(restarted_route.flow.room, restarted);
+        assert_ne!(restarted_route.flow, route.flow);
+    }
+}

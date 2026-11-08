@@ -8,6 +8,10 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
+#[cfg(test)]
+#[path = "lan_tests.rs"]
+mod tests;
+
 #[derive(Clone)]
 pub struct LanStartRequest {
     server: LanServerConfig,

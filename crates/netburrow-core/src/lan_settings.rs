@@ -215,15 +215,51 @@ pub fn load_lan_settings() -> Result<LanSettings, String> {
 }
 
 pub fn save_lan_settings(settings: &LanSettings) -> Result<(), String> {
+    save_settings_in(&crate::config_directory(), settings)
+}
+
+fn save_settings_in(directory: &Path, settings: &LanSettings) -> Result<(), String> {
     validate_settings(settings)?;
-    let directory = crate::config_directory();
     let path = directory.join("lan-settings.json");
     read_settings(&path)?;
     let error = |_| crate::text!("无法保存 LAN 设置", "Cannot save LAN settings").to_owned();
     let bytes = serde_json::to_vec_pretty(settings)
         .map_err(|_| crate::text!("无法保存 LAN 设置", "Cannot save LAN settings").to_owned())?;
-    fs::create_dir_all(&directory).map_err(error)?;
+    fs::create_dir_all(directory).map_err(error)?;
     let staging = directory.join("lan-settings.new");
     fs::write(&staging, bytes).map_err(error)?;
     fs::rename(staging, path).map_err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_settings_preserve_corrupt_and_unsupported_files() {
+        // Windows AppContainer 的 Temp 可以写文件，但拒绝同目录重命名；测试沿用可写的构建目录。
+        let executable = std::env::current_exe().unwrap();
+        let directory = executable.parent().unwrap().join(format!(
+            "netburrow-lan-settings-{}-{:016x}",
+            std::process::id(),
+            netburrow_protocol::random_epoch().unwrap(),
+        ));
+        let path = directory.join("lan-settings.json");
+        let mut settings = LanSettings { mode: ConnectionMode::Lan, ..LanSettings::default() };
+        assert_eq!(read_settings(&path).unwrap().mode, ConnectionMode::Steam);
+        save_settings_in(&directory, &settings).unwrap();
+        assert_eq!(read_settings(&path).unwrap().mode, ConnectionMode::Lan);
+        settings.last_guest_port = Some(29507);
+        save_settings_in(&directory, &settings).unwrap();
+        assert_eq!(read_settings(&path).unwrap().last_guest_port, Some(29507));
+        let unsupported = serde_json::to_vec(&LanSettings { schema_version: 99, ..settings.clone() }).unwrap();
+        for invalid in [b"{invalid json".as_slice(), unsupported.as_slice()] {
+            fs::write(&path, invalid).unwrap();
+            assert!(read_settings(&path).is_err());
+            assert!(save_settings_in(&directory, &settings).is_err());
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
 }

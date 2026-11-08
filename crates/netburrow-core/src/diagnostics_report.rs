@@ -39,6 +39,11 @@ pub fn export_report(settings: &Settings, snapshot: &Snapshot) -> Result<PathBuf
 }
 
 pub fn export_lan_report(snapshot: &crate::lan::LanSnapshot) -> Result<PathBuf, String> {
+    write_report(&crate::config_directory().join("diagnostics"), &build_lan_report(snapshot))
+        .map_err(|error| crate::text_format!("无法导出诊断：{error}", "Cannot export diagnostics: {error}"))
+}
+
+fn build_lan_report(snapshot: &crate::lan::LanSnapshot) -> String {
     use std::fmt::Write as _;
     let mut report = crate::text_format!(
         "NetBurrow 诊断信息\n版本：{}\n模式：LAN\n",
@@ -65,8 +70,7 @@ pub fn export_lan_report(snapshot: &crate::lan::LanSnapshot) -> Result<PathBuf, 
     for line in &snapshot.logs {
         let _ = writeln!(report, "{line}");
     }
-    write_report(&crate::config_directory().join("diagnostics"), &report)
-        .map_err(|error| crate::text_format!("无法导出诊断：{error}", "Cannot export diagnostics: {error}"))
+    report
 }
 
 fn export_to(
@@ -304,6 +308,35 @@ fn redact(text: &str, secrets: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_report_includes_route_counters_and_omits_member_names() {
+        use crate::lan::{LanSnapshot, Member, Observation, Role, Route};
+        use netburrow_protocol::lan::Flow;
+
+        let private_name = "private-test-member";
+        let route = Route { flow: Flow { room: 1, guest: 7, game: 3 }, id: 4 };
+        let mut snapshot = LanSnapshot {
+            routes: vec![route],
+            members: vec![Member {
+                id: 7,
+                name: private_name.into(),
+                role: Role::Guest,
+                recovering: false,
+                route_ready: true,
+                observation: Observation::default(),
+                rtt_ms: Some(2),
+                route: Some(route),
+            }],
+            ..LanSnapshot::default()
+        };
+        snapshot.stats.sent = 42;
+        let report = build_lan_report(&snapshot);
+        assert!(report.contains("member=7"));
+        assert!(report.contains("game: 3"));
+        assert!(report.contains("sent: 42"));
+        assert!(!report.contains(private_name));
+    }
 
     #[test]
     fn report_masks_secrets_and_exports_without_logs() {

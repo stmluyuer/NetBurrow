@@ -1033,3 +1033,170 @@ impl ClosedSequences {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(id: RouteId) -> Route {
+        Route {
+            flow: Flow {
+                room: 10,
+                guest: 2,
+                game: 20,
+            },
+            id,
+        }
+    }
+
+    fn packet(route: Route, sequence: u64) -> Packet {
+        Packet {
+            route,
+            sequence,
+            payload: (0..1200).map(|index| (index % 251) as u8).collect(),
+        }
+    }
+
+    #[test]
+    fn control_frame_checks_snapshot_boundaries_and_redacts_credentials() {
+        let route = route(30);
+        let token = ResumeToken([0xd3; 32]);
+        let guest = Member {
+            id: route.flow.guest,
+            name: "客机".to_owned(),
+            role: Role::Guest,
+            recovering: true,
+            route_ready: false,
+            observation: Observation::default(),
+            rtt_ms: Some(27),
+            route: Some(route),
+        };
+        let mut snapshot = Snapshot {
+            room: Some(Room {
+                id: route.flow.room,
+                host: 1,
+                state: RoomState::Suspended,
+            }),
+            members: vec![
+                Member {
+                    id: 1,
+                    name: "房主".to_owned(),
+                    role: Role::Host,
+                    recovering: true,
+                    route_ready: false,
+                    observation: Observation::default(),
+                    rtt_ms: None,
+                    route: None,
+                },
+                guest.clone(),
+            ],
+        };
+        let welcome = Message::Welcome {
+            member: guest.id,
+            token,
+            connection: 40,
+            snapshot: snapshot.clone(),
+        };
+        let mut frame = encode(&welcome).unwrap();
+        assert!(decode(&frame).is_ok_and(|message| message == welcome));
+        assert!(decode(&frame[..frame.len() - 1]).is_err());
+        frame.push(0);
+        assert!(decode(&frame).is_err());
+
+        let mut ready = encode(&Message::LocalReady {
+            room: route.flow.room,
+            ready: true,
+        })
+        .unwrap();
+        *ready.last_mut().unwrap() = 2;
+        assert!(decode(&ready).is_err());
+
+        snapshot.members.push(guest);
+        assert!(encode(&Message::Members(snapshot)).is_err());
+        assert_eq!(format!("{:?}", Some(token)), "Some(ResumeToken([redacted]))");
+    }
+
+    #[test]
+    fn largest_packet_reassembles_out_of_order_and_ignores_duplicates() {
+        let packet = packet(route(30), 1);
+        let parts = fragment_packet(&packet, MIN_DATAGRAM_CAPACITY).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|part| part.len() <= MIN_DATAGRAM_CAPACITY));
+        assert_eq!(
+            fragment_packet(&packet, MIN_DATAGRAM_CAPACITY - 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported,
+        );
+
+        let mut assembler = Assembler::default();
+        let now = Instant::now();
+        let first = || Fragment::decode(&parts[0]).unwrap();
+        let second = || Fragment::decode(&parts[1]).unwrap();
+        assert!(assembler.push(second(), now).unwrap().is_none());
+        assert!(assembler.push(second(), now).unwrap().is_none());
+        let complete = assembler.push(first(), now).unwrap().unwrap();
+        assert_eq!(complete.route, packet.route);
+        assert_eq!(complete.sequence, packet.sequence);
+        assert_eq!(complete.payload, packet.payload);
+        assert!(assembler.push(first(), now).unwrap().is_none());
+        assert!(assembler.push(second(), now).unwrap().is_none());
+    }
+
+    #[test]
+    fn expired_fragments_cannot_reopen_and_routes_cannot_mix() {
+        let packet = packet(route(30), 1);
+        let parts = fragment_packet(&packet, MIN_DATAGRAM_CAPACITY).unwrap();
+        let first = || Fragment::decode(&parts[0]).unwrap();
+        let second = || Fragment::decode(&parts[1]).unwrap();
+        let mut assembler = Assembler::default();
+        let now = Instant::now();
+        assert!(assembler.push(first(), now).unwrap().is_none());
+
+        let expired = now + ASSEMBLY_TIMEOUT;
+        assert!(assembler.push(second(), expired).unwrap().is_none());
+        assert!(assembler.push(first(), expired).unwrap().is_none());
+        assert!(assembler.push(second(), expired).unwrap().is_none());
+        assert_eq!(assembler.pending_len(), 0);
+
+        let next_route_packet = Packet { route: route(31), ..packet };
+        let next_parts = fragment_packet(&next_route_packet, MIN_DATAGRAM_CAPACITY).unwrap();
+        let next_first = || Fragment::decode(&next_parts[0]).unwrap();
+        let next_second = || Fragment::decode(&next_parts[1]).unwrap();
+        assert!(assembler.push(next_first(), expired).is_err());
+        assembler.clear();
+        assert!(assembler.push(next_first(), expired).unwrap().is_none());
+        assert!(assembler.push(next_second(), expired).unwrap().is_some());
+    }
+
+    #[test]
+    fn full_reassembly_budget_accepts_remaining_parts_of_reserved_packets() {
+        let mut packet = packet(route(30), 1);
+        let mut assembler = Assembler::default();
+        let now = Instant::now();
+        for sequence in 1..=MAX_PENDING_PACKETS as u64 {
+            packet.sequence = sequence;
+            let parts = fragment_packet(&packet, MIN_DATAGRAM_CAPACITY).unwrap();
+            let first = Fragment::decode(&parts[0]).unwrap();
+            assert!(assembler.push(first, now).unwrap().is_none());
+        }
+        let full_bytes = MAX_PENDING_PACKETS * packet.payload.len();
+        assert_eq!(assembler.pending_bytes(), full_bytes);
+
+        let full_sequence = packet.sequence;
+        packet.sequence += 1;
+        let next_parts = fragment_packet(&packet, MIN_DATAGRAM_CAPACITY).unwrap();
+        let next_first = || Fragment::decode(&next_parts[0]).unwrap();
+        let overflow = assembler.push(next_first(), now).err().unwrap();
+        assert_eq!(overflow.kind(), io::ErrorKind::WouldBlock);
+
+        packet.sequence = full_sequence;
+        let parts = fragment_packet(&packet, MIN_DATAGRAM_CAPACITY).unwrap();
+        let second = Fragment::decode(&parts[1]).unwrap();
+        let complete = assembler.push(second, now).unwrap().unwrap();
+        assert_eq!(complete.payload, packet.payload);
+        assert_eq!(assembler.pending_bytes(), full_bytes - packet.payload.len());
+        assert!(assembler.push(next_first(), now).unwrap().is_none());
+        assert_eq!(assembler.pending_bytes(), full_bytes);
+    }
+}
