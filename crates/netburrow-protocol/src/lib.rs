@@ -5,6 +5,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 
+pub mod lan;
 pub mod local;
 pub mod resume;
 pub const IPC_CAPABILITIES: u32 = 7;

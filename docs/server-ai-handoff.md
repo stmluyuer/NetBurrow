@@ -107,7 +107,7 @@ trap - EXIT
 
 组白名单仅在启动时加载，缺失、不可读、无效或为空时拒绝启动。新增组需修改名单，并在没有对局时重启 Relay；只修改文件不会立即生效。未授权 Join 在分配成员编号和 UDP 凭据前被拒绝。Resume 只能恢复本进程已获准的会话。
 
-队列和可靠重放共同计入内存预算。默认总预算为 64 MiB，按白名单中的授权组数均分；同时保留每客户端 4 MiB 上限。不要堆积无用的授权组，否则每组可用预算会下降。组码不是 Steam 账号认证，连接没有 TLS；此工具不适合作为公开匹配服务。
+原版通道的队列和可靠重放共同计入内存预算。默认总预算为 64 MiB，按白名单中的授权组数均分；同时保留每客户端 4 MiB 上限。不要堆积无用的授权组，否则每组可用预算会下降。组码不是 Steam 账号认证，原版连接没有 TLS；此工具不适合作为公开匹配服务。LAN 使用独立加密通道、白名单与预算，配置见下节。
 
 ## 首次部署：安装并启动
 
@@ -141,6 +141,61 @@ sudo ss -ltnup | grep ':24872'
 
 按服务器实际防火墙和云安全组放行所选端口的 TCP 与 UDP，范围限于需要接入的网络；不要增加其他管理端口。先检查端口监听，再进行小范围客户端连接测试。失败时查看本服务 journal，不要反复覆盖 unit。
 
+## 启用 LAN 扩展
+
+LAN 是同一 Relay 二进制中的独立 QUIC 服务，建议新增 UDP `24873`；原版 TCP/UDP `24872` 保持原配置。全部 LAN 参数省略时保持原行为；启用需同时提供 `--lan-bind`、`--lan-allowed-groups-file`、`--lan-cert`、`--lan-key`，部分配置或 LAN 初始化失败会使整个启动失败，不能把原版监听存在当作 LAN 启用成功。
+
+这部分是部署操作说明，源码升级本身不会创建证书、改防火墙或启用公网监听。取得相应机器的部署授权后，在没有对局时操作。服务器只中转数据，不运行以撒，也不需要 nps/NPC、数据库或公网管理 API。
+
+### 初始化持久服务器身份
+
+采用自签名证书和显式分发的信任配置。初始化只执行一次，正常服务启动只读取已有身份文件，不生成新证书。网络地址可以是公网 IP，TLS 名称采用证书中的固定逻辑名称；二者由同一份公开配置分发。下面使用保留的示例域名，部署时替换 `relay.example.com:24873` 为玩家能访问的实际地址：
+
+```bash
+sudo install -d -o root -g netburrow -m 0750 /etc/netburrow/lan
+sudo /opt/netburrow/bin/netburrow-relay init-lan-identity \
+  --directory /etc/netburrow/lan \
+  --address relay.example.com:24873 \
+  --tls-name netburrow-lan
+sudo chown root:netburrow /etc/netburrow/lan/lan-key.der /etc/netburrow/lan/lan-cert.der
+sudo chmod 0640 /etc/netburrow/lan/lan-key.der /etc/netburrow/lan/lan-cert.der
+```
+
+命令生成 `lan-cert.der`、`lan-key.der` 和 `lan-server.json`，拒绝覆盖已有身份材料。若已有文件，先确认其来源和用途，不通过删除或重复初始化解决。私钥保存在受限服务目录并另作受保护的备份，不放进 Git、客户端 ZIP、Relay 源码包、日志或聊天。Windows 管理员执行初始化时也应使用仅管理员和运行账户可读的目录。
+
+`lan-server.json` 是可分发的公开配置，仅有 `schema_version`、`address`、`tls_name`、`certificate_der_base64`。将它通过可信渠道交给客户端管理员；该管理员在 LAN 模式“从文件导入”，填入已授权的新组码，再复制完整 `nbl1:` 邀请发给队友。邀请含组码，应视作入组凭据；不要分发私钥或服务器管理权限。
+
+客户端会正常验证 TLS 签名、有效期与名称，导入证书仅用于该服务器信任根。证书轮换需在服务停止后更换身份文件，并重新分发公开配置或邀请；相同地址更换证书会要求玩家确认，旧邀请无法自动信任新证书。更改游戏端口与轮换服务器证书无关。
+
+### 独立 LAN 白名单与服务参数
+
+生成新的 LAN 组码，不复用曾经过原版明文通道传输的组码；两个当前白名单存在相同组码时会拒绝启用 LAN。名单仍为每行 `NB1-` 加 64 位十六进制字符，可带空行和 `#` 注释。名单必须非空，正常启动时加载；修改后在对局结束时重启服务才能生效。
+
+```bash
+sudoedit /etc/netburrow/lan/allowed-groups.txt
+sudo chown root:netburrow /etc/netburrow/lan/allowed-groups.txt
+sudo chmod 0640 /etc/netburrow/lan/allowed-groups.txt
+```
+
+将以下四个参数加入原服务的 `ExecStart`，保留原有地址、成员上限和原版白名单。完整示例：
+
+```text
+ExecStart=/opt/netburrow/bin/netburrow-relay --bind 0.0.0.0:24872 --max-clients 1024 --allowed-groups-file /etc/netburrow/allowed-groups.txt --lan-bind 0.0.0.0:24873 --lan-allowed-groups-file /etc/netburrow/lan/allowed-groups.txt --lan-cert /etc/netburrow/lan/lan-cert.der --lan-key /etc/netburrow/lan/lan-key.der
+```
+
+使用与服务相同的运行账户和全部参数执行 `--check-config`，确认它可读取两份名单和身份文件。配置检查不启动监听，也不证明公网可达。按实际云安全组和防火墙放行所选 **UDP** LAN 端口；LAN 不监听该端口的 TCP，不提供 TCP 回退。两端玩家主动连接 Relay，不要求玩家在路由器做入站端口映射。
+
+修改 unit 后按既有部署流程 reload/restart，并确认原版和 LAN 各自的监听及日志。只看原版 `24872` 在线不能说明 `24873` 已开放；只看 NPC 在线或 nps 映射也不能证明本通道可用。更新回滚时保留证书及白名单；停用 LAN 可移除全部四个参数，不能留下一半参数。
+
+### 身份、恢复与资源边界
+
+- 每组最多 4 个逻辑成员，含恢复中的保留席位；一名房主、最多三名客机，无额外旁观队列。LAN 组与原版组相互独立。
+- 组码只证明持有入组凭据，不验证 Steam 账号。客户端与 Relay 之间使用 TLS，Relay 能读取载荷；这不是玩家之间的端到端加密，同组恶意成员仍可向房主发送数据。
+- 恢复凭据至少 256 位随机数，仅在客户端和服务器内存中保留，经 TLS 传递，不写配置或日志。连接失效后保留原成员/房主角色 30 秒；新连接经认证原子替换旧连接，客户端确认快照后恢复，旧清理回调不能移除新连接。
+- 房主恢复期间不允许别人接管；房主主动离开或保留期满会关闭工具房间，其他成员留组等待。服务重启会失去全部恢复状态，必须安排在对局结束后，不能宣称重启后无损续局。
+- 原始游戏数据报限定 1–1200 字节，根据 QUIC 路径容量最多两片重组。初始每客机容量上限为 64 项和 128 KiB，短缓存寿命 100 ms，另有组及 16 MiB 全局预算；拥塞、非法和旧代数据丢弃，由游戏自身处理重传。原版 64 MiB 预算不用于 LAN。
+- 工具的通道就绪、到服务器 RTT 和双向数据观察不能证明游戏开房或加入成功。LAN 本次源码交付未经过构建、真实扩展或公网联机验证，不据此宣称四人对局、断网恢复或特定防火墙环境已经可用。
+
 ## 更新已有服务：切换和回滚
 
 仅在构建、测试和配置检查通过后，安排一局结束后的短暂停服。把下列变量改为核查得到的真实值，保持既有布局；`$SOURCE_ID` 对 Git 和 ZIP 路径都已定义。
@@ -163,9 +218,9 @@ sudo systemctl start "$SERVICE"
 sudo systemctl status "$SERVICE" --no-pager
 ```
 
-如果启动、监听或小范围连接检查失败，停止 service，把记录的 `$BACKUP_BINARY` 复制回 `$CURRENT_BINARY`，再启动；不要删除旧二进制。成功后仍保留旧 binary 和来源标识。更新不应新增端口或修改全局 systemd/journald 设置。
+如果启动、监听或小范围连接检查失败，停止 service，把记录的 `$BACKUP_BINARY` 复制回 `$CURRENT_BINARY`，再启动；不要删除旧二进制。成功后仍保留旧 binary 和来源标识。普通更新不新增端口或修改全局 systemd/journald 设置；首次启用 LAN 时仅按上述已授权配置新增其专用 UDP 端口。回滚到不支持 LAN 的旧二进制时还需恢复旧 unit 参数，保留新身份和名单供后续使用。
 
-## 成员状态与兼容性
+## 原版成员状态与兼容性
 
 本版本增加同组成员状态同步。客户端约每 3 秒上报可选显示名、游戏阶段、到 Relay 的 RTT、实际传输状态和累计收发数；Relay 按真实连接归属给同组已订阅客户端发送快照，成员断开或重启游戏时清除旧统计。RTT 不是玩家之间的端到端延迟，状态不落盘。
 
@@ -179,7 +234,7 @@ sudo systemctl status "$SERVICE" --no-pager
 
 新版客户端遇到恢复拒绝仍在 120 秒总预算内重试。Relay 仅在原会话不存在时，以现有 Error 消息返回 `session resume unavailable; rejoin allowed`，明确允许客户端在新连接上重新 Join；Join 仍检查组白名单，Bind 仍检查游戏身份唯一性。仍存在但凭据错误或状态无效的会话不获得该许可；已过期会话先由原清理逻辑移除，随后才允许重新加入。旧客户端收到此错误仍按原逻辑结束恢复，旧 Relay 不返回许可时新版客户端只重试原会话。`session_resume_rejected` 日志记录拒绝类型和原因，不记录恢复凭据。
 
-状态仅存内存，服务重启后只能尝试重新加入，不能恢复旧会话的可靠数据。客户端保留存活的 Hook、重新绑定同一游戏实例，丢弃旧 Relay 队列与重放记录，并重新协商恢复能力。不能保证游戏无损续局，因此仍应在对局结束后更新服务器。客户端需成套更新 helper/Hook。恢复后该客户端本次启用固定走 TCP。无需新增端口、依赖、配置或磁盘状态。本地回环和 x86 宿主测试不能代替公网四人续局验证。
+原版恢复状态仅存内存，服务重启后只能尝试重新加入，不能恢复旧会话的可靠数据。客户端保留存活的 Hook、重新绑定同一游戏实例，丢弃旧 Relay 队列与重放记录，并重新协商恢复能力。不能保证游戏无损续局，因此仍应在对局结束后更新服务器。客户端需成套更新 helper/Hook。恢复后该客户端本次启用固定走 TCP。原版恢复本身无需新增端口、依赖、配置或磁盘状态；这些行为和 120 秒窗口不适用于 LAN。本地回环和 x86 宿主测试不能代替公网四人续局验证。
 
 Relay 把 stderr 交给 systemd journal。在前述停服切换之前核查 `StandardOutput`、`StandardError` 和 `SyslogIdentifier`；只有 stderr 尚未交给 journal 时，才创建本服务的 drop-in，随该次服务重启生效：
 

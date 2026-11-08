@@ -46,8 +46,12 @@ impl NetBurrowApp {
                 {
                     match netburrow_core::new_group() {
                         Ok(group) => {
-                            self.settings.group = group;
-                            self.notice = None;
+                            if self.lan_selected() {
+                                self.set_lan_group(group);
+                            } else {
+                                self.settings.group = group;
+                                self.notice = None;
+                            }
                         }
                         Err(error) => self.notice = Some(error),
                     }
@@ -67,11 +71,12 @@ impl NetBurrowApp {
                 ui.horizontal(|ui| {
                     // Leave exactly enough room for the three 34 px icon buttons that follow.
                     let icons_width = 3.0 * (34.0 + ui.spacing().item_spacing.x);
+                    let mut input = self.settings.group.clone();
                     let response = ui
                         .add_enabled_ui(enabled, |ui| {
                             ui.add_sized(
                                 [ui.available_width() - icons_width, 36.0],
-                                egui::TextEdit::singleline(&mut self.settings.group)
+                                egui::TextEdit::singleline(&mut input)
                                     .id(egui::Id::new("group-code"))
                                     .font(egui::FontId::proportional(16.0))
                                     .frame(egui::Frame::NONE)
@@ -86,8 +91,15 @@ impl NetBurrowApp {
                         self.view.history_selection = None;
                     }
                     if response.changed() {
-                        self.view.history_filter = self.settings.group.clone();
-                        self.view.history_open = true;
+                        let pasted = lan_ui::pasted_invite(ui, &response);
+                        if self.try_lan_invite(pasted.as_deref().unwrap_or(&input)) {
+                            response.surrender_focus();
+                            self.view.history_open = false;
+                        } else {
+                            self.settings.group = input;
+                            self.view.history_filter = self.settings.group.clone();
+                            self.view.history_open = true;
+                        }
                         self.view.history_selection = None;
                     }
                     ui.add_enabled_ui(enabled, |ui| {
@@ -100,7 +112,9 @@ impl NetBurrowApp {
                         if widgets::icon_button(ui, icons::Action::Paste, netburrow_core::text!("粘贴组码", "Paste group code")).clicked() {
                             match clipboard::read_text() {
                                 Ok(group) => {
-                                    self.settings.group = group;
+                                    if !self.try_lan_invite(&group) {
+                                        self.settings.group = group;
+                                    }
                                     self.view.history_open = false;
                                 }
                                 Err(error) => self.notice = Some(error),
@@ -120,7 +134,7 @@ impl NetBurrowApp {
         } else {
             netburrow_core::text!("与朋友使用相同服务器和组码", "Use the same server and group code as your friends")
         });
-        if !enabled {
+        if !enabled || self.lan_selected() || self.lan_prompt_open() {
             self.view.history_open = false;
         }
         if !self.view.history_open {

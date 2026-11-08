@@ -1,4 +1,4 @@
-use crate::Settings;
+use crate::{Settings, lan_settings::ConnectionMode};
 use std::{
     sync::{Arc, Mutex},
     thread::JoinHandle,
@@ -36,6 +36,7 @@ impl PeerInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub mode: ConnectionMode,
     pub relay_recovering: bool,
     pub relay_recoveries: u64,
     pub ipc_recoveries: u64,
@@ -116,6 +117,13 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn steam_hooked_game_running() -> bool {
+        #[cfg(windows)]
+        { runtime::steam_hooked_game_running() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     pub fn start(settings: Settings) -> Result<Self, String> {
         crate::diagnostics::record(
             "INFO",
@@ -218,6 +226,13 @@ mod runtime {
     };
 
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
+    static HOOKED_GAMES: Mutex<Vec<Arc<ProcessMonitor>>> = Mutex::new(Vec::new());
+
+    pub(super) fn steam_hooked_game_running() -> bool {
+        let mut games = HOOKED_GAMES.lock().unwrap_or_else(|error| error.into_inner());
+        games.retain(|game| game.state() != ProcessState::Exited);
+        !games.is_empty()
+    }
     use netburrow_protocol::{
         IPC_CAPABILITIES,
         local::{IPC_TIMEOUT, IPC_WARNING},
@@ -791,6 +806,12 @@ mod runtime {
             return Err(e);
         }
         let process_monitor = Arc::new(process_monitor);
+        {
+            // 注入器收到凭据后可能先加载 DLL，再建立 IPC。停止工具也不能解除这个约束。
+            let mut games = HOOKED_GAMES.lock().unwrap_or_else(|error| error.into_inner());
+            games.retain(|game| game.state() != ProcessState::Exited);
+            games.push(process_monitor.clone());
+        }
         let (observed, monitor) = watch::channel(process_monitor.state());
         let watched_process = process_monitor.clone();
         let monitor_task = tokio::spawn(async move {

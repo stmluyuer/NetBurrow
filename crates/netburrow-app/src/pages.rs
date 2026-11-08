@@ -95,7 +95,12 @@ impl NetBurrowApp {
         }
     }
     pub(super) fn connection_editable(&self) -> bool {
-        self.client.is_none() && self.preflight.is_none()
+        self.client.is_none()
+            && self.preflight.is_none()
+            && !self.lan_busy()
+            && !self.lan_prompt_open()
+            && !self.quit_requested.load(Ordering::Acquire)
+            && self.update_check.activity != update_check::Activity::Preparing
     }
     pub(super) fn open_settings(&mut self) {
         if self.view.game_draft.is_none() {
@@ -256,7 +261,7 @@ impl NetBurrowApp {
                             .on_hover_text(netburrow_core::text!("导出日志、诊断和最近完整崩溃记录为 ZIP；包含转储时可能较大", "Export logs, diagnostics, and the latest complete crash capture as ZIP. Dumps may make the file large."))
                             .clicked()
                         {
-                            self.begin_diagnostic_bundle(ui.ctx());
+                            self.begin_diagnostic_bundle(ui.ctx(), false);
                         }
                         if widgets::button(ui, widgets::Kind::Secondary, None, netburrow_core::text!("导出诊断", "Export diagnostics"), Vec2::new(0.0, 32.0)).clicked() {
                             self.export_diagnostics();
@@ -277,7 +282,9 @@ impl NetBurrowApp {
                             self.view.log_follow = true;
                         }
                     });
-                    self.crash_capture_ui(ui);
+                    if !self.lan_selected() {
+                        self.crash_capture_ui(ui);
+                    }
                     if let Some(path) = self.diagnostic_export.clone() {
                         if widgets::button(ui, widgets::Kind::Ghost, Some(icons::Action::Folder), netburrow_core::text!("打开导出位置", "Show exported file"), Vec2::new(0.0, 30.0)).clicked() {
                             self.open_folder(&path, true);
@@ -316,18 +323,20 @@ impl NetBurrowApp {
                 }
             });
     }
-    fn begin_diagnostic_bundle(&mut self, context: &egui::Context) {
+    fn begin_diagnostic_bundle(&mut self, context: &egui::Context, steam_crash: bool) {
         if self.diagnostic_bundle.is_some() {
             return;
         }
         let settings = self.settings.clone();
         let snapshot = self.diagnostic_snapshot();
+        let lan = (self.lan_selected() && !steam_crash)
+            .then(|| self.lan_diagnostic_snapshot());
         let context = context.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         match std::thread::Builder::new()
             .name("diagnostics-bundle".into())
             .spawn(move || {
-                let _ = sender.send(diagnostics_bundle::export(&settings, &snapshot));
+                let _ = sender.send(diagnostics_bundle::export(&settings, &snapshot, lan.as_ref()));
                 context.request_repaint();
             })
         {
@@ -391,7 +400,7 @@ impl NetBurrowApp {
         }
         if self.pending_crash_bundle && self.diagnostic_bundle.is_none() {
             self.pending_crash_bundle = false;
-            self.begin_diagnostic_bundle(context);
+            self.begin_diagnostic_bundle(context, true);
             self.diagnostic_bundle_automatic = self.diagnostic_bundle.is_some();
         }
     }
@@ -483,6 +492,10 @@ impl NetBurrowApp {
         }
     }
     fn check_content(&mut self, ui: &mut egui::Ui) {
+        if self.lan_selected() {
+            self.lan_diagnostics_ui(ui);
+            return;
+        }
         widgets::section(ui, netburrow_core::text!("当前连接", "Connection"), |ui| {
             ui.horizontal(|ui| {
                 let (status, tone) = self.status_label();
@@ -613,9 +626,8 @@ impl NetBurrowApp {
         }
         ui.add_space(6.0);
         let query = self.view.log_query.to_lowercase();
-        let lines: Vec<_> = self
-            .last_snapshot
-            .logs
+        let logs = if self.lan_selected() { self.lan_log_lines() } else { &self.last_snapshot.logs };
+        let lines: Vec<_> = logs
             .iter()
             .filter(|line| line.to_lowercase().contains(&query))
             .collect();

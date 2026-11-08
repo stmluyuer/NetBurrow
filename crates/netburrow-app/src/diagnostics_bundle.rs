@@ -15,8 +15,12 @@ pub(super) struct Bundle {
 pub(super) fn export(
     settings: &netburrow_core::Settings,
     snapshot: &netburrow_core::Snapshot,
+    lan: Option<&netburrow_core::lan::LanSnapshot>,
 ) -> Result<Bundle, String> {
-    let report = netburrow_core::export_report(settings, snapshot)?;
+    let report = match lan {
+        Some(snapshot) => netburrow_core::export_lan_report(snapshot)?,
+        None => netburrow_core::export_report(settings, snapshot)?,
+    };
     bundle_to(
         report.parent().unwrap(),
         &netburrow_core::diagnostics::directory(),

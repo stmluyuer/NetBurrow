@@ -63,8 +63,14 @@ impl NetBurrowApp {
 
     fn home_content(&mut self, ui: &mut egui::Ui) {
         self.header_ui(ui);
+        ui.add_space(12.0);
+        self.mode_switch_ui(ui);
         ui.add_space(16.0);
-        self.status_card(ui);
+        if self.lan_selected() {
+            self.lan_status_card(ui);
+        } else {
+            self.status_card(ui);
+        }
         self.notice_ui(ui);
         ui.add_space(20.0);
         self.group_header(ui);
@@ -73,12 +79,20 @@ impl NetBurrowApp {
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                self.group_field(ui);
-                ui.add_space(4.0);
-                self.profile_rows(ui);
+                if self.lan_selected() {
+                    self.lan_group_ui(ui);
+                } else {
+                    self.group_field(ui);
+                    ui.add_space(4.0);
+                    self.profile_rows(ui);
+                }
             });
         ui.add_space(20.0);
-        self.members_ui(ui);
+        if self.lan_selected() {
+            self.lan_members_ui(ui);
+        } else {
+            self.members_ui(ui);
+        }
         ui.add_space(8.0);
     }
 
@@ -258,13 +272,15 @@ impl NetBurrowApp {
             } else {
                 netburrow_core::text!("启用联机", "Go online")
             };
-            if widgets::button(
-                ui,
-                if active || checking { widgets::Kind::Secondary } else { widgets::Kind::Primary },
-                Some(icons::Action::Power),
-                label,
-                Vec2::new(ui.available_width(), 46.0),
-            )
+            if ui.add_enabled_ui(active || checking || !self.lan_prompt_open(), |ui| {
+                widgets::button(
+                    ui,
+                    if active || checking { widgets::Kind::Secondary } else { widgets::Kind::Primary },
+                    Some(icons::Action::Power),
+                    label,
+                    Vec2::new(ui.available_width(), 46.0),
+                )
+            }).inner
             .clicked()
             {
                 if active || checking {

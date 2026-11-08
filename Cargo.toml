@@ -23,6 +23,14 @@ tokio = { version = "=1.52.3", features = ["rt-multi-thread", "macros", "net", "
 getrandom = "=0.3.4"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.150"
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "=0.14.8", default-features = false, features = ["ring"] }
+base64 = "=0.23.1"
+bytes = "=1.11.1"
+socket2 = { version = "=0.6.4", features = ["all"] }
+sha2 = "=0.11.1"
+subtle = "=2.6.1"
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp", "Win32_System_Diagnostics_Debug",

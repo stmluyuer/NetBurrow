@@ -1,4 +1,4 @@
-use crate::Settings;
+use crate::{Settings, lan::LanStartRequest};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +36,36 @@ impl PreflightReport {
             detail: detail.into(),
         });
     }
+}
+
+pub(crate) fn steam_hook_lan_error() -> &'static str {
+    crate::text!(
+        "游戏已被原版联机接入，请先关闭游戏",
+        "The running game was attached in Steam mode. Close the game first."
+    )
+}
+
+pub fn preflight_lan(request: &LanStartRequest, steam_hook_still_present: bool) -> PreflightReport {
+    let mut report = PreflightReport::default();
+    report.add(
+        crate::text!("服务器配置", "Server configuration"),
+        CheckLevel::Passed,
+        crate::text!("已读取服务器证书；服务器身份在连接时确认。", "The server certificate was read. Server identity is checked when connecting."),
+    );
+    report.add(
+        crate::text!("本地代理监听", "Local proxy listener"),
+        CheckLevel::Info,
+        crate::text_format!("首选端口 {}；启用时绑定本地端口。", "Preferred port {}. The local port is bound when enabling.", request.preferred_port()),
+    );
+    report.add(
+        crate::text!("游戏端口占用观察", "Game port observation"),
+        CheckLevel::Info,
+        crate::text!("取得房主身份后观察游戏端口。", "The game port is observed after acquiring the host role."),
+    );
+    if steam_hook_still_present || crate::Client::steam_hooked_game_running() {
+        report.add(crate::text!("游戏进程", "Game process"), CheckLevel::Failed, steam_hook_lan_error());
+    }
+    report
 }
 
 /// Runs on the caller's background worker. Does not launch the game or inject a DLL.

@@ -57,6 +57,10 @@ impl AllowedGroups {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.0.iter().any(|group| other.contains(group))
+    }
 }
 
 #[cfg(test)]

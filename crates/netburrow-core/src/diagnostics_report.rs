@@ -38,13 +38,47 @@ pub fn export_report(settings: &Settings, snapshot: &Snapshot) -> Result<PathBuf
     .map_err(|error| crate::text_format!("无法导出诊断：{error}", "Cannot export diagnostics: {error}"))
 }
 
+pub fn export_lan_report(snapshot: &crate::lan::LanSnapshot) -> Result<PathBuf, String> {
+    use std::fmt::Write as _;
+    let mut report = crate::text_format!(
+        "NetBurrow 诊断信息\n版本：{}\n模式：LAN\n",
+        "NetBurrow diagnostics\nVersion: {}\nMode: LAN\n",
+        env!("CARGO_PKG_VERSION"),
+    );
+    let _ = writeln!(
+        report,
+        "phase={:?} role={:?} room={:?} member={:?} connection={:?} error={:?}\npreferred_port={} guest_port={:?} host_port={:?} guest_listening={} route_ready={} game_port_observed={}\nrecovered={} recovery_attempt={} recovery_remaining_ms={:?} rtt_ms={:?}\nobservation={:?}\nroutes={:?}\nstats={:?}",
+        snapshot.phase, snapshot.role, snapshot.room, snapshot.member, snapshot.connection, snapshot.error,
+        snapshot.preferred_port, snapshot.guest_port, snapshot.host_port, snapshot.guest_listening,
+        snapshot.route_ready, snapshot.game_port_observed, snapshot.recovered, snapshot.recovery_attempt,
+        snapshot.recovery_remaining.map(|remaining| remaining.as_millis()), snapshot.rtt_ms,
+        snapshot.observation, snapshot.routes, snapshot.stats,
+    );
+    for member in &snapshot.members {
+        let _ = writeln!(
+            report,
+            "member={} role={:?} recovering={} route_ready={} observation={:?} rtt_ms={:?}",
+            member.id, member.role, member.recovering, member.route_ready, member.observation, member.rtt_ms,
+        );
+    }
+    report.push_str(crate::text!("\n最近状态\n", "\nRecent status\n"));
+    for line in &snapshot.logs {
+        let _ = writeln!(report, "{line}");
+    }
+    write_report(&crate::config_directory().join("diagnostics"), &report)
+        .map_err(|error| crate::text_format!("无法导出诊断：{error}", "Cannot export diagnostics: {error}"))
+}
+
 fn export_to(
     destination: &Path,
     logs: &Path,
     settings: &Settings,
     snapshot: &Snapshot,
 ) -> io::Result<PathBuf> {
-    let report = build_report(logs, settings, snapshot);
+    write_report(destination, &build_report(logs, settings, snapshot))
+}
+
+fn write_report(destination: &Path, report: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(destination)?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

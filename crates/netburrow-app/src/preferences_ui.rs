@@ -2,6 +2,10 @@ use super::*;
 
 impl NetBurrowApp {
     pub(super) fn game_settings_ui(&mut self, ui: &mut egui::Ui) {
+        if self.lan_selected() {
+            self.lan_preferences_ui(ui);
+            return;
+        }
         let enabled = self.connection_editable();
         let draft = self
             .view

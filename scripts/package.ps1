@@ -328,6 +328,13 @@ license = "MIT"
 netburrow-protocol = { path = "crates/netburrow-protocol" }
 tokio = { version = "=1.52.3", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 getrandom = "=0.3.4"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.150"
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "=0.14.8", default-features = false, features = ["ring"] }
+base64 = "=0.23.1"
+subtle = "=2.6.1"
 
 [profile.release]
 lto = "thin"

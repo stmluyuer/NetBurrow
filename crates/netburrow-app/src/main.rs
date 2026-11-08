@@ -8,6 +8,7 @@ mod window_state;
 mod startup;
 mod connection_ui;
 mod layout;
+mod lan_ui;
 mod preferences_ui;
 mod pages;
 mod recent_ui;
@@ -98,6 +99,7 @@ struct NetBurrowApp {
     #[cfg(windows)]
     installing_update: Option<update_package::PreparedUpdate>,
     client: Option<Client>,
+    lan: lan_ui::LanUi,
     last_snapshot: Snapshot,
     notice: Option<String>,
     config_error: Option<String>,
@@ -177,6 +179,7 @@ impl NetBurrowApp {
             #[cfg(windows)]
             installing_update: None,
             client: None,
+            lan: lan_ui::LanUi::load(smoke_test),
             last_snapshot: Snapshot::default(),
             notice: font_notice,
             config_error,
@@ -287,6 +290,7 @@ impl NetBurrowApp {
     }
 
     fn stop(&mut self) {
+        self.stop_lan();
         self.crash_capture.stop();
         if self.preflight.take().is_some() { self.notice = Some(netburrow_core::text!("检查已取消", "Check canceled").into()); }
         self.active_settings = None;
@@ -302,8 +306,13 @@ impl NetBurrowApp {
         }
     }
 
-    fn poll_core(&mut self) {
+    fn poll_core(&mut self, context: &egui::Context) {
         self.poll_preflight();
+        let background = context.input(|input| !input.focused || input.viewport().minimized == Some(true));
+        self.poll_lan(background);
+        if self.lan_selected() {
+            return;
+        }
         if let Some(client) = &self.client {
             self.last_snapshot = client.snapshot();
         }
@@ -333,11 +342,21 @@ impl NetBurrowApp {
     }
 
     fn export_diagnostics_at(&mut self, freeze: bool) {
-        let snapshot = self.diagnostic_snapshot();
-        let report = if freeze {
-            netburrow_core::export_freeze_report(&self.settings, &snapshot)
+        let report = if self.lan_selected() {
+            let mut snapshot = self.lan_diagnostic_snapshot();
+            if freeze {
+                let marker = netburrow_core::text!("现场标记：用户观察到对局画面不推进。", "Freeze marker: the user observed gameplay not advancing.");
+                netburrow_core::diagnostics::record("INFO", "lan freeze", marker);
+                snapshot.logs.push(marker.into());
+            }
+            netburrow_core::export_lan_report(&snapshot)
         } else {
-            netburrow_core::export_report(&self.settings, &snapshot)
+            let snapshot = self.diagnostic_snapshot();
+            if freeze {
+                netburrow_core::export_freeze_report(&self.settings, &snapshot)
+            } else {
+                netburrow_core::export_report(&self.settings, &snapshot)
+            }
         };
         match report {
             Ok(path) => {
@@ -374,6 +393,7 @@ impl NetBurrowApp {
 
 impl eframe::App for NetBurrowApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.wait_for_lan_stop();
         if self.smoke_test.is_none() {
             if let Some(placement) = window_state::capture() {
                 if let Err(error) = netburrow_core::save_window_placement(placement) {
@@ -406,7 +426,7 @@ impl eframe::App for NetBurrowApp {
         if self.quit_requested.load(Ordering::Acquire) {
             self.stop();
         }
-        self.poll_core();
+        self.poll_core(context);
         self.poll_diagnostic_bundle();
         self.poll_crash_capture(context);
         if self.update_check_at.is_some_and(|at| Instant::now() >= at) && !self.update_check.is_busy() {
@@ -419,6 +439,7 @@ impl eframe::App for NetBurrowApp {
             let result = (|| {
                 update_package::ensure_game_exited()?;
                 self.stop();
+                self.wait_for_lan_stop();
                 update_package::ensure_game_exited()?;
                 if let Some(placement) = window_state::capture() {
                     netburrow_core::save_window_placement(placement)?;
@@ -443,25 +464,35 @@ impl eframe::App for NetBurrowApp {
             self.quit_requested.store(true, Ordering::Release);
             context.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if context.input(|input| input.viewport().close_requested())
-            && self.settings.minimize_on_close
-            && !self.quit_requested.load(Ordering::Acquire)
-            && self.smoke_test.is_none()
-        {
-            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            context.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        if context.input(|input| input.viewport().close_requested()) {
+            if self.settings.minimize_on_close
+                && !self.quit_requested.load(Ordering::Acquire)
+                && self.smoke_test.is_none()
+            {
+                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                context.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            } else if self.lan_busy() {
+                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.quit_requested.store(true, Ordering::Release);
+                self.stop();
+            }
+        }
+        if self.quit_requested.load(Ordering::Acquire) && !self.lan_busy() {
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         context.request_repaint_after(Duration::from_millis(400));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.main_ui(ui);
+        self.lan_prompts_ui(ui.ctx());
     }
 }
 
 impl Drop for NetBurrowApp {
     fn drop(&mut self) {
         self.stop();
+        self.wait_for_lan_stop();
     }
 }
 

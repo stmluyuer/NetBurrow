@@ -3,8 +3,12 @@
 
 mod allowed_groups;
 mod diagnostics;
+mod lan;
+mod lan_identity;
 
 pub use allowed_groups::AllowedGroups;
+pub use lan::Config as LanConfig;
+pub use lan_identity::init_lan_identity;
 
 const GROUP_NOT_ALLOWED: &str = "group is not allowed";
 
@@ -92,6 +96,19 @@ impl Config {
         }
         Ok(())
     }
+
+    pub fn validate_with_lan(&self, lan: &LanConfig) -> io::Result<()> {
+        self.validate()?;
+        self.check_lan_groups(lan)?;
+        lan.validate()
+    }
+
+    fn check_lan_groups(&self, lan: &LanConfig) -> io::Result<()> {
+        if self.allowed_groups.overlaps(&lan.allowed_groups) {
+            return Err(invalid("Steam and LAN allowed-groups files must use different group codes"));
+        }
+        Ok(())
+    }
 }
 
 pub struct RelayHandle {
@@ -141,6 +158,40 @@ where
 {
     let (tcp, udp, _) = bind_sockets(&config).await?;
     run(tcp, udp, config, shutdown).await
+}
+
+/// 两个通道都成功绑定后才启动任一通道，并共享同一个停机信号。
+pub async fn serve_with_lan<F>(config: Config, lan: LanConfig, shutdown: F) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    config.check_lan_groups(&lan)?;
+    let (tcp, udp, _) = bind_sockets(&config).await?;
+    let endpoint = lan.bind()?;
+    let (stopping, _) = watch::channel(false);
+    let steam = run(tcp, udp, config, wait_for_stop(stopping.subscribe()));
+    let lan = lan::run(endpoint, lan, wait_for_stop(stopping.subscribe()));
+    tokio::pin!(steam, lan);
+
+    tokio::select! {
+        steam_result = &mut steam => {
+            stopping.send_replace(true);
+            steam_result.and(lan.await)
+        }
+        lan_result = &mut lan => {
+            stopping.send_replace(true);
+            lan_result.and(steam.await)
+        }
+        _ = shutdown => {
+            stopping.send_replace(true);
+            let (steam, lan) = tokio::join!(steam, lan);
+            steam.and(lan)
+        }
+    }
+}
+
+async fn wait_for_stop(mut stopping: watch::Receiver<bool>) {
+    let _ = stopping.wait_for(|stopping| *stopping).await;
 }
 
 async fn bind_sockets(config: &Config) -> io::Result<(TcpListener, Arc<UdpSocket>, SocketAddr)> {
