@@ -1,6 +1,6 @@
 use super::*;
 use crate::{LanInvite, new_group};
-use netburrow_relay::{AllowedGroups, Config, LanConfig, init_lan_identity, serve_with_lan};
+use netburrow_relay::{AllowedGroups, Config, LanConfig, LanPublicConfig, init_lan_identity, serve_with_lan};
 use std::{
     fs, io,
     net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket},
@@ -51,6 +51,32 @@ fn endpoint(port: u16) -> SocketAddr {
 
 fn reserve() -> StdUdpSocket {
     StdUdpSocket::bind(endpoint(0)).unwrap()
+}
+
+fn start_relay(
+    reservation: StdUdpSocket,
+    identity: &TestIdentity,
+    group: &str,
+    public: Option<LanPublicConfig>,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<io::Result<()>>) {
+    let relay_config = Config {
+        bind: endpoint(0),
+        allowed_groups: AllowedGroups::parse(&new_group().unwrap()).unwrap(),
+        ..Config::default()
+    };
+    let lan_config = LanConfig {
+        bind: reservation.local_addr().unwrap(),
+        allowed_groups: AllowedGroups::parse(group).unwrap(),
+        cert: identity.path().join("lan-cert.der"),
+        key: identity.path().join("lan-key.der"),
+        public,
+    };
+    drop(reservation);
+    let (relay_stop, relay_stopping) = oneshot::channel();
+    let relay = tokio::spawn(serve_with_lan(relay_config, lan_config, async move {
+        let _ = relay_stopping.await;
+    }));
+    (relay_stop, relay)
 }
 
 async fn wait_for(client: &LanClient, duration: Duration, predicate: impl Fn(&LanSnapshot) -> bool) -> LanSnapshot {
@@ -123,7 +149,7 @@ async fn gate_proxy(
 
 async fn echo_game_packet(
     guest_game: &UdpSocket,
-    guest_port: u16,
+    relay_address: SocketAddr,
     host_game: &UdpSocket,
     marker: u8,
 ) -> SocketAddr {
@@ -132,7 +158,7 @@ async fn echo_game_packet(
     let mut receive = [0u8; 1201];
     timeout(WAIT, async {
         loop {
-            guest_game.send_to(&payload, endpoint(guest_port)).await.unwrap();
+            guest_game.send_to(&payload, relay_address).await.unwrap();
             let Ok(Ok((size, source))) =
                 timeout(Duration::from_millis(200), host_game.recv_from(&mut receive)).await
             else {
@@ -148,7 +174,7 @@ async fn echo_game_packet(
                 continue;
             };
             if &receive[..size] == payload.as_slice() {
-                assert_eq!(proxy, endpoint(guest_port));
+                assert_eq!(proxy, relay_address);
                 return source;
             }
         }
@@ -187,22 +213,7 @@ async fn lan_tls_forwarding_keeps_game_socket_on_resume_and_role_handoff() {
 
     let identity = TestIdentity::new(relay_address);
     let group = new_group().unwrap();
-    let (relay_stop, relay_stopping) = oneshot::channel();
-    let relay_config = Config {
-        bind: endpoint(0),
-        allowed_groups: AllowedGroups::parse(&new_group().unwrap()).unwrap(),
-        ..Config::default()
-    };
-    let lan_config = LanConfig {
-        bind: relay_address,
-        allowed_groups: AllowedGroups::parse(&group).unwrap(),
-        cert: identity.path().join("lan-cert.der"),
-        key: identity.path().join("lan-key.der"),
-    };
-    drop(relay_port);
-    let relay = tokio::spawn(serve_with_lan(relay_config, lan_config, async move {
-        let _ = relay_stopping.await;
-    }));
+    let (relay_stop, relay) = start_relay(relay_port, &identity, &group, None);
 
     let mut host_server = identity.server();
     host_server.address = proxy_address.to_string();
@@ -225,7 +236,7 @@ async fn lan_tls_forwarding_keeps_game_socket_on_resume_and_role_handoff() {
     let guest_game = UdpSocket::bind(endpoint(0)).await.unwrap();
     let ready = wait_for(&guest, WAIT, |snapshot| snapshot.route_ready).await;
     assert_eq!(ready.guest_port, Some(guest_port));
-    let game_source = echo_game_packet(&guest_game, guest_port, &host_game, 1).await;
+    let game_source = echo_game_packet(&guest_game, endpoint(guest_port), &host_game, 1).await;
     assert_ne!(game_source.port(), host_port);
     wait_for(&guest, WAIT, |snapshot| snapshot.observation.sent && snapshot.observation.received).await;
 
@@ -241,7 +252,7 @@ async fn lan_tls_forwarding_keeps_game_socket_on_resume_and_role_handoff() {
     }).await;
     assert_eq!(resumed_guest.routes[0].flow, ready.routes[0].flow);
     assert_eq!(resumed_guest.guest_port, Some(guest_port));
-    assert_eq!(echo_game_packet(&guest_game, guest_port, &host_game, 2).await, game_source);
+    assert_eq!(echo_game_packet(&guest_game, endpoint(guest_port), &host_game, 2).await, game_source);
 
     action(&host, LanAction::CloseRoom);
     let waiting = wait_for(&host, WAIT, |snapshot| snapshot.role == LanRole::WaitingGuestPort).await;
@@ -267,6 +278,45 @@ async fn lan_tls_forwarding_keeps_game_socket_on_resume_and_role_handoff() {
     let _guest_released = StdUdpSocket::bind(endpoint(guest_port)).unwrap();
     proxy.abort();
     let _ = proxy.await;
+    relay_stop.send(()).unwrap();
+    timeout(WAIT, relay).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn lan_direct_hosts_an_existing_game_for_two_raw_udp_guests() {
+    let host_game = UdpSocket::bind(endpoint(0)).await.unwrap();
+    let host_port = host_game.local_addr().unwrap().port();
+    let relay_port = reserve();
+    let public_port = reserve();
+    let public_address = public_port.local_addr().unwrap();
+    let identity = TestIdentity::new(relay_port.local_addr().unwrap());
+    let group = new_group().unwrap();
+    drop(public_port);
+    let public = LanPublicConfig { bind: public_address, address: public_address };
+    let (relay_stop, mut relay) = start_relay(relay_port, &identity, &group, Some(public));
+
+    let request = LanStartRequest::new_direct(identity.server(), &group, "host", host_port).unwrap();
+    let mut host = LanClient::start(request).unwrap();
+    let hosting = tokio::select! {
+        result = &mut relay => panic!("LAN relay exited before opening a public room: {result:?}"),
+        snapshot = wait_for(&host, WAIT, |snapshot| snapshot.public_endpoint == Some(public_address)) => snapshot,
+    };
+    assert_eq!(hosting.host_port, Some(host_port));
+    assert!(!hosting.guest_listening);
+
+    let first_game = UdpSocket::bind(endpoint(0)).await.unwrap();
+    let second_game = UdpSocket::bind(endpoint(0)).await.unwrap();
+    let first_source = echo_game_packet(&first_game, public_address, &host_game, 1).await;
+    let second_source = echo_game_packet(&second_game, public_address, &host_game, 2).await;
+    assert_ne!(first_source, second_source);
+    assert_eq!(echo_game_packet(&first_game, public_address, &host_game, 3).await, first_source);
+
+    action(&host, LanAction::CloseRoom);
+    let closed = wait_for(&host, WAIT, |snapshot| snapshot.room.is_none()).await;
+    assert_eq!(closed.public_endpoint, None);
+    assert!(!closed.guest_listening);
+
+    tokio::task::spawn_blocking(move || host.stop()).await.unwrap();
     relay_stop.send(()).unwrap();
     timeout(WAIT, relay).await.unwrap().unwrap().unwrap();
 }

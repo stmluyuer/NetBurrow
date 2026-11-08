@@ -7,7 +7,7 @@ mod lan;
 mod lan_identity;
 
 pub use allowed_groups::AllowedGroups;
-pub use lan::Config as LanConfig;
+pub use lan::{Config as LanConfig, PublicConfig as LanPublicConfig};
 pub use lan_identity::init_lan_identity;
 
 const GROUP_NOT_ALLOWED: &str = "group is not allowed";
@@ -160,7 +160,7 @@ where
     run(tcp, udp, config, shutdown).await
 }
 
-/// 两个通道都成功绑定后才启动任一通道，并共享同一个停机信号。
+/// 所有已配置的监听都成功绑定后才启动，并共享同一个停机信号。
 pub async fn serve_with_lan<F>(config: Config, lan: LanConfig, shutdown: F) -> io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -168,9 +168,10 @@ where
     config.check_lan_groups(&lan)?;
     let (tcp, udp, _) = bind_sockets(&config).await?;
     let endpoint = lan.bind()?;
+    let public_socket = lan.bind_public().await?;
     let (stopping, _) = watch::channel(false);
     let steam = run(tcp, udp, config, wait_for_stop(stopping.subscribe()));
-    let lan = lan::run(endpoint, lan, wait_for_stop(stopping.subscribe()));
+    let lan = lan::run(endpoint, public_socket, lan, wait_for_stop(stopping.subscribe()));
     tokio::pin!(steam, lan);
 
     tokio::select! {

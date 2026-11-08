@@ -1,9 +1,10 @@
 use std::{net::SocketAddr, path::PathBuf, process::ExitCode};
 
-use netburrow_relay::{AllowedGroups, Config, LanConfig, init_lan_identity, serve, serve_with_lan};
+use netburrow_relay::{AllowedGroups, Config, LanConfig, LanPublicConfig, init_lan_identity, serve, serve_with_lan};
 
 const USAGE: &str = "usage: netburrow-relay [--bind ADDRESS] [--max-clients COUNT] --allowed-groups-file PATH [--check-config]\n\
         optional LAN: --lan-bind ADDRESS --lan-allowed-groups-file PATH --lan-cert PATH --lan-key PATH\n\
+        optional public LAN: --lan-public-bind ADDRESS --lan-public-address ADDRESS\n\
         netburrow-relay init-lan-identity --directory PATH --address HOST:PORT --tls-name NAME";
 
 enum Action {
@@ -98,6 +99,8 @@ fn parse_args() -> Result<Action, String> {
     let mut lan_groups_path = None;
     let mut lan_cert = None;
     let mut lan_key = None;
+    let mut lan_public_bind = None;
+    let mut lan_public_address = None;
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().is_some_and(|arg| arg == "init-lan-identity") {
         args.next();
@@ -140,17 +143,34 @@ fn parse_args() -> Result<Action, String> {
             "--lan-key" => {
                 lan_key = Some(PathBuf::from(args.next().ok_or("--lan-key needs a path")?));
             }
+            "--lan-public-bind" => {
+                lan_public_bind = Some(args.next()
+                    .ok_or("--lan-public-bind needs an address")?
+                    .parse::<SocketAddr>()
+                    .map_err(|_| "invalid --lan-public-bind address")?);
+            }
+            "--lan-public-address" => {
+                lan_public_address = Some(args.next()
+                    .ok_or("--lan-public-address needs an address")?
+                    .parse::<SocketAddr>()
+                    .map_err(|_| "invalid --lan-public-address address")?);
+            }
             "--check-config" => check = true,
             "--help" | "-h" => return Err(String::new()),
             _ => return Err("unknown argument".into()),
         }
     }
+    let public = match (lan_public_bind, lan_public_address) {
+        (None, None) => None,
+        (Some(bind), Some(address)) => Some(LanPublicConfig { bind, address }),
+        _ => return Err("public LAN requires --lan-public-bind and --lan-public-address".into()),
+    };
     let lan = match (lan_bind, lan_groups_path, lan_cert, lan_key) {
-        (None, None, None, None) => None,
+        (None, None, None, None) if public.is_none() => None,
         (Some(bind), Some(groups_path), Some(cert), Some(key)) => {
             let allowed_groups = AllowedGroups::from_file(&groups_path)
                 .map_err(|error| format!("invalid LAN allowed-groups file: {error}"))?;
-            Some(LanConfig { bind, allowed_groups, cert, key })
+            Some(LanConfig { bind, allowed_groups, cert, key, public })
         }
         _ => return Err("LAN requires --lan-bind, --lan-allowed-groups-file, --lan-cert and --lan-key".into()),
     };

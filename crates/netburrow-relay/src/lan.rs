@@ -21,6 +21,7 @@ use netburrow_protocol::{
 use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, TransportConfig, VarInt};
 use subtle::ConstantTimeEq;
 use tokio::{
+    net::UdpSocket,
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
     time::{self, MissedTickBehavior},
@@ -42,12 +43,20 @@ const QUIC_RECEIVE_BYTES: usize = 8 * 1024;
 const ROOM_DATA_BYTES: usize = lan::MAX_GUESTS * lan::MAX_PENDING_BYTES;
 const DATA_SWEEP_INTERVAL: Duration = Duration::from_millis(20);
 const CONGESTION_DELAY: Duration = Duration::from_millis(2);
+const PUBLIC_GUEST_IDLE: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy)]
+pub struct PublicConfig {
+    pub bind: SocketAddr,
+    pub address: SocketAddr,
+}
 
 pub struct Config {
     pub bind: SocketAddr,
     pub allowed_groups: AllowedGroups,
     pub cert: PathBuf,
     pub key: PathBuf,
+    pub public: Option<PublicConfig>,
 }
 
 impl Config {
@@ -58,6 +67,9 @@ impl Config {
     fn server_config(&self) -> io::Result<quinn::ServerConfig> {
         if self.allowed_groups.is_empty() {
             return Err(invalid("a nonempty LAN allowed-groups file is required"));
+        }
+        if self.public.is_some_and(|public| !lan::valid_public_address(public.address)) {
+            return Err(invalid("invalid LAN public game address"));
         }
         let tls = lan_identity::load(&self.cert, &self.key)?;
         let mut transport = TransportConfig::default();
@@ -86,10 +98,20 @@ impl Config {
             io::Error::new(error.kind(), format!("cannot bind LAN QUIC listener: {error}"))
         })
     }
+
+    pub(crate) async fn bind_public(&self) -> io::Result<Option<UdpSocket>> {
+        let Some(public) = self.public else { return Ok(None) };
+        let socket = UdpSocket::bind(public.bind).await.map_err(|error| {
+            io::Error::new(error.kind(), format!("cannot bind LAN public UDP listener: {error}"))
+        })?;
+        socket.writable().await?;
+        Ok(Some(socket))
+    }
 }
 
 pub(crate) async fn run(
     endpoint: Endpoint,
+    public_socket: Option<UdpSocket>,
     config: Config,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
@@ -104,7 +126,15 @@ pub(crate) async fn run(
             lan::VERSION
         ),
     );
-    let state = Arc::new(Mutex::new(State::default()));
+    let public_socket = public_socket.map(Arc::new);
+    let public = config.public.zip(public_socket.clone()).map(|(config, socket)| PublicIngress {
+        address: config.address,
+        socket,
+        owner: None,
+    });
+    let state = Arc::new(Mutex::new(State { public, ..State::default() }));
+    // 完整接收再检查游戏上限，避免超长 UDP 报文被截断后误转发。
+    let mut public_buffer = vec![0; if public_socket.is_some() { 65536 } else { 0 }];
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let mut clients = JoinSet::new();
     let mut sweep = time::interval(DATA_SWEEP_INTERVAL);
@@ -117,6 +147,16 @@ pub(crate) async fn run(
     let result = loop {
         tokio::select! {
             _ = &mut shutdown => break Ok(()),
+            received = async { public_socket.as_ref().unwrap().recv_from(&mut public_buffer).await }, if public_socket.is_some() => {
+                match received {
+                    Ok((length, source)) if (1..=lan::MAX_PACKET_SIZE).contains(&length) => {
+                        state.lock().await.receive_public(source, &public_buffer[..length], Instant::now());
+                    }
+                    Ok(_) => {}
+                    Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused) => {}
+                    Err(error) => break Err(error),
+                }
+            }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
                     break Err(io::Error::other("LAN QUIC listener stopped"));
@@ -349,6 +389,7 @@ struct Generations {
     room: RoomId,
     game: GameId,
     route: RouteId,
+    public_member: MemberId,
 }
 
 fn advance(id: &mut u64) -> u64 {
@@ -366,6 +407,13 @@ struct Stats {
     dropped: u64,
 }
 
+struct PublicIngress {
+    socket: Arc<UdpSocket>,
+    address: SocketAddr,
+    // 原始 UDP 没有组码，整个公网端口在同一时刻只归一个组的房间使用。
+    owner: Option<Group>,
+}
+
 #[derive(Default)]
 struct State {
     groups: HashMap<Group, GroupState>,
@@ -373,6 +421,7 @@ struct State {
     member_count: usize,
     data_bytes: usize,
     stats: Stats,
+    public: Option<PublicIngress>,
 }
 
 impl State {
@@ -427,9 +476,14 @@ impl State {
     }
 
     fn control(&mut self, session: Session, message: Message, now: Instant) -> bool {
+        let public_address = match &self.public {
+            Some(public) if public.owner.is_none_or(|owner| owner == session.group) => Ok(public.address),
+            Some(_) => Err(ErrorCode::PublicBusy),
+            None => Err(ErrorCode::PublicUnavailable),
+        };
         let result = self.with_group(session.group, |room, generations, _| {
             room.expire(generations, now);
-            room.control(session, message, generations, now)
+            room.control(session, message, public_address, generations, now)
         });
         match result {
             Some(Control::Resumed) => {
@@ -457,9 +511,21 @@ impl State {
     fn receive(&mut self, session: Session, fragment: io::Result<Fragment<'_>>, now: Instant) {
         self.stats.received += 1;
         let accepted = fragment.ok().and_then(|fragment| {
+            let public_socket = self.public.as_ref().filter(|public| public.owner == Some(session.group))
+                .map(|public| public.socket.clone());
             self.with_group(session.group, |room, _, used_outside_room| {
-                room.receive(session, fragment, used_outside_room, now)
+                room.receive(session, fragment, public_socket.as_deref(), used_outside_room, now)
             })
+        });
+        if accepted != Some(true) {
+            self.stats.dropped += 1;
+        }
+    }
+
+    fn receive_public(&mut self, source: SocketAddr, payload: &[u8], now: Instant) {
+        let Some(group) = self.public.as_ref().and_then(|public| public.owner) else { return };
+        let accepted = self.with_group(group, |room, generations, outside_bytes| {
+            room.receive_public(source, payload, generations, outside_bytes, now)
         });
         if accepted != Some(true) {
             self.stats.dropped += 1;
@@ -489,6 +555,13 @@ impl State {
         let result = mutate(room, &mut self.generations, outside_bytes);
         self.member_count = outside_members + room.members.len();
         self.data_bytes = outside_bytes + room.data_bytes();
+        if let Some(public) = &mut self.public {
+            if room.has_public_room() {
+                public.owner = Some(group);
+            } else if public.owner == Some(group) {
+                public.owner = None;
+            }
+        }
         if room.members.is_empty() {
             self.groups.remove(&group);
         }
@@ -507,6 +580,11 @@ impl State {
         });
         self.member_count = members;
         self.data_bytes = bytes;
+        if let Some(public) = &mut self.public
+            && public.owner.is_some_and(|group| !self.groups.get(&group).is_some_and(GroupState::has_public_room))
+        {
+            public.owner = None;
+        }
     }
 
     fn publish(&self) {
@@ -540,13 +618,15 @@ struct RoomSlot {
     id: RoomId,
     host: MemberId,
     preparation: Option<Preparation>,
+    public_address: Option<SocketAddr>,
 }
 
 impl RoomSlot {
-    fn new(id: RoomId, host: MemberId, now: Instant) -> Self {
+    fn new(id: RoomId, host: MemberId, public_address: Option<SocketAddr>, now: Instant) -> Self {
         Self {
             id,
             host,
+            public_address,
             preparation: Some(Preparation {
                 remaining: lan::HOST_READY_TIMEOUT,
                 deadline: Some(now + lan::HOST_READY_TIMEOUT),
@@ -586,6 +666,9 @@ enum Control {
 
 impl GroupState {
     fn join(&mut self, group: Group, name: String, link: Link, now: Instant) -> Result<Session, ErrorCode> {
+        if self.has_public_room() {
+            return Err(ErrorCode::RoomTaken);
+        }
         if self.members.len() >= lan::MAX_MEMBERS {
             return Err(ErrorCode::GroupFull);
         }
@@ -663,6 +746,10 @@ impl GroupState {
         })
     }
 
+    fn has_public_room(&self) -> bool {
+        self.room.as_ref().is_some_and(|room| room.public_address.is_some())
+    }
+
     fn mark_recovering(&mut self, id: MemberId, generations: &mut Generations, now: Instant) -> bool {
         let Some(member) = self.members.get_mut(&id) else { return false };
         if member.resume_until.is_some() {
@@ -675,7 +762,8 @@ impl GroupState {
             room.suspend(now);
             let room = room.id;
             for flow in self.flows.values_mut() {
-                flow.invalidate(generations, false);
+                // 普通 UDP 客机无法重新申报就绪，恢复时保留它的原始来源和游戏关联。
+                flow.invalidate(generations, flow.public.is_some());
             }
             self.broadcast(Message::RoomSuspended { room });
         } else if let Some(flow) = self.flows.get_mut(&id) {
@@ -703,12 +791,17 @@ impl GroupState {
             && room.host == session.member
         {
             self.broadcast(Message::RoomOpened { request: None, room: room.id, host: room.host });
+            self.send_public_endpoint();
             self.prepare_guests();
         }
         Ok(Control::Resumed)
     }
 
     fn expire(&mut self, generations: &mut Generations, now: Instant) {
+        let flow_count = self.flows.len();
+        self.flows.retain(|_, flow| {
+            flow.public.as_ref().is_none_or(|peer| now.duration_since(peer.last_seen) < PUBLIC_GUEST_IDLE)
+        });
         for flow in self.flows.values_mut() {
             flow.expire(now);
         }
@@ -716,7 +809,7 @@ impl GroupState {
             .filter(|(_, member)| member.resume_until.is_some_and(|deadline| now >= deadline))
             .map(|(id, _)| *id)
             .collect();
-        let mut changed = !expired.is_empty();
+        let mut changed = !expired.is_empty() || self.flows.len() != flow_count;
         for id in expired {
             self.remove(id);
         }
@@ -769,6 +862,7 @@ impl GroupState {
         &mut self,
         session: Session,
         message: Message,
+        public_address: Result<SocketAddr, ErrorCode>,
         generations: &mut Generations,
         now: Instant,
     ) -> Control {
@@ -779,12 +873,13 @@ impl GroupState {
         }
         let request = match &message {
             Message::OpenRoom { request, .. }
+            | Message::OpenDirectRoom { request, .. }
             | Message::CloseRoom { request, .. }
             | Message::RestartRoom { request, .. }
             | Message::ReplaceFlow { request, .. } => Some(*request),
             _ => None,
         };
-        match self.apply_control(session, message, generations, now) {
+        match self.apply_control(session, message, public_address, generations, now) {
             Ok(result) => result,
             Err(code) => {
                 self.send(session.member, Message::Error { request, code });
@@ -797,6 +892,7 @@ impl GroupState {
         &mut self,
         session: Session,
         message: Message,
+        public_address: Result<SocketAddr, ErrorCode>,
         generations: &mut Generations,
         now: Instant,
     ) -> Result<Control, ErrorCode> {
@@ -809,7 +905,8 @@ impl GroupState {
                 return Ok(Control::End);
             }
             _ if self.online(id).is_none() => return Err(ErrorCode::InvalidState),
-            Message::OpenRoom { request, expected_room } => {
+            Message::OpenRoom { request, expected_room }
+            | Message::OpenDirectRoom { request, expected_room } => {
                 if let Some(room) = &self.room {
                     return Err(if expected_room.is_none() || expected_room == Some(room.id) {
                         ErrorCode::RoomTaken
@@ -820,13 +917,22 @@ impl GroupState {
                 if expected_room.is_some() {
                     return Err(ErrorCode::Stale);
                 }
-                self.grant_room(id, request, generations, now);
+                let address = if matches!(message, Message::OpenDirectRoom { .. }) {
+                    if self.members.len() != 1 {
+                        return Err(ErrorCode::RoomTaken);
+                    }
+                    Some(public_address?)
+                } else {
+                    None
+                };
+                self.grant_room(id, request, address, generations, now);
             }
             Message::HostReady { room } => {
                 let slot = self.require_host(id, room)?;
                 if slot.preparation.take().is_some() {
                     self.broadcast(Message::RoomOpened { request: None, room, host: id });
                     self.publish();
+                    self.send_public_endpoint();
                     self.prepare_guests();
                 }
             }
@@ -840,7 +946,8 @@ impl GroupState {
                 if slot.preparation.is_some() {
                     return Err(ErrorCode::InvalidState);
                 }
-                self.grant_room(id, request, generations, now);
+                let public_address = slot.public_address;
+                self.grant_room(id, request, public_address, generations, now);
             }
             Message::LocalReady { room, ready } => {
                 self.local_ready(id, room, ready, generations)?;
@@ -867,13 +974,21 @@ impl GroupState {
         Ok(room)
     }
 
-    fn grant_room(&mut self, host: MemberId, request: RequestId, generations: &mut Generations, now: Instant) {
+    fn grant_room(&mut self, host: MemberId, request: RequestId, public_address: Option<SocketAddr>, generations: &mut Generations, now: Instant) {
         let room = advance(&mut generations.room);
         self.flows.clear();
         self.last_guest_sent = 0;
-        self.room = Some(RoomSlot::new(room, host, now));
+        self.room = Some(RoomSlot::new(room, host, public_address, now));
         self.send(host, Message::RoomGranted { request, room });
         self.publish();
+    }
+
+    fn send_public_endpoint(&self) {
+        if let Some(room) = self.open_room()
+            && let Some(address) = room.public_address
+        {
+            self.send(room.host, Message::PublicEndpoint { room: room.id, address });
+        }
     }
 
     fn local_ready(
@@ -886,7 +1001,7 @@ impl GroupState {
         let Some(slot) = self.room.as_ref().filter(|slot| slot.id == room) else {
             return Ok(());
         };
-        if slot.host == id {
+        if slot.host == id || slot.public_address.is_some() {
             return Err(ErrorCode::InvalidState);
         }
         if !ready {
@@ -916,11 +1031,9 @@ impl GroupState {
 
     fn prepare_guest(&mut self, guest: MemberId) -> bool {
         let Some(host) = self.open_room().map(|room| room.host) else { return false };
-        if self.online(guest).is_none() {
-            return false;
-        }
         let Some(flow) = self.flows.get(&guest).filter(|flow| {
             flow.local_ready && flow.phase == FlowPhase::WaitingForGuest
+                && (flow.public.is_some() || self.online(guest).is_some())
         }) else {
             return false;
         };
@@ -953,23 +1066,27 @@ impl GroupState {
             // 客机失联或换代时，旧房主确认可能还在控制流中。
             return Ok(());
         };
-        if self.online(guest).is_none() {
+        let is_public = flow.public.is_some();
+        if !is_public && self.online(guest).is_none() {
             return Ok(());
         }
         if ready && flow.phase == FlowPhase::Ready {
             return Ok(());
         }
         let ready = ready
-            && self.send(guest, Message::GuestReady { route })
+            && (is_public || self.send(guest, Message::GuestReady { route }))
             && self.send(host, Message::GuestReady { route });
         if let Some(flow) = self.flows.get_mut(&guest) {
             if ready {
                 flow.phase = FlowPhase::Ready;
             } else {
-                flow.invalidate(generations, true);
+                flow.invalidate(generations, !is_public);
             }
         }
         self.publish();
+        if ready && is_public && let Some(link) = self.online(host) {
+            link.data_ready.notify_one();
+        }
         Ok(())
     }
 
@@ -1009,17 +1126,64 @@ impl GroupState {
     fn flow_live(&self, flow: &GuestFlow) -> bool {
         flow.phase == FlowPhase::Ready
             && self.open_room().is_some_and(|room| room.id == flow.route.flow.room)
-            && self.online(flow.route.flow.guest).is_some()
+            && (flow.public.is_some() || self.online(flow.route.flow.guest).is_some())
     }
 
     fn data_bytes(&self) -> usize {
         self.flows.values().map(GuestFlow::data_bytes).sum()
     }
 
+    fn receive_public(&mut self, source: SocketAddr, payload: &[u8], generations: &mut Generations, outside_bytes: usize, now: Instant) -> bool {
+        let Some(room) = self.open_room().filter(|room| room.public_address.is_some()) else { return false };
+        if !(1..=lan::MAX_PACKET_SIZE).contains(&payload.len()) || source.port() == 0
+            || source.ip().is_unspecified() || source.ip().is_multicast() || room.public_address == Some(source)
+        {
+            return false;
+        }
+        let (room_id, host) = (room.id, room.host);
+        let room_bytes = self.data_bytes();
+        if room_bytes + payload.len() > ROOM_DATA_BYTES || outside_bytes + room_bytes + payload.len() > lan::MAX_GLOBAL_BYTES {
+            return false;
+        }
+        let guest = match self.flows.iter().find(|(_, flow)| flow.public.as_ref().is_some_and(|peer| peer.source == source)) {
+            Some((&guest, _)) => guest,
+            None if self.flows.len() < lan::MAX_GUESTS => {
+                let mut guest = advance(&mut generations.public_member);
+                while self.members.contains_key(&guest) || self.flows.contains_key(&guest) {
+                    guest = advance(&mut generations.public_member);
+                }
+                let mut flow = GuestFlow::new(room_id, guest, generations);
+                flow.local_ready = true;
+                flow.public = Some(PublicGuest { source, last_seen: now, sequence: 0 });
+                self.flows.insert(guest, flow);
+                self.prepare_guest(guest);
+                self.publish();
+                guest
+            }
+            None => return false,
+        };
+        let Some(flow) = self.flows.get_mut(&guest).filter(|flow| flow.phase != FlowPhase::WaitingForGuest) else { return false };
+        if flow.packet_count() >= lan::MAX_PENDING_PACKETS || flow.data_bytes() + payload.len() > lan::MAX_PENDING_BYTES {
+            return false;
+        }
+        let Some(peer) = &mut flow.public else { return false };
+        peer.last_seen = now;
+        let sequence = advance(&mut peer.sequence);
+        let ready = flow.phase == FlowPhase::Ready;
+        // 首包会触发房主映射，等待控制确认期间沿用同一队列预算。
+        let expires_at = now + if ready { lan::ASSEMBLY_TIMEOUT } else { CONTROL_IO_TIMEOUT };
+        flow.to_host.enqueue(Packet { route: flow.route, sequence, payload: payload.to_vec() }, expires_at);
+        if ready && let Some(link) = self.online(host) {
+            link.data_ready.notify_one();
+        }
+        true
+    }
+
     fn receive(
         &mut self,
         session: Session,
         fragment: Fragment<'_>,
+        public_socket: Option<&UdpSocket>,
         outside_bytes: usize,
         now: Instant,
     ) -> bool {
@@ -1052,10 +1216,15 @@ impl GroupState {
             return false;
         }
         let Some(flow) = self.flows.get_mut(&guest) else { return false };
+        let public_target = flow.public.as_ref().filter(|_| direction == Direction::ToGuest).map(|peer| peer.source);
         let lane = flow.lane_mut(direction);
         match lane.assembler.push(fragment, now) {
             Ok(Some(packet)) => {
-                lane.enqueue(packet, now);
+                if let Some(target) = public_target {
+                    // 在房间锁内按已学习的来源回复，关房后不会继续发送旧房间的包。
+                    return public_socket.is_some_and(|socket| socket.try_send_to(&packet.payload, target).is_ok());
+                }
+                lane.enqueue(packet, now + lan::ASSEMBLY_TIMEOUT);
                 if let Some(link) = self.online(target) {
                     link.data_ready.notify_one();
                 }
@@ -1170,7 +1339,7 @@ impl GroupState {
                 RoomState::Open
             },
         });
-        let members = self.members.iter().map(|(&id, member)| {
+        let mut members: Vec<_> = self.members.iter().map(|(&id, member)| {
             let role = match room {
                 Some(room) if room.host == id => Role::Host,
                 Some(_) => Role::Guest,
@@ -1203,6 +1372,29 @@ impl GroupState {
                 route: flow.map(|flow| flow.route),
             }
         }).collect();
+        if let Some(room) = room.filter(|_| self.has_public_room()) {
+            for (index, flow) in self.flows.values().enumerate() {
+                let route_ready = self.flow_live(flow);
+                members.push(Member {
+                    id: flow.route.flow.guest,
+                    name: format!("UDP {}", index + 1),
+                    role: Role::Guest,
+                    recovering: room.state == RoomState::Suspended,
+                    route_ready,
+                    observation: if route_ready {
+                        Observation {
+                            sent: flow.host_observation.received,
+                            received: flow.host_observation.sent,
+                            unreachable: flow.host_observation.unreachable,
+                        }
+                    } else {
+                        Observation::default()
+                    },
+                    rtt_ms: None,
+                    route: Some(flow.route),
+                });
+            }
+        }
         Snapshot { room, members }
     }
 }
@@ -1222,6 +1414,13 @@ struct GuestFlow {
     host_observation: Observation,
     to_host: DataLane,
     to_guest: DataLane,
+    public: Option<PublicGuest>,
+}
+
+struct PublicGuest {
+    source: SocketAddr,
+    last_seen: Instant,
+    sequence: u64,
 }
 
 impl GuestFlow {
@@ -1237,6 +1436,7 @@ impl GuestFlow {
             host_observation: Observation::default(),
             to_host: DataLane::default(),
             to_guest: DataLane::default(),
+            public: None,
         }
     }
 
@@ -1297,9 +1497,9 @@ struct DataLane {
 }
 
 impl DataLane {
-    fn enqueue(&mut self, packet: Packet, now: Instant) {
+    fn enqueue(&mut self, packet: Packet, expires_at: Instant) {
         self.packet_bytes += packet.payload.len();
-        self.packets.push_back(BufferedPacket { packet, expires_at: now + lan::ASSEMBLY_TIMEOUT });
+        self.packets.push_back(BufferedPacket { packet, expires_at });
     }
 
     fn pop(&mut self) -> Option<BufferedPacket> {
@@ -1408,6 +1608,7 @@ mod tests {
                 allowed_groups: allowed.clone(),
                 cert,
                 key: identity.0.join("lan-key.der"),
+                public: None,
             }
             .bind()
             .unwrap();
@@ -1659,5 +1860,104 @@ mod tests {
         });
         assert_eq!(restarted_route.flow.room, restarted);
         assert_ne!(restarted_route.flow, route.flow);
+    }
+
+    #[tokio::test]
+    async fn public_udp_guests_have_isolated_routes_and_survive_host_resume() {
+        let loopback = Loopback::new();
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let ingress = Arc::new(UdpSocket::bind(bind).await.unwrap());
+        ingress.writable().await.unwrap();
+        let address = ingress.local_addr().unwrap();
+        let guests = [UdpSocket::bind(bind).await.unwrap(), UdpSocket::bind(bind).await.unwrap()];
+        let mut state = State {
+            public: Some(PublicIngress { socket: ingress.clone(), address, owner: None }),
+            ..State::default()
+        };
+        let now = Instant::now();
+        let mut host = loopback.connect(&mut state, join(GROUP_A), now).await.unwrap();
+        let mut other = loopback.connect(&mut state, join(GROUP_B), now).await.unwrap();
+        let open = Message::OpenDirectRoom { request: 1, expected_room: None };
+        assert!(state.control(host.session, open.clone(), now));
+        let room = host.message(|message| match message {
+            Message::RoomGranted { request: 1, room } => Some(room),
+            _ => None,
+        });
+        assert!(state.control(other.session, open.clone(), now));
+        other.message(|message| match message {
+            Message::Error { request: Some(1), code: ErrorCode::PublicBusy } => Some(()),
+            _ => None,
+        });
+        assert!(matches!(loopback.connect(&mut state, join(GROUP_A), now).await, Err(ErrorCode::RoomTaken)));
+        assert!(state.control(host.session, Message::HostReady { room }, now));
+        host.message(|message| match message {
+            Message::PublicEndpoint { room: announced, address: endpoint } if announced == room && endpoint == address => Some(()),
+            _ => None,
+        });
+
+        let mut routes = Vec::new();
+        let mut buffer = [0; lan::MAX_PACKET_SIZE];
+        for (index, guest) in guests.iter().enumerate() {
+            let payload = vec![index as u8 + 1; lan::MAX_PACKET_SIZE];
+            guest.send_to(&payload, address).await.unwrap();
+            let (length, source) = time::timeout(TEST_TIMEOUT, ingress.recv_from(&mut buffer)).await.unwrap().unwrap();
+            state.receive_public(source, &buffer[..length], now);
+            let route = host.message(|message| match message {
+                Message::GuestAdded { route } => Some(route),
+                _ => None,
+            });
+            routes.push(route);
+            assert!(matches!(state.flush(host.session, now), Flush::Idle));
+            assert!(state.control(host.session, Message::HostFlowReady { route, ready: true }, now));
+            assert!(matches!(state.flush(host.session, now), Flush::Sent));
+            let packet = host.packet().await;
+            assert_eq!(packet.route, route);
+            assert_eq!(packet.payload, payload);
+        }
+        assert_ne!(routes[0].flow.guest, routes[1].flow.guest);
+        for (index, route) in routes.iter().copied().enumerate().rev() {
+            let reply = vec![index as u8 + 7; lan::MAX_PACKET_SIZE];
+            for frame in fragments(route, reply.clone()) {
+                state.receive(host.session, Fragment::decode(&frame), now);
+            }
+            let (length, source) = time::timeout(TEST_TIMEOUT, guests[index].recv_from(&mut buffer)).await.unwrap().unwrap();
+            assert_eq!(source, address);
+            assert_eq!(&buffer[..length], reply.as_slice());
+        }
+
+        state.detach(host.session, now);
+        state.receive_public(guests[0].local_addr().unwrap(), b"paused", now);
+        assert_eq!(state.data_bytes, 0);
+        let mut restored = loopback.connect(&mut state, host.resume(GROUP_A), now).await.unwrap();
+        assert!(state.control(restored.session, restored.acknowledge(), now));
+        let mut confirmed = false;
+        restored.message(|message| match message {
+            Message::Members(snapshot) => {
+                confirmed = snapshot.room.is_some_and(|current| current.id == room && current.state == RoomState::Open)
+                    && snapshot.members.len() == 3;
+                None
+            }
+            Message::PublicEndpoint { room: announced, address: endpoint } if announced == room && endpoint == address => {
+                assert!(confirmed);
+                Some(())
+            }
+            _ => None,
+        });
+        let refreshed = restored.message(|message| match message {
+            Message::GuestAdded { route } if route.flow == routes[0].flow => Some(route),
+            _ => None,
+        });
+        assert_ne!(refreshed.id, routes[0].id);
+        assert!(state.control(restored.session, Message::HostFlowReady { route: refreshed, ready: true }, now));
+        assert!(matches!(state.flush(restored.session, now), Flush::Idle));
+
+        assert!(state.control(restored.session, Message::CloseRoom { request: 2, room }, now));
+        state.receive_public(guests[0].local_addr().unwrap(), b"closed", now);
+        assert!(state.groups[&GROUP_A].flows.is_empty());
+        assert!(state.control(other.session, open, now));
+        other.message(|message| match message {
+            Message::RoomGranted { request: 1, .. } => Some(()),
+            _ => None,
+        });
     }
 }

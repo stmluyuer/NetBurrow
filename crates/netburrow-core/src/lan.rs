@@ -2,6 +2,7 @@ use crate::lan_settings::{ConnectionMode, DEFAULT_GAME_PORT, LanServerConfig, va
 use netburrow_protocol::Group;
 pub use netburrow_protocol::lan::{ConnectionId, Member, MemberId, Observation, Role, Room, RoomId, RoomState, Route};
 use std::{
+    net::SocketAddr,
     sync::{Arc, Mutex},
     thread::JoinHandle,
     time::Duration,
@@ -18,6 +19,7 @@ pub struct LanStartRequest {
     group: Group,
     name: String,
     preferred_port: u16,
+    direct: bool,
 }
 
 impl LanStartRequest {
@@ -39,7 +41,23 @@ impl LanStartRequest {
             group: crate::settings::parse_group(group)?,
             name: display_name.trim().to_owned(),
             preferred_port,
+            direct: false,
         })
+    }
+
+    pub fn new_direct(
+        server: LanServerConfig,
+        group: &str,
+        display_name: &str,
+        preferred_port: u16,
+    ) -> Result<Self, String> {
+        let mut request = Self::new(server, group, display_name, preferred_port)?;
+        request.direct = true;
+        Ok(request)
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.direct
     }
 
     pub fn preferred_port(&self) -> u16 {
@@ -101,6 +119,9 @@ pub enum LanError {
     Stale,
     Capacity,
     Protocol,
+    PublicUnavailable,
+    PublicBusy,
+    DirectRequestFailed,
 }
 
 impl LanError {
@@ -119,6 +140,9 @@ impl LanError {
             Self::Stale => crate::text!("房间或连接已变化，请重试", "The room or connection changed. Try again."),
             Self::Capacity => crate::text!("当前网络或本机资源无法准备游戏通道", "The current network or local resources cannot prepare the game route."),
             Self::Protocol => crate::text!("LAN 服务器响应无效", "The LAN server returned an invalid response."),
+            Self::PublicUnavailable => crate::text!("服务器未启用公网直连入口", "Public forwarding is disabled on this server."),
+            Self::PublicBusy => crate::text!("公网端口已被其他房间使用", "Another room is using the public port."),
+            Self::DirectRequestFailed => crate::text!("无法开启公网转发，请检查网络并确认服务器已升级到支持直连的版本", "Could not start public forwarding. Check your connection and confirm the server has been upgraded to support it."),
         }
     }
 }
@@ -138,6 +162,7 @@ pub struct LanStats {
 #[derive(Clone, Debug)]
 pub struct LanSnapshot {
     pub mode: ConnectionMode,
+    pub direct: bool,
     pub session: u64,
     pub phase: LanPhase,
     pub role: LanRole,
@@ -148,6 +173,7 @@ pub struct LanSnapshot {
     pub preferred_port: u16,
     pub guest_port: Option<u16>,
     pub host_port: Option<u16>,
+    pub public_endpoint: Option<SocketAddr>,
     pub guest_listening: bool,
     pub route_ready: bool,
     pub routes: Vec<Route>,
@@ -168,6 +194,7 @@ impl Default for LanSnapshot {
     fn default() -> Self {
         Self {
             mode: ConnectionMode::Lan,
+            direct: false,
             session: 0,
             phase: LanPhase::Stopped,
             role: LanRole::Pending,
@@ -178,6 +205,7 @@ impl Default for LanSnapshot {
             preferred_port: DEFAULT_GAME_PORT,
             guest_port: None,
             host_port: None,
+            public_endpoint: None,
             guest_listening: false,
             route_ready: false,
             routes: Vec::new(),
@@ -215,6 +243,7 @@ impl LanClient {
             session,
             phase: LanPhase::Connecting,
             preferred_port: request.preferred_port,
+            direct: request.is_direct(),
             ..LanSnapshot::default()
         }));
         let shared = state.clone();
@@ -290,7 +319,7 @@ mod runtime {
     use std::{
         collections::VecDeque,
         io,
-        net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+        net::{Ipv4Addr, Ipv6Addr},
         time::Instant,
     };
     use tokio::{
@@ -327,6 +356,8 @@ mod runtime {
             ErrorCode::Stale | ErrorCode::InvalidState => LanError::Stale,
             ErrorCode::Capacity => LanError::Capacity,
             ErrorCode::Protocol => LanError::Protocol,
+            ErrorCode::PublicUnavailable => LanError::PublicUnavailable,
+            ErrorCode::PublicBusy => LanError::PublicBusy,
         }
     }
 
@@ -824,10 +855,10 @@ mod runtime {
     }
 
     impl Local {
-        fn new(session: u64, preferred_port: u16) -> Self {
+        fn new(session: u64, preferred_port: u16, direct: bool) -> Self {
             let mut local = Self {
                 view: LanSnapshot {
-                    session, preferred_port, phase: LanPhase::Connecting, ..LanSnapshot::default()
+                    session, preferred_port, direct, phase: LanPhase::Connecting, ..LanSnapshot::default()
                 },
                 guest: None,
                 guest_flow: None,
@@ -893,7 +924,7 @@ mod runtime {
         }
 
         fn bind_guest(&mut self) {
-            if self.guest.is_some() {
+            if self.view.direct || self.guest.is_some() {
                 return;
             }
             let (start, end) = match self.view.guest_port {
@@ -916,7 +947,7 @@ mod runtime {
         }
 
         fn guest_bind_error(&mut self) {
-            if self.guest.is_none() && self.view.host_port.is_none() {
+            if !self.view.direct && self.guest.is_none() && self.view.host_port.is_none() {
                 self.error(if self.guest_bind_after_host {
                     LanError::GuestPortHeld
                 } else {
@@ -979,6 +1010,7 @@ mod runtime {
 
         fn disconnect(&mut self) {
             self.view.connection = None;
+            self.view.public_endpoint = None;
             self.view.rtt_ms = None;
             self.view.recovered = false;
             self.pause_routes();
@@ -993,7 +1025,9 @@ mod runtime {
         }
 
         fn role_for_guest(&mut self) {
-            self.view.role = if self.guest.is_none() && self.guest_bind_after_host {
+            self.view.role = if self.view.direct {
+                LanRole::Pending
+            } else if self.guest.is_none() && self.guest_bind_after_host {
                 LanRole::WaitingGuestPort
             } else if self.view.room.is_some() {
                 LanRole::Guest
@@ -1007,6 +1041,9 @@ mod runtime {
             let old_room = self.view.room;
             let was_host = self.view.host_port.is_some();
             let own_room = room.is_some_and(|room| Some(room.host) == self.view.member);
+            if !own_room || old_room != room {
+                self.view.public_endpoint = None;
+            }
             if old_room.map(|room| room.id) != room.map(|room| room.id) {
                 self.pause_routes();
                 self.game_source_reset();
@@ -1035,8 +1072,10 @@ mod runtime {
                 self.view.host_port = None;
                 if was_host {
                     self.retired.clear();
-                    self.guest_bind_after_host = true;
-                    self.bind_guest();
+                    if !self.view.direct {
+                        self.guest_bind_after_host = true;
+                        self.bind_guest();
+                    }
                 }
                 self.role_for_guest();
             }
@@ -1078,7 +1117,7 @@ mod runtime {
                 self.host_ready_pending = false;
                 return Some(Message::HostReady { room: room.id });
             }
-            if room.state != RoomState::Open || Some(room.host) == self.view.member {
+            if self.view.direct || room.state != RoomState::Open || Some(room.host) == self.view.member {
                 return None;
             }
             let ready = self.guest.is_some();
@@ -1092,7 +1131,7 @@ mod runtime {
         fn apply_members(&mut self, snapshot: wire::Snapshot) {
             self.apply_room(snapshot.room);
             let mut members = snapshot.members;
-            if let Some(room) = self.view.room.filter(|room| Some(room.host) != self.view.member) {
+            if let Some(room) = self.view.room.filter(|room| !self.view.direct && Some(room.host) != self.view.member) {
                 if let Some(member) = members.iter().find(|member| Some(member.id) == self.view.member) {
                     if let Some(route) = member.route.filter(|route| route.flow.room == room.id && route.flow.guest == member.id) {
                         self.set_guest_route(route, member.route_ready);
@@ -1107,7 +1146,9 @@ mod runtime {
                 let guest = mapping.route.route.flow.guest;
                 let member = members.iter().find(|member| member.id == guest);
                 if let Some(member) = member {
-                    if member.recovering || !member.route_ready || member.route != Some(mapping.route.route) {
+                    if member.recovering || member.route != Some(mapping.route.route)
+                        || (!self.view.direct && !member.route_ready)
+                    {
                         mapping.route.pause();
                     }
                 } else if let Some(mapping) = self.host[index].take() {
@@ -1250,6 +1291,9 @@ mod runtime {
             let request = self.request_id();
             let own_room = room.filter(|room| Some(room.host) == self.view.member && self.view.host_port.is_some());
             let message = match action {
+                LanAction::OpenRoom if room.is_none() && self.view.direct => {
+                    Message::OpenDirectRoom { request, expected_room }
+                }
                 LanAction::OpenRoom if room.is_none() => Message::OpenRoom { request, expected_room },
                 LanAction::OpenRoom => {
                     self.error(LanError::RoomTaken);
@@ -1290,6 +1334,13 @@ mod runtime {
                 }
                 Message::RoomOpened { room, host, .. } => {
                     self.apply_room(Some(Room { id: room, host, state: RoomState::Open }));
+                }
+                Message::PublicEndpoint { room, address } => {
+                    if self.view.direct && self.view.room.is_some_and(|current| {
+                        current.id == room && Some(current.host) == self.view.member && current.state == RoomState::Open
+                    }) {
+                        self.view.public_endpoint = Some(address);
+                    }
                 }
                 Message::RoomSuspended { room } => {
                     if let Some(current) = self.view.room.filter(|current| current.id == room) {
@@ -1545,12 +1596,22 @@ mod runtime {
             };
             let now = Instant::now();
             if self.own_open_room().is_some() {
+                let direct = self.view.direct;
                 let Some(mapping) = self.host.iter_mut().flatten().find(|mapping| {
-                    mapping.route.ready && mapping.route.route == fragment.route
+                    mapping.route.route == fragment.route && (mapping.route.ready || direct)
                 }) else {
                     self.view.stats.dropped_stale += 1;
                     return;
                 };
+                if !mapping.route.ready {
+                    // 已分配路由的首个公网数据报可能先于 GuestReady 到达。
+                    mapping.route.awaiting_drain = true;
+                    mapping.route.resume_after_drain(&mapping.socket, &mut self.recv_buffer, true, &mut self.view.stats);
+                    if !mapping.route.ready {
+                        self.view.stats.dropped_unready += 1;
+                        return;
+                    }
+                }
                 let Ok(Some(packet)) = assemble(&mut mapping.route, fragment, now, &mut self.view.stats) else { return; };
                 match mapping.socket.try_send(&packet.payload) {
                     Ok(_) => {
@@ -1697,7 +1758,8 @@ mod runtime {
     }
 
     fn terminal(error: LanError) -> bool {
-        matches!(error, LanError::Certificate | LanError::Unauthorized | LanError::Version | LanError::Protocol)
+        matches!(error, LanError::Certificate | LanError::Unauthorized | LanError::Version
+            | LanError::Protocol | LanError::DirectRequestFailed)
     }
 
     fn expire_identity(local: &mut Local, identity: &mut Option<Identity>, recovery: &mut Option<Recovery>) {
@@ -1784,11 +1846,18 @@ mod runtime {
         stopped: &mut watch::Receiver<bool>,
         commands: &mut mpsc::Receiver<LanCommand>,
         link: &mut Link,
+        initial_command: Option<Message>,
     ) -> Result<(), LanError> {
         let mut timer = interval(TICK);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut next_port_poll = Instant::now();
         local.send_budget = SendBudget::new(&link.conn);
+        if *stopped.borrow() {
+            return Ok(());
+        }
+        if let Some(message) = initial_command {
+            link.write(&message).await?;
+        }
         if let Some(message) = local.next_ready_message() {
             link.write(&message).await?;
         }
@@ -1866,7 +1935,7 @@ mod runtime {
         mut commands: mpsc::Receiver<LanCommand>,
         mut stopped: watch::Receiver<bool>,
     ) {
-        let mut local = Local::new(session, request.preferred_port);
+        let mut local = Local::new(session, request.preferred_port, request.is_direct());
         let transport = match Transport::new(&request.server) {
             Ok(transport) => transport,
             Err(error) => {
@@ -1879,6 +1948,7 @@ mod runtime {
         };
         let mut identity = None;
         let mut recovery: Option<Recovery> = None;
+        let mut auto_open = request.is_direct();
         let mut auto_retry = false;
         let mut attempt = true;
         let mut terminal_failure = false;
@@ -1961,9 +2031,18 @@ mod runtime {
                         local.log(crate::text!("LAN 服务器连接已恢复", "The LAN server connection has recovered"));
                     }
                     local.phase(LanPhase::Connected);
+                    let initial_command = if std::mem::take(&mut auto_open) {
+                        local.command(LanCommand {
+                            session,
+                            expected_room: local.view.room.map(|room| room.id),
+                            action: LanAction::OpenRoom,
+                        })
+                    } else {
+                        None
+                    };
                     local.publish(&shared, Instant::now());
                     let mut link = Link::new(handshake);
-                    let outcome = online(&mut local, &shared, &mut stopped, &mut commands, &mut link).await;
+                    let outcome = online(&mut local, &shared, &mut stopped, &mut commands, &mut link, initial_command).await;
                     let disconnected_at = Instant::now();
                     local.disconnect();
                     if outcome.is_ok() || *stopped.borrow() {
@@ -1972,7 +2051,15 @@ mod runtime {
                         link.close(outcome.is_ok()).await;
                         break;
                     }
-                    let error = outcome.unwrap_err();
+                    let error = match outcome.unwrap_err() {
+                        // 旧 Relay 会关闭控制流，瞬时网络中断也可能发生在开房确认前。
+                        LanError::Network | LanError::Protocol if local.view.direct
+                            && local.command.is_some_and(|command| command.action == LanAction::OpenRoom) =>
+                        {
+                            LanError::DirectRequestFailed
+                        }
+                        error => error,
+                    };
                     link.close(terminal(error)).await;
                     if terminal(error) {
                         local.error(error);

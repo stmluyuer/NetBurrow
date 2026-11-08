@@ -68,9 +68,11 @@ impl NetBurrowApp {
         ui.add_space(16.0);
         if self.lan_selected() {
             self.lan_status_card(ui);
-        } else {
-            self.status_card(ui);
+            self.notice_ui(ui);
+            ui.add_space(8.0);
+            return;
         }
+        self.status_card(ui);
         self.notice_ui(ui);
         ui.add_space(20.0);
         self.group_header(ui);
@@ -79,20 +81,12 @@ impl NetBurrowApp {
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if self.lan_selected() {
-                    self.lan_group_ui(ui);
-                } else {
-                    self.group_field(ui);
-                    ui.add_space(4.0);
-                    self.profile_rows(ui);
-                }
+                self.group_field(ui);
+                ui.add_space(4.0);
+                self.profile_rows(ui);
             });
         ui.add_space(20.0);
-        if self.lan_selected() {
-            self.lan_members_ui(ui);
-        } else {
-            self.members_ui(ui);
-        }
+        self.members_ui(ui);
         ui.add_space(8.0);
     }
 

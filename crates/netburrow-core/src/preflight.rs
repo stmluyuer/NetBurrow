@@ -52,16 +52,24 @@ pub fn preflight_lan(request: &LanStartRequest, steam_hook_still_present: bool) 
         CheckLevel::Passed,
         crate::text!("已读取服务器证书；服务器身份在连接时确认。", "The server certificate was read. Server identity is checked when connecting."),
     );
-    report.add(
-        crate::text!("本地代理监听", "Local proxy listener"),
-        CheckLevel::Info,
-        crate::text_format!("首选端口 {}；启用时绑定本地端口。", "Preferred port {}. The local port is bound when enabling.", request.preferred_port()),
-    );
-    report.add(
-        crate::text!("游戏端口占用观察", "Game port observation"),
-        CheckLevel::Info,
-        crate::text!("取得房主身份后观察游戏端口。", "The game port is observed after acquiring the host role."),
-    );
+    if request.is_direct() {
+        report.add(
+            crate::text!("游戏房主端口", "Game host port"),
+            CheckLevel::Info,
+            crate::text_format!("将转发到本机游戏端口 {}。可以先在游戏内开房。", "Traffic will be forwarded to local game port {}. You can open the game room first.", request.preferred_port()),
+        );
+    } else {
+        report.add(
+            crate::text!("本地代理监听", "Local proxy listener"),
+            CheckLevel::Info,
+            crate::text_format!("首选端口 {}；启用时绑定本地端口。", "Preferred port {}. The local port is bound when enabling.", request.preferred_port()),
+        );
+        report.add(
+            crate::text!("游戏端口占用观察", "Game port observation"),
+            CheckLevel::Info,
+            crate::text!("取得房主身份后观察游戏端口。", "The game port is observed after acquiring the host role."),
+        );
+    }
     if steam_hook_still_present || crate::Client::steam_hooked_game_running() {
         report.add(crate::text!("游戏进程", "Game process"), CheckLevel::Failed, steam_hook_lan_error());
     }

@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
     fmt, io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -118,6 +119,8 @@ pub enum ErrorCode {
     Capacity = 8,
     Protocol = 9,
     DatagramUnavailable = 10,
+    PublicUnavailable = 11,
+    PublicBusy = 12,
 }
 
 // Join 与 Resume 包含组码，避免 Debug 输出原始消息。
@@ -151,6 +154,15 @@ pub enum Message {
     OpenRoom {
         request: RequestId,
         expected_room: Option<RoomId>,
+    },
+    /// 显式申请普通 UDP 入口，旧客户端不会收到这一路径的扩展消息。
+    OpenDirectRoom {
+        request: RequestId,
+        expected_room: Option<RoomId>,
+    },
+    PublicEndpoint {
+        room: RoomId,
+        address: SocketAddr,
     },
     RoomGranted {
         request: RequestId,
@@ -237,6 +249,8 @@ const MEMBERS: u8 = 20;
 const PEER_LEFT: u8 = 21;
 const LEAVE: u8 = 22;
 const ERROR: u8 = 23;
+const OPEN_DIRECT_ROOM: u8 = 24;
+const PUBLIC_ENDPOINT: u8 = 25;
 
 /// 编码控制帧正文，调用方单独写入大端 u32 长度。
 pub fn encode(message: &Message) -> io::Result<Vec<u8>> {
@@ -297,6 +311,16 @@ pub fn encode(message: &Message) -> io::Result<Vec<u8>> {
             bytes.push(OPEN_ROOM);
             put_id(&mut bytes, *request)?;
             put_optional_id(&mut bytes, *expected_room)?;
+        }
+        OpenDirectRoom { request, expected_room } => {
+            bytes.push(OPEN_DIRECT_ROOM);
+            put_id(&mut bytes, *request)?;
+            put_optional_id(&mut bytes, *expected_room)?;
+        }
+        PublicEndpoint { room, address } => {
+            bytes.push(PUBLIC_ENDPOINT);
+            put_id(&mut bytes, *room)?;
+            put_public_address(&mut bytes, *address)?;
         }
         RoomGranted { request, room } => {
             bytes.push(ROOM_GRANTED);
@@ -436,6 +460,14 @@ pub fn decode(frame: &[u8]) -> io::Result<Message> {
             request: take_id(&mut reader)?,
             expected_room: take_optional_id(&mut reader)?,
         },
+        OPEN_DIRECT_ROOM => OpenDirectRoom {
+            request: take_id(&mut reader)?,
+            expected_room: take_optional_id(&mut reader)?,
+        },
+        PUBLIC_ENDPOINT => PublicEndpoint {
+            room: take_id(&mut reader)?,
+            address: take_public_address(&mut reader)?,
+        },
         ROOM_GRANTED => RoomGranted {
             request: take_id(&mut reader)?,
             room: take_id(&mut reader)?,
@@ -499,6 +531,37 @@ pub fn decode(frame: &[u8]) -> io::Result<Message> {
     };
     reader.finish()?;
     Ok(message)
+}
+
+pub fn valid_public_address(address: SocketAddr) -> bool {
+    address.port() != 0 && !address.ip().is_unspecified() && !address.ip().is_multicast()
+        && !matches!(address, SocketAddr::V6(value) if value.scope_id() != 0 || value.flowinfo() != 0)
+        && address.ip() != IpAddr::V4(Ipv4Addr::BROADCAST)
+}
+
+fn put_public_address(bytes: &mut Vec<u8>, address: SocketAddr) -> io::Result<()> {
+    if !valid_public_address(address) {
+        return Err(invalid("invalid public UDP address"));
+    }
+    match address.ip() {
+        IpAddr::V4(ip) => { bytes.push(4); bytes.extend_from_slice(&ip.octets()); }
+        IpAddr::V6(ip) => { bytes.push(6); bytes.extend_from_slice(&ip.octets()); }
+    }
+    put_u16(bytes, address.port());
+    Ok(())
+}
+
+fn take_public_address(reader: &mut SliceReader<'_>) -> io::Result<SocketAddr> {
+    let ip = match reader.u8()? {
+        4 => IpAddr::V4(Ipv4Addr::from(reader.take_array::<4>()?)),
+        6 => IpAddr::V6(Ipv6Addr::from(reader.take_array::<16>()?)),
+        _ => return Err(invalid("invalid public UDP address family")),
+    };
+    let address = SocketAddr::new(ip, reader.u16()?);
+    if !valid_public_address(address) {
+        return Err(invalid("invalid public UDP address"));
+    }
+    Ok(address)
 }
 
 fn put_id(bytes: &mut Vec<u8>, id: u64) -> io::Result<()> {
@@ -758,6 +821,8 @@ fn take_error_code(reader: &mut SliceReader<'_>) -> io::Result<ErrorCode> {
         8 => Ok(ErrorCode::Capacity),
         9 => Ok(ErrorCode::Protocol),
         10 => Ok(ErrorCode::DatagramUnavailable),
+        11 => Ok(ErrorCode::PublicUnavailable),
+        12 => Ok(ErrorCode::PublicBusy),
         _ => Err(invalid("invalid LAN error code")),
     }
 }
@@ -1102,6 +1167,23 @@ mod tests {
         assert!(decode(&frame[..frame.len() - 1]).is_err());
         frame.push(0);
         assert!(decode(&frame).is_err());
+
+        for message in [
+            Message::OpenDirectRoom { request: 41, expected_room: None },
+            Message::PublicEndpoint { room: 10, address: "192.0.2.1:29506".parse().unwrap() },
+            Message::PublicEndpoint { room: 10, address: "[2001:db8::1]:29506".parse().unwrap() },
+            Message::Error { request: Some(41), code: ErrorCode::PublicUnavailable },
+            Message::Error { request: Some(41), code: ErrorCode::PublicBusy },
+        ] {
+            let mut frame = encode(&message).unwrap();
+            assert!(decode(&frame).is_ok_and(|decoded| decoded == message));
+            assert!(decode(&frame[..frame.len() - 1]).is_err());
+            frame.push(0);
+            assert!(decode(&frame).is_err());
+        }
+        assert!(encode(&Message::PublicEndpoint {
+            room: 10, address: "0.0.0.0:29506".parse().unwrap(),
+        }).is_err());
 
         let mut ready = encode(&Message::LocalReady {
             room: route.flow.room,
