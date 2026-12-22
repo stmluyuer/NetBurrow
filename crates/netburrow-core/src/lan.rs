@@ -178,6 +178,8 @@ pub struct LanSnapshot {
     pub route_ready: bool,
     pub routes: Vec<Route>,
     pub game_port_observed: bool,
+    /// macOS 可能只能看到兼容环境持有端口，不能推断具体游戏。
+    pub compatibility_port_observed: bool,
     pub host_port_candidates: Vec<u16>,
     pub observation: Observation,
     pub room_has_bidirectional: bool,
@@ -210,6 +212,7 @@ impl Default for LanSnapshot {
             route_ready: false,
             routes: Vec::new(),
             game_port_observed: false,
+            compatibility_port_observed: false,
             host_port_candidates: Vec::new(),
             observation: Observation::default(),
             room_has_bidirectional: false,
@@ -611,6 +614,12 @@ mod runtime {
         }
     }
 
+    fn port_unreachable(error: &io::Error) -> bool {
+        // macOS 对已 connect 的 UDP 回报 ECONNREFUSED，Windows 则为连接重置。
+        error.kind() == io::ErrorKind::ConnectionReset
+            || (cfg!(target_os = "macos") && error.kind() == io::ErrorKind::ConnectionRefused)
+    }
+
     fn drain(socket: &UdpSocket, buffer: &mut [u8], connected: bool) -> u64 {
         let mut discarded = 0;
         for _ in 0..MAX_DRAIN {
@@ -621,7 +630,7 @@ mod runtime {
             };
             match received {
                 Ok(_) => discarded += 1,
-                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => discarded += 1,
+                Err(error) if port_unreachable(&error) => discarded += 1,
                 Err(_) => break,
             }
         }
@@ -719,9 +728,121 @@ mod runtime {
         ports
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn observed_game_ports() -> Vec<u16> {
         Vec::new()
+    }
+
+    #[cfg(target_os = "macos")]
+    mod mac_ports {
+        use super::*;
+        use std::mem::{offset_of, size_of_val};
+
+        // libproc 的公开 socket_fdinfo 布局见 XNU bsd/sys/proc_info.h。
+        // libc 已提供 vinfo_stat / proc_fdinfo；这里只读 UDP 地址、协议与端口，
+        // 不读取命令行、账户或连接对端，也不为探测而抢占游戏端口。
+        const PROC_UID_ONLY: u32 = 4;
+        const PROC_PIDFDSOCKETINFO: i32 = 3;
+        const SOCKINFO_IN: i32 = 1;
+
+        #[repr(C)]
+        struct SocketFdInfo {
+            file_info: [u64; 3],
+            stat: libc::vinfo_stat,
+            handles: [u64; 2],
+            socket_type: i32,
+            protocol: i32,
+            family: i32,
+            options_and_state: [u16; 8],
+            oobmark: u32,
+            buffers: [u32; 12],
+            kind: i32,
+            reserved: u32,
+            // soi_proto.pri_in
+            foreign_port: i32,
+            local_port: i32,
+            generation: u64,
+            flags: u32,
+            flow: u32,
+            version_ttl_and_reserved: [u8; 8],
+            foreign: [u8; 16],
+            local: [u8; 16],
+            // union 中的本地套接字信息比 in_sockinfo 大，给系统留足输出空间。
+            unused: [u64; 64],
+        }
+
+        fn local_udp_port(pid: i32, fd: i32) -> Option<u16> {
+            // 结构只包含整数和字节数组，零初始化有效；内核写入量不超过传入长度。
+            let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
+            let count = unsafe {
+                libc::proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO,
+                    (&raw mut info).cast(), size_of::<SocketFdInfo>() as i32)
+            };
+            if count < offset_of!(SocketFdInfo, unused) as i32
+                || info.kind != SOCKINFO_IN || info.socket_type != libc::SOCK_DGRAM
+                || info.protocol != libc::IPPROTO_UDP || info.family != libc::AF_INET
+                || info.foreign_port != 0
+            {
+                return None;
+            }
+            // Darwin 的 in4in6_addr 把 IPv4 放在最后四个字节。
+            let address = Ipv4Addr::from(<[u8; 4]>::try_from(&info.local[12..]).ok()?);
+            let port = u16::from_be(info.local_port as u16);
+            (port != 0 && (address.is_unspecified() || address == Ipv4Addr::LOCALHOST)).then_some(port)
+        }
+
+        #[test]
+        fn reads_local_udp_binding_on_darwin() {
+            use std::os::fd::AsRawFd;
+
+            let game = std::net::UdpSocket::bind(loopback(0)).unwrap();
+            let port = game.local_addr().unwrap().port();
+            let observed = || local_udp_port(std::process::id() as i32, game.as_raw_fd());
+            assert_eq!(observed(), Some(port), "libproc must report the bound port in host byte order");
+
+            // 逐客机转发 socket 也使用回环地址；连接对端后不能再作为房主监听候选。
+            let peer = std::net::UdpSocket::bind(loopback(0)).unwrap();
+            game.connect(peer.local_addr().unwrap()).unwrap();
+            assert_eq!(observed(), None);
+        }
+
+        pub(super) fn observe(target: u16) -> (Vec<u16>, bool) {
+            let mut games = Vec::new();
+            let mut compatibility = false;
+            let mut pids = vec![0i32; 4096];
+            let count = unsafe {
+                libc::proc_listpids(PROC_UID_ONLY, libc::geteuid(), pids.as_mut_ptr().cast(),
+                    size_of_val(pids.as_slice()) as i32)
+            };
+            let mut fds = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; 4096];
+            for &pid in pids.iter().take(count.max(0) as usize / size_of::<i32>()) {
+                let mut name = [0u8; 64];
+                let len = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+                let Some(name) = name.get(..len as usize) else { continue; };
+                let game = name.eq_ignore_ascii_case(b"isaac-ng.exe");
+                if !game && (compatibility || !name.get(..4).is_some_and(|n| n.eq_ignore_ascii_case(b"wine"))) {
+                    continue;
+                }
+                let bytes = unsafe {
+                    libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(),
+                        size_of_val(fds.as_slice()) as i32)
+                };
+                for fd in fds.iter().take(bytes.max(0) as usize / size_of::<libc::proc_fdinfo>()) {
+                    if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 { continue; }
+                    let Some(port) = local_udp_port(pid, fd.proc_fd) else { continue; };
+                    if game {
+                        games.push(port);
+                    } else if port == target {
+                        // 兼容层可能为多个程序持有端口，不能据此建议切换游戏端口。
+                        compatibility = true;
+                        break;
+                    }
+                }
+            }
+            games.sort_unstable();
+            games.dedup();
+            (games, compatibility)
+        }
     }
 
     #[derive(Default)]
@@ -1051,6 +1172,7 @@ mod runtime {
                 self.view.recovered = false;
                 self.view.room_has_bidirectional = false;
                 self.view.game_port_observed = false;
+                self.view.compatibility_port_observed = false;
                 self.view.host_port_candidates.clear();
             } else if old_room.map(|room| room.state) != room.map(|room| room.state) {
                 self.pause_routes();
@@ -1089,11 +1211,23 @@ mod runtime {
                 // 退役 socket 的源端口可能是新目标端口，换代时立即归还给游戏。
                 self.retired.retain(|mapping| mapping.socket.local_addr().is_ok_and(|addr| addr.port() != target));
                 self.view.game_port_observed = false;
+                self.view.compatibility_port_observed = false;
                 self.view.host_port_candidates.clear();
             }
             self.view.host_port = Some(target);
             self.host_ready_pending = room.state == RoomState::Preparing;
             self.clear_error();
+        }
+
+        fn apply_ports(&mut self, port: u16, ports: Vec<u16>) {
+            self.view.game_port_observed = ports.binary_search(&port).is_ok();
+            self.view.host_port_candidates = if self.own_open_room().is_some()
+                && !self.view.room_has_bidirectional
+            {
+                ports.into_iter().filter(|candidate| *candidate != port).take(16).collect()
+            } else {
+                Vec::new()
+            };
         }
 
         fn own_open_room(&self) -> Option<Room> {
@@ -1520,7 +1654,7 @@ mod runtime {
                         }
                         return None;
                     }
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                    Err(error) if port_unreachable(&error) => {
                         self.read_cursor = (slot + 1) % slots;
                         if slot > 0 && self.own_open_room().is_some()
                             && let Some(mapping) = self.host[slot - 1].as_mut()
@@ -1619,7 +1753,7 @@ mod runtime {
                         self.view.room_has_bidirectional |= mapping.route.traffic.observation(now).received;
                         self.view.stats.received += 1;
                     }
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                    Err(error) if port_unreachable(&error) => {
                         if mapping.route.traffic.observation(now).sent {
                             mapping.route.traffic.unreachable = Some(now);
                         }
@@ -1851,6 +1985,8 @@ mod runtime {
         let mut timer = interval(TICK);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut next_port_poll = Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut port_poll = tokio::task::JoinSet::new();
         local.send_budget = SendBudget::new(&link.conn);
         if *stopped.borrow() {
             return Ok(());
@@ -1891,19 +2027,29 @@ mod runtime {
                         // 不能确定已发出的命令是否生效，先恢复权威房间状态。
                         return Err(LanError::Network);
                     }
+                    #[cfg(not(target_os = "macos"))]
                     if now >= next_port_poll {
                         if let Some(port) = local.view.host_port {
-                            let ports = observed_game_ports();
-                            local.view.game_port_observed = ports.binary_search(&port).is_ok();
-                            local.view.host_port_candidates = if local.own_open_room().is_some()
-                                && !local.view.room_has_bidirectional
-                            {
-                                ports.into_iter().filter(|candidate| *candidate != port).take(16).collect()
-                            } else {
-                                Vec::new()
-                            };
+                            local.apply_ports(port, observed_game_ports());
                         }
                         next_port_poll = now + Duration::from_secs(1);
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        // 端口观察不阻塞单线程 QUIC 运行时；只接纳当前房间、目标端口的结果。
+                        let room = local.own_open_room().map(|room| room.id);
+                        if let Some(Ok((id, port, (ports, compatibility)))) = port_poll.try_join_next()
+                            && room == Some(id) && local.view.host_port == Some(port)
+                        {
+                            local.apply_ports(port, ports);
+                            local.view.compatibility_port_observed = compatibility;
+                        }
+                        if now >= next_port_poll && port_poll.is_empty()
+                            && let (Some(id), Some(port)) = (room, local.view.host_port)
+                        {
+                            port_poll.spawn_blocking(move || (id, port, mac_ports::observe(port)));
+                            next_port_poll = now + Duration::from_secs(3);
+                        }
                     }
                     local.view.rtt_ms = Some(link.conn.rtt().as_millis().min(u128::from(u32::MAX)) as u32);
                     local.publish(shared, now);

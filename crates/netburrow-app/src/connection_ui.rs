@@ -106,6 +106,11 @@ impl NetBurrowApp {
                     }
                     .into(),
                 );
+                #[cfg(target_os = "macos")]
+                if unchanged && !report.can_start() {
+                    self.notice = report.checks.iter().find(|c| c.level == CheckLevel::Failed).map(|c| c.detail.clone());
+                    if pending.settings.validate_game().is_err() { self.mac.applied(); }
+                }
                 self.preflight_report = Some((pending.settings, report));
                 if start {
                     self.activate_checked();

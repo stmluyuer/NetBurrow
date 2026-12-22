@@ -96,14 +96,71 @@ mod native {
 
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+pub(crate) fn main_window(mtm: objc2::MainThreadMarker) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    // 打开文件对话框时 keyWindow 可能是面板，Dock 最小化后 mainWindow 也可能为空。
+    objc2_app_kit::NSApplication::sharedApplication(mtm)
+        .windows().iter().find(|window| window.title().to_string() == crate::WINDOW_TITLE)
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use super::*;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    // AppKit 全程采用逻辑点和左下角原点，不把 Retina 像素混进保存的位置。
+    pub fn capture() -> Option<WindowPlacement> {
+        let window = main_window(MainThreadMarker::new()?)?;
+        let frame = window.frame();
+        let saved = WindowPlacement {
+            normal: [
+                frame.origin.x.round() as i32, frame.origin.y.round() as i32,
+                (frame.origin.x + frame.size.width).round() as i32,
+                (frame.origin.y + frame.size.height).round() as i32,
+            ],
+            maximized: window.isZoomed(),
+        };
+        valid(&saved).then_some(saved)
+    }
+
+    pub fn restore(saved: &WindowPlacement) -> Result<(), String> {
+        if !valid(saved) {
+            return Err(netburrow_core::text!("窗口尺寸无效，已恢复默认值", "Invalid window size. Defaults restored.").into());
+        }
+        let error = netburrow_core::text!("无法恢复窗口，已使用默认位置", "Cannot restore window. Using the default position.");
+        let mtm = MainThreadMarker::new().ok_or(error)?;
+        let window = main_window(mtm).ok_or(error)?;
+        let [x, y, right, top] = saved.normal;
+        let (x, y) = (x as f64, y as f64);
+        let (width, height) = (right as f64 - x, top as f64 - y);
+        let (cx, cy) = (x + width / 2., y + height / 2.);
+        let screen = NSScreen::screens(mtm).iter().find(|screen| {
+            let rect = screen.frame();
+            (rect.origin.x..rect.origin.x + rect.size.width).contains(&cx)
+                && (rect.origin.y..rect.origin.y + rect.size.height).contains(&cy)
+        }).or_else(|| NSScreen::mainScreen(mtm)).ok_or(error)?;
+        let rect = screen.visibleFrame();
+        let size = NSSize::new(width.max(520.).min(rect.size.width), height.max(620.).min(rect.size.height));
+        let origin = NSPoint::new(
+            x.clamp(rect.origin.x, rect.origin.x + (rect.size.width - size.width)),
+            y.clamp(rect.origin.y, rect.origin.y + (rect.size.height - size.height)),
+        );
+        window.setFrame_display(NSRect::new(origin, size), true);
+        if saved.maximized && !window.isZoomed() { window.zoom(None); }
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 pub use native::{capture, restore};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn capture() -> Option<WindowPlacement> {
     None
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn restore(_: &WindowPlacement) -> Result<(), String> {
     Ok(())
 }

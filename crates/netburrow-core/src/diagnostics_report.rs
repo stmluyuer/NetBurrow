@@ -46,9 +46,11 @@ pub fn export_lan_report(snapshot: &crate::lan::LanSnapshot) -> Result<PathBuf, 
 fn build_lan_report(snapshot: &crate::lan::LanSnapshot) -> String {
     use std::fmt::Write as _;
     let mut report = crate::text_format!(
-        "NetBurrow 诊断信息\n版本：{}\n模式：LAN\n",
-        "NetBurrow diagnostics\nVersion: {}\nMode: LAN\n",
+        "NetBurrow 诊断信息\n版本：{}\n平台：{} / {}\n模式：LAN\n",
+        "NetBurrow diagnostics\nVersion: {}\nPlatform: {} / {}\nMode: LAN\n",
         env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
     );
     let _ = writeln!(
         report,
@@ -59,6 +61,8 @@ fn build_lan_report(snapshot: &crate::lan::LanSnapshot) -> String {
         snapshot.recovery_remaining.map(|remaining| remaining.as_millis()), snapshot.rtt_ms,
         snapshot.observation, snapshot.routes, snapshot.stats,
     );
+    #[cfg(target_os = "macos")]
+    let _ = writeln!(report, "compatibility_port_observed={}", snapshot.compatibility_port_observed);
     for member in &snapshot.members {
         let _ = writeln!(
             report,
@@ -67,8 +71,8 @@ fn build_lan_report(snapshot: &crate::lan::LanSnapshot) -> String {
         );
     }
     report.push_str(crate::text!("\n最近状态\n", "\nRecent status\n"));
-    for line in &snapshot.logs {
-        let _ = writeln!(report, "{line}");
+    for line in snapshot.logs.iter().skip(snapshot.logs.len().saturating_sub(64)) {
+        let _ = writeln!(report, "{}", redact(line, &[]));
     }
     report
 }
@@ -89,15 +93,18 @@ fn write_report(destination: &Path, report: &str) -> io::Result<PathBuf> {
         .unwrap_or_default()
         .as_nanos();
     let path = destination.join(format!("NetBurrow-diagnostics-{stamp}.txt"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    let mut options = OpenOptions::new();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.write(true).create_new(true).open(&path)?;
     file.write_all(report.as_bytes())?;
     Ok(path)
 }
 
-fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot) -> String {
+fn log_secrets(settings: &Settings, snapshot: &Snapshot) -> Vec<String> {
     let mut secrets = vec![
         settings.group.clone(),
         settings.server.clone(),
@@ -118,6 +125,17 @@ fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot) -> String
     }
     secrets.retain(|value| !value.is_empty());
     secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    secrets
+}
+
+/// 归档兼容环境日志和原生日志时，与诊断报告使用相同的过滤规则。
+#[cfg(target_os = "macos")]
+pub fn redact_mac_log(text: &str, settings: &Settings, snapshot: &Snapshot) -> String {
+    redact(text, &log_secrets(settings, snapshot))
+}
+
+fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot) -> String {
+    let secrets = log_secrets(settings, snapshot);
     let mut result = crate::text_format!(
         "NetBurrow 诊断信息\n版本：{}\n平台：{} / {}\n状态：{:?}\n成员数：{}\n发送：{}\n接收：{}\nUDP 发送：{}\nUDP 接收：{}\n延迟毫秒：{:?}\n\n仅包含状态与最近日志；未导出配置文件、组码、成员身份或数据包内容。\n疑似凭据、长标识符及包含本机路径的日志行会脱敏或省略。\n每份日志最多取末尾 128 KiB。文件仅保存在本机，不会自动上传。\n\n状态详情：{}\n\n最近状态\n",
         "NetBurrow diagnostics\nVersion: {}\nPlatform: {} / {}\nState: {:?}\nMembers: {}\nSent: {}\nReceived: {}\nUDP sent: {}\nUDP received: {}\nLatency (ms): {:?}\n\nContains status and recent logs only; configuration files, group codes, member identities and packet contents are not exported.\nPossible credentials, long identifiers and log lines containing local paths are redacted or omitted.\nIncludes at most the last 128 KiB of each log. Files stay on this computer and are not uploaded automatically.\n\nStatus details: {}\n\nRecent status\n",
@@ -151,9 +169,9 @@ fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot) -> String
         snapshot.ipc_slow, snapshot.process_unknown, snapshot.peer_faults
     ));
     result.push_str(&crate::text_format!(
-        "会话恢复：relay_recovering={} relay_recoveries={} ipc_recoveries={}\n",
-        "Session recovery: relay_recovering={} relay_recoveries={} ipc_recoveries={}\n",
-        snapshot.relay_recovering, snapshot.relay_recoveries, snapshot.ipc_recoveries
+        "会话恢复：relay_recovering={} relay_recoveries={} ipc_recoveries={} ipc_recovering={}\n",
+        "Session recovery: relay_recovering={} relay_recoveries={} ipc_recoveries={} ipc_recovering={}\n",
+        snapshot.relay_recovering, snapshot.relay_recoveries, snapshot.ipc_recoveries, snapshot.ipc_recovering
     ));
     if let Some(h) = &snapshot.hook_health {
         result.push_str(&crate::text_format!(
@@ -202,10 +220,10 @@ fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot) -> String
     for name in [
         "client.previous.log",
         "client.log",
-        "injector.previous.log",
-        "injector.log",
-        "hook.previous.log",
-        "hook.log",
+        #[cfg(not(target_os = "macos"))] "injector.previous.log",
+        #[cfg(not(target_os = "macos"))] "injector.log",
+        #[cfg(not(target_os = "macos"))] "hook.previous.log",
+        #[cfg(not(target_os = "macos"))] "hook.log",
         "network.previous.log",
         "network.log",
     ] {
@@ -245,7 +263,7 @@ fn read_tail(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes[start..]).into_owned())
 }
 
-fn redact(text: &str, secrets: &[String]) -> String {
+pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
     text.lines()
         .map(|line| {
             let lower = line.to_ascii_lowercase();
@@ -257,13 +275,20 @@ fn redact(text: &str, secrets: &[String]) -> String {
                 "authorization",
                 "cookie",
                 "credential",
+                "nbl1:",
+                "private key",
             ]
             .iter()
             .any(|key| lower.contains(key))
             {
                 return crate::text!("[疑似凭据的日志行已省略]", "[Log line with possible credentials omitted]").to_owned();
             }
-            if line.as_bytes().windows(3).any(|part| {
+            let local_path = lower.starts_with('/') || lower.contains("/users/")
+                || lower.contains("/volumes/") || lower.contains("/private/")
+                || lower.contains("/applications/") || lower.contains("/library/")
+                || lower.contains("/tmp/") || lower.contains("/var/")
+                || lower.contains("/home/") || lower.contains("/drive_c/");
+            if local_path || line.as_bytes().windows(3).any(|part| {
                 part[0].is_ascii_alphabetic() && part[1] == b':' && matches!(part[2], b'\\' | b'/')
             }) || line.contains("\\\\")
             {

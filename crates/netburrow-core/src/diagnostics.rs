@@ -10,6 +10,12 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 const LIMIT: u64 = 2 * 1024 * 1024;
 
+#[cfg(target_os = "macos")]
+pub fn directory() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(std::env::temp_dir).join("Library/Logs/NetBurrow")
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn directory() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -61,7 +67,7 @@ pub fn record_batch<'a>(level: &str, records: impl IntoIterator<Item = (&'a str,
             Some(error.to_string());
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn network_history(lines: &[String]) {
     // A separate bounded file keeps per-second evidence out of the verbose client log.
     let _lock = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -84,7 +90,13 @@ fn append(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
         }
         fs::rename(path, previous)?;
     }
-    OpenOptions::new()
+    let mut options = OpenOptions::new();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
         .create(true)
         .append(true)
         .open(path)?
@@ -92,6 +104,11 @@ fn append(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
 }
 fn clean(text: &str) -> String {
     let mut text = text.replace(['\r', '\n', '\t'], " ");
+    #[cfg(target_os = "macos")]
+    {
+        // 日志包包含滚动日志，不能仅在生成诊断摘要时过滤。
+        text = crate::diagnostics_report::redact(&text, &[]);
+    }
     // Defense in depth: callers must never pass tokens, packet payloads or settings structs.
     while let Some(start) = text.find("NB1-") {
         let end = text[start..]
@@ -99,7 +116,11 @@ fn clean(text: &str) -> String {
             .map_or(text.len(), |n| start + n);
         text.replace_range(start..end, "[group-redacted]");
     }
-    for variable in ["USERPROFILE", "LOCALAPPDATA"] {
+    #[cfg(target_os = "macos")]
+    let variables = ["HOME"];
+    #[cfg(not(target_os = "macos"))]
+    let variables = ["USERPROFILE", "LOCALAPPDATA"];
+    for variable in variables {
         if let Ok(home) = std::env::var(variable) {
             if !home.is_empty() {
                 text = text.replace(&home, "[local-user]");

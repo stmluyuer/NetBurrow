@@ -2,7 +2,9 @@
 
 # NetBurrow
 
-给《以撒的结合：忏悔+》用的 Windows 联机工具，通过 Relay 服务器中转游戏数据。支持原版 Steam 联机接入，以及配合 Isaac LAN 扩展使用的 LAN 模式。
+给《以撒的结合：忏悔+》用的联机工具，通过 Relay 服务器中转游戏数据。支持原版 Steam 联机接入，以及配合 Isaac LAN 扩展使用的 LAN 模式。
+
+以下下载和更新步骤面向 Windows。[Apple 芯片 Mac 试用说明与构建](docs/macos.md)对应单独的 `macos-arm64.zip`，不使用 Windows 安装包。Mac 真机接入和跨平台实战尚待确认。
 
 [下载客户端](https://github.com/stmluyuer/NetBurrow/releases/latest) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/stmluyuer/NetBurrow/issues) · [部署服务器](docs/server-ai-handoff.md) · [项目架构](docs/architecture.md)
 
@@ -151,4 +153,4 @@ cargo run --locked --target x86_64-pc-windows-msvc -p netburrow-app --bin sign-u
 
 NetBurrow 自有代码采用 [MIT 许可证](LICENSE)。游戏接入策略参考 [TractorBeam](https://github.com/mcthesw/TractorBeam/tree/ea0393f5665dd1e0775d9dc1d0c987304461191c)，来源与许可边界见[架构说明](docs/architecture.md#实现来源与许可)。第三方依赖、字体和资产保留各自许可，见[第三方许可材料](THIRD_PARTY_LICENSES.txt)，再分发时请一并保留。
 
-更新依赖后，可用 Python 3.11+ 运行 `python scripts/generate-third-party-licenses.py` 更新许可清单（需已有 Cargo 源码缓存及网络）。清单覆盖全部锁定依赖；其中 `dispatch 0.2.0` 缺少上游许可全文，会使生成器报告非零退出码。它不在当前 Windows 客户端、x86 接入组件或 Linux Relay 的依赖图中，变更发布目标时需重新核对。
+更新依赖后，可用 Python 3.11+ 运行 `python scripts/generate-third-party-licenses.py` 更新许可清单（需已有 Cargo 源码缓存及网络）。清单覆盖全部锁定依赖。Mac 目标用到的 `dispatch 0.2.0` 和 `hexf-parse 0.2.1` 没有单独的上游许可文件，清单保留了原声明和作者，并附带对应 SPDX 标准条款。`dispatch` 未提供上游版权行，生成器仍会为此报告非零退出码。

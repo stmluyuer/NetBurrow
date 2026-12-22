@@ -1,11 +1,15 @@
 mod client;
 pub mod i18n;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod network_history;
 mod path_diagnostics;
 pub use path_diagnostics::{PathDiagnostics, PathPeer, SequenceReport};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod client_io;
+#[cfg(any(target_os = "macos", test))]
+pub mod crossover;
+#[cfg(target_os = "macos")]
+mod mac_bridge;
 pub mod diagnostics;
 mod diagnostics_report;
 pub mod process;
@@ -17,7 +21,9 @@ pub mod lan_settings;
 
 pub use client::{Client, PeerInfo, Phase, Snapshot};
 pub use diagnostics_report::{export_freeze_report, export_lan_report, export_report};
-pub use preflight::{preflight, preflight_lan, Check, CheckLevel, PreflightReport};
+#[cfg(target_os = "macos")]
+pub use diagnostics_report::redact_mac_log;
+pub use preflight::{preflight, preflight_lan, steam_hook_lan_error, Check, CheckLevel, PreflightReport};
 pub use lan_settings::{ConnectionMode, LanInvite, LanServerConfig, LanSettings, load_lan_settings, save_lan_settings};
 pub use quality::{connection_quality, Quality};
 pub use netburrow_protocol::MemberStatus;
@@ -94,9 +100,14 @@ impl SingleInstance {
 }
 
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod mac_instance;
+#[cfg(target_os = "macos")]
+pub use mac_instance::SingleInstance;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct SingleInstance;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl SingleInstance {
     pub fn acquire() -> Result<Option<Self>, String> {
         Err(crate::text!("此客户端仅支持 Windows", "This client requires Windows").into())

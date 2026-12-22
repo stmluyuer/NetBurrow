@@ -17,7 +17,12 @@ mod recent_ui;
 mod file_picker;
 mod preview;
 mod diagnostics_bundle;
+#[cfg(not(target_os = "macos"))]
 mod crash_capture;
+#[cfg(target_os = "macos")]
+mod mac_ui;
+#[cfg(target_os = "macos")]
+mod mac_update;
 mod update_check;
 #[cfg(windows)]
 mod update_package;
@@ -80,14 +85,27 @@ fn main() {
     let result = eframe::run_native(
         WINDOW_TITLE,
         eframe::NativeOptions { viewport, ..Default::default() },
-        Box::new(move |cc| Ok(Box::new(create_app(cc.egui_ctx.clone())))),
+        Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            if smoke_test && preview::desktop_check() {
+                let info = cc.wgpu_render_state.as_ref().ok_or("Missing wgpu device")?.adapter.get_info();
+                println!("NetBurrow renderer: {:?} ({})", info.backend, info.name);
+            }
+            Ok(Box::new(create_app(cc.egui_ctx.clone())))
+        }),
     );
     if let Err(error) = result {
+        if smoke_test {
+            eprintln!("NetBurrow startup failed: {error}");
+            std::process::exit(1);
+        }
         show_error(&netburrow_core::text_format!("无法打开 NetBurrow\n\n{error}", "Could not open NetBurrow\n\n{error}"));
     }
 }
 
 struct NetBurrowApp {
+    #[cfg(target_os = "macos")]
+    mac: mac_ui::MacUi,
     instance: Option<SingleInstance>,
     settings: Settings,
     saved_settings: Settings,
@@ -111,6 +129,7 @@ struct NetBurrowApp {
     diagnostic_export: Option<std::path::PathBuf>,
     diagnostic_bundle: Option<std::sync::mpsc::Receiver<Result<diagnostics_bundle::Bundle, String>>>,
     diagnostic_bundle_automatic: bool,
+    #[cfg(not(target_os = "macos"))]
     crash_capture: crash_capture::Capture,
     crash_capture_confirm: bool,
     pending_crash_bundle: bool,
@@ -157,7 +176,7 @@ impl NetBurrowApp {
         {
             // Keep the saved preference; only this session falls back to readable text.
             netburrow_core::i18n::set_language(netburrow_core::i18n::Language::En);
-            Some("Chinese system fonts are unavailable. Using English for this session; install Simplified Chinese fonts in Windows to use Chinese.".to_owned())
+            Some("Chinese system fonts are unavailable. Using English for this session; install Simplified Chinese fonts to use Chinese.".to_owned())
         } else {
             None
         };
@@ -167,9 +186,16 @@ impl NetBurrowApp {
         let updates_enabled = !CROSSOVER && !smoke_test && !cfg!(test);
         let update_check_at = (updates_enabled && settings.auto_check_updates)
             .then(|| Instant::now() + Duration::from_millis(500));
-        let mut update_check = update_check::UpdateCheck::default();
-        if updates_enabled { update_check.restore(); }
+        let update_check = update_check::UpdateCheck::default();
+        #[cfg(not(target_os = "macos"))]
+        let update_check = {
+            let mut state = update_check;
+            if updates_enabled { state.restore(); }
+            state
+        };
         let mut app = Self {
+            #[cfg(target_os = "macos")]
+            mac: mac_ui::MacUi::default(),
             instance,
             saved_settings: settings.clone(),
             settings,
@@ -193,6 +219,7 @@ impl NetBurrowApp {
             diagnostic_export: None,
             diagnostic_bundle: None,
             diagnostic_bundle_automatic: false,
+            #[cfg(not(target_os = "macos"))]
             crash_capture: crash_capture::Capture::default(),
             crash_capture_confirm: false,
             pending_crash_bundle: false,
@@ -208,6 +235,8 @@ impl NetBurrowApp {
                 Ok(enabled) => app.startup_enabled = enabled,
                 Err(error) => app.notice = Some(error),
             }
+        }
+        if !smoke_test || preview::desktop_check() {
             if let Err(error) = tray::install(
                 context,
                 Arc::clone(&app.stop_requested),
@@ -294,6 +323,7 @@ impl NetBurrowApp {
 
     fn stop(&mut self) {
         self.stop_lan();
+        #[cfg(not(target_os = "macos"))]
         self.crash_capture.stop();
         if self.preflight.take().is_some() { self.notice = Some(netburrow_core::text!("检查已取消", "Check canceled").into()); }
         self.active_settings = None;
@@ -382,11 +412,16 @@ impl NetBurrowApp {
     }
 
     fn status_label(&self) -> (&'static str, Tone) {
+        if self.client.is_some() && (self.last_snapshot.relay_recovering
+            || (self.last_snapshot.ipc_recovering && self.last_snapshot.phase == Phase::Attaching)) {
+            return (netburrow_core::text!("正在恢复连接", "Reconnecting"), Tone::Warn);
+        }
         match self.current_phase() {
             Phase::Stopped => (netburrow_core::text!("未启用", "Offline"), Tone::Neutral),
             Phase::Connecting => (netburrow_core::text!("连接中", "Connecting"), Tone::Warn),
             Phase::WaitingForGame => (netburrow_core::text!("等待游戏", "Waiting for game"), Tone::Info),
             Phase::Attaching => (netburrow_core::text!("接入中", "Attaching"), Tone::Warn),
+            Phase::Ready if cfg!(target_os = "macos") => (netburrow_core::text!("游戏已接入", "Game attached"), Tone::Accent),
             Phase::Ready => (netburrow_core::text!("已就绪", "Ready"), Tone::Accent),
             Phase::RestartRequired => (netburrow_core::text!("需重开游戏", "Restart game"), Tone::Warn),
             Phase::Failed => (netburrow_core::text!("连接失败", "Connection failed"), Tone::Danger),
@@ -395,7 +430,12 @@ impl NetBurrowApp {
 }
 
 impl eframe::App for NetBurrowApp {
+    #[cfg(not(target_os = "macos"))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_ui();
+    }
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self) {
         self.shutdown_ui();
     }
 
@@ -417,6 +457,8 @@ impl NetBurrowApp {
                     netburrow_core::diagnostics::record("WARN", "window placement", &error);
                 }
             }
+        }
+        if self.smoke_test.is_none() || preview::desktop_check() {
             tray::shutdown();
         }
     }
@@ -444,6 +486,8 @@ impl NetBurrowApp {
             self.stop();
         }
         self.poll_core(context);
+        #[cfg(target_os = "macos")]
+        self.poll_mac(context);
         self.poll_diagnostic_bundle();
         self.poll_crash_capture(context);
         if self.update_check_at.is_some_and(|at| Instant::now() >= at) && !self.update_check.is_busy() {
@@ -476,7 +520,7 @@ impl NetBurrowApp {
 
         if self
             .smoke_test
-            .is_some_and(|started| started.elapsed() >= Duration::from_secs(3))
+            .is_some_and(|started| started.elapsed() >= Duration::from_secs(if preview::desktop_check() { 15 } else { 3 }))
         {
             self.quit_requested.store(true, Ordering::Release);
             context.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -503,6 +547,8 @@ impl NetBurrowApp {
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
         self.main_ui(ui);
         self.lan_prompts_ui(ui.ctx());
+        #[cfg(target_os = "macos")]
+        self.mac_import_prompt(ui.ctx());
     }
 }
 
@@ -541,7 +587,7 @@ fn system_font_directory() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize])).join("Fonts"))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn system_font_directory() -> Option<std::path::PathBuf> {
     None
 }
@@ -561,7 +607,11 @@ fn show_error(message: &str) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn show_error(message: &str) {
+    tray::show_error(message);
+}
+#[cfg(not(any(windows, target_os = "macos")))]
 fn show_error(message: &str) {
     eprintln!("{message}");
 }

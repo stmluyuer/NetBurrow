@@ -1,5 +1,10 @@
-//! Windows notification-area integration. The tray window only owns the icon and menu;
-//! it signals the egui window through the thread-safe context.
+//! Platform menus signal the egui window; network state stays with the application.
+
+#[cfg(target_os = "macos")]
+#[path = "mac_desktop.rs"]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use mac::{NetworkActivity, show_error, verify_mac_desktop};
 
 use std::sync::{Arc, OnceLock};
 
@@ -24,7 +29,9 @@ pub fn notify(notification: &crate::notifications::Notification) -> bool {
         for (target, value) in icon.szInfo.iter_mut().take(255).zip(notification.body.encode_utf16()) { *target = value; }
         return unsafe { Shell_NotifyIconW(NIM_MODIFY, &icon) != 0 };
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { mac::notify(notification) }
+    #[cfg(not(any(windows, target_os = "macos")))]
     { let _ = notification; false }
 }
 
@@ -33,6 +40,8 @@ pub fn dismiss_notification() {
 }
 
 pub fn shutdown() {
+    #[cfg(target_os = "macos")]
+    mac::shutdown();
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
@@ -71,6 +80,9 @@ pub fn install(
         .set(actions)
         .map_err(|_| netburrow_core::text!("托盘已初始化", "Tray is already initialized").to_owned())?;
 
+    #[cfg(target_os = "macos")]
+    mac::install()?;
+    #[cfg(not(target_os = "macos"))]
     std::thread::Builder::new()
         .name("netburrow-tray".to_owned())
         .spawn(run)
@@ -248,5 +260,5 @@ fn run() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn run() {}

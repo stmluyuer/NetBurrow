@@ -214,21 +214,61 @@ pub fn load_lan_settings() -> Result<LanSettings, String> {
     read_settings(&crate::config_directory().join("lan-settings.json"))
 }
 
+#[cfg(target_os = "macos")]
+pub fn read_lan_import(path: &Path) -> Result<LanSettings, String> {
+    // 导入源与首次启动不同：文件消失时不能把空的默认配置当作导入成功。
+    if !path.is_file() {
+        return Err(invalid_settings());
+    }
+    let settings = read_settings(path)?;
+    if settings.server.is_none() {
+        return Err(crate::text!("所选文件中没有可导入的 LAN 服务器配置", "The selected file has no LAN server configuration to import.").into());
+    }
+    if !settings.group.trim().is_empty() {
+        crate::settings::parse_group(&settings.group)?;
+    }
+    Ok(settings)
+}
+
 pub fn save_lan_settings(settings: &LanSettings) -> Result<(), String> {
     save_settings_in(&crate::config_directory(), settings)
 }
 
 fn save_settings_in(directory: &Path, settings: &LanSettings) -> Result<(), String> {
     validate_settings(settings)?;
+    read_settings(&directory.join("lan-settings.json"))?;
+    write_settings(directory, settings)
+}
+
+/// 只由明确选择“备份并保存”的用户操作调用，不由启动或模式切换触发。
+#[cfg(target_os = "macos")]
+pub fn repair_lan_settings(settings: &LanSettings) -> Result<(), String> {
+    validate_settings(settings)?;
+    let directory = crate::config_directory();
     let path = directory.join("lan-settings.json");
-    read_settings(&path)?;
+    if read_settings(&path).is_ok() {
+        return Err(crate::text!("原文件已变化，请重启后再试", "The settings file changed. Restart the app and try again.").into());
+    }
+    crate::settings::preserve_invalid(&path)?;
+    write_settings(&directory, settings)
+}
+
+fn write_settings(directory: &Path, settings: &LanSettings) -> Result<(), String> {
+    let path = directory.join("lan-settings.json");
     let error = |_| crate::text!("无法保存 LAN 设置", "Cannot save LAN settings").to_owned();
     let bytes = serde_json::to_vec_pretty(settings)
         .map_err(|_| crate::text!("无法保存 LAN 设置", "Cannot save LAN settings").to_owned())?;
     fs::create_dir_all(directory).map_err(error)?;
-    let staging = directory.join("lan-settings.new");
-    fs::write(&staging, bytes).map_err(error)?;
-    fs::rename(staging, path).map_err(error)
+    #[cfg(target_os = "macos")]
+    {
+        crate::settings::write_private(&path, &bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let staging = directory.join("lan-settings.new");
+        fs::write(&staging, bytes).map_err(error)?;
+        fs::rename(staging, path).map_err(error)
+    }
 }
 
 #[cfg(test)]

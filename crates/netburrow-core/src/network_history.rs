@@ -128,6 +128,34 @@ fn sample(s: &Snapshot, now: Instant, elapsed: Duration, interval: Duration) -> 
     lines
 }
 
+#[cfg(target_os = "macos")]
+fn adapter_states() -> String {
+    // getifaddrs 分别列出每个地址；只保留接口索引与链路标志，不记录名称和地址。
+    let mut head = std::ptr::null_mut();
+    let mut links = std::collections::BTreeMap::new();
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return format!("query_error={:?}", std::io::Error::last_os_error().raw_os_error());
+        }
+        let mut next = head;
+        while let Some(row) = next.as_ref() {
+            next = row.ifa_next;
+            let flags = row.ifa_flags as i32;
+            if !row.ifa_name.is_null() && flags & libc::IFF_LOOPBACK == 0 {
+                let index = libc::if_nametoindex(row.ifa_name);
+                links.insert(index, (flags & libc::IFF_UP != 0, flags & libc::IFF_RUNNING != 0));
+            }
+        }
+        libc::freeifaddrs(head);
+    }
+    let omitted = links.len().saturating_sub(32);
+    let body = links.into_iter().take(32)
+        .map(|(index, (up, running))| format!("if={index},up={up},running={running}"))
+        .collect::<Vec<_>>().join(";");
+    format!("{body} omitted={omitted}; no route or Steam inference")
+}
+
+#[cfg(windows)]
 fn adapter_states() -> String {
     use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2};
     unsafe {

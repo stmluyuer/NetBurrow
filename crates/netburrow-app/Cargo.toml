@@ -17,7 +17,6 @@ crossover = ["dep:egui-winit"]
 netburrow-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-eframe = { version = "=0.35.0", default-features = false, features = ["default_fonts", "glow"] }
 zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
 ed25519-dalek = "=2.2.0"
@@ -26,6 +25,22 @@ sha2 = "=0.11.1"
 
 [build-dependencies]
 flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "=0.35.0", default-features = false, features = ["default_fonts", "wgpu_no_default_features"] }
+wgpu = { version = "29.0", default-features = false, features = ["std", "metal", "wgsl"] }
+objc2 = "=0.6.4"
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSArray", "NSGeometry", "NSURL", "NSError", "NSObject", "NSEnumerator", "NSProcessInfo", "objc2-core-foundation"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "std", "NSApplication", "NSMenu", "NSMenuItem", "NSWindow", "NSResponder", "NSScreen",
+    "NSPanel", "NSOpenPanel", "NSSavePanel", "NSPasteboard", "NSAlert", "NSStatusBar",
+    "NSStatusBarButton", "NSStatusItem", "NSButton", "NSControl", "NSView", "NSFont", "objc2-core-foundation",
+] }
+read-fonts = "=0.39.2"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+eframe = { version = "=0.35.0", default-features = false, features = ["default_fonts", "glow"] }
 
 [target.'cfg(windows)'.dependencies]
 egui-winit = { version = "=0.35.0", optional = true, default-features = false, features = ["clipboard", "links"] }

@@ -162,6 +162,12 @@ impl NetBurrowApp {
                 .into()
             }
         };
+        #[cfg(target_os = "macos")]
+        let (title, detail) = if !active && !checking {
+            self.mac_setup_status().map_or((title, detail), |(heading, hint)| (heading, hint.to_owned()))
+        } else {
+            (title, detail)
+        };
         // Colours ease between states; the illustration and title fade in when the state changes.
         let context = ui.ctx().clone();
         let id = egui::Id::new("status-card");
@@ -180,7 +186,10 @@ impl NetBurrowApp {
         let breathing = illustration == art::Art::Connecting;
         let art_alpha = entered * if breathing { 0.65 + 0.35 * widgets::pulse(&context, 1.6) } else { 1.0 };
         let finished = self.client.as_ref().is_some_and(Client::is_finished);
+        #[cfg(not(target_os = "macos"))]
         let missing_game = !Path::new(self.settings.game_path.trim()).is_file();
+        #[cfg(target_os = "macos")]
+        let missing_game = false; // macOS 的环境卡片区分应用、容器和游戏位置。
         let failed_check = self
             .preflight_report
             .as_ref()
@@ -250,6 +259,10 @@ impl NetBurrowApp {
                 ui.add_space(4.0);
                 widgets::banner(ui, Tone::Warn, netburrow_core::text!("请断开，处理问题后重连", "Disconnect, resolve the issue, then reconnect"), false);
             }
+            #[cfg(target_os = "macos")]
+            if !active && !checking {
+                self.mac_environment_row(ui);
+            }
             if !active && !checking && missing_game {
                 ui.add_space(4.0);
                 widgets::banner(ui, Tone::Warn, netburrow_core::text!("请设置游戏路径", "Set your game path"), false);
@@ -259,6 +272,10 @@ impl NetBurrowApp {
                 widgets::banner(ui, Tone::Danger, error, false);
             }
             ui.add_space(10.0);
+            #[cfg(target_os = "macos")]
+            if !active && !checking && !self.mac_ready() {
+                return;
+            }
             let label = if checking {
                 netburrow_core::text!("取消检查", "Cancel check")
             } else if active {

@@ -112,6 +112,8 @@ impl NetBurrowApp {
     }
     pub(super) fn game_dirty(&self) -> bool {
         self.view.game_draft.as_ref().is_some_and(|draft| {
+            #[cfg(target_os = "macos")]
+            if draft.crossover != self.settings.crossover { return true; }
             draft.game_path != self.settings.game_path
                 || draft.transport != self.settings.transport
                 || draft.allow_late_hook != self.settings.allow_late_hook
@@ -133,13 +135,18 @@ impl NetBurrowApp {
         let Some(draft) = self.view.game_draft.as_ref() else {
             return true;
         };
-        let result = if self.smoke_test.is_some() {
+        let result = if self.smoke_test.is_some() || (cfg!(target_os = "macos") && self.requires_explicit_save) {
             draft.validate_game()
         } else {
             netburrow_core::save_game_settings(draft)
         };
         match result {
             Ok(()) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.settings.crossover.clone_from(&draft.crossover);
+                    self.mac.applied();
+                }
                 self.settings.game_path = draft.game_path.trim().into();
                 self.settings.transport = draft.transport;
                 self.settings.allow_late_hook = draft.allow_late_hook;
@@ -214,6 +221,8 @@ impl NetBurrowApp {
                             self.view.page = destination;
                         }
                         if widgets::button(ui, widgets::Kind::Secondary, None, netburrow_core::text!("放弃并返回", "Discard and return"), Vec2::new(0.0, 32.0)).clicked() {
+                            #[cfg(target_os = "macos")]
+                            self.mac.applied();
                             self.view.game_draft = Some(self.settings.clone());
                             self.view.leave_settings = None;
                             self.view.page = destination;
@@ -237,6 +246,8 @@ impl NetBurrowApp {
                             self.apply_game();
                         }
                         if widgets::button(ui, widgets::Kind::Secondary, None, netburrow_core::text!("放弃", "Discard"), Vec2::new(0.0, 34.0)).clicked() {
+                            #[cfg(target_os = "macos")]
+                            self.mac.applied();
                             self.view.game_draft = Some(self.settings.clone());
                         }
                         });
@@ -258,7 +269,9 @@ impl NetBurrowApp {
                                 )
                             })
                             .inner
-                            .on_hover_text(netburrow_core::text!("导出日志、诊断和最近完整崩溃记录为 ZIP；包含转储时可能较大", "Export logs, diagnostics, and the latest complete crash capture as ZIP. Dumps may make the file large."))
+                            .on_hover_text(if cfg!(target_os = "macos") {
+                                netburrow_core::text!("导出脱敏日志与诊断，不包含内存转储", "Export redacted logs and diagnostics without memory dumps")
+                            } else { netburrow_core::text!("导出日志、诊断和最近完整崩溃记录为 ZIP；包含转储时可能较大", "Export logs, diagnostics, and the latest complete crash capture as ZIP. Dumps may make the file large.") })
                             .clicked()
                         {
                             self.begin_diagnostic_bundle(ui.ctx(), false);
@@ -364,7 +377,10 @@ impl NetBurrowApp {
         let automatic = std::mem::take(&mut self.diagnostic_bundle_automatic);
         match result {
             Ok(bundle) => {
-                let mut notice = if bundle.crash_included {
+                let mut notice = if cfg!(target_os = "macos") && automatic {
+                    self.crash_bundle_export = Some(bundle.path.clone());
+                    netburrow_core::text!("游戏非正常退出。已在本机保存诊断和日志，不含游戏内存。", "The game exited abnormally. Diagnostics and logs were saved locally without game memory.").to_owned()
+                } else if bundle.crash_included {
                     self.crash_bundle_export = Some(bundle.path.clone());
                     netburrow_core::text!("排查包已导出，含最近崩溃记录和日志。转储含游戏内存，仅与可信人员分享。", "Bundle exported with recent crash capture and logs. Dumps contain game memory; share only with trusted support.").to_owned()
                 } else { netburrow_core::text!("日志包已导出", "Log bundle exported").to_owned() };
@@ -375,10 +391,14 @@ impl NetBurrowApp {
                 self.notice = Some(notice);
                 self.diagnostic_export = Some(bundle.path.clone());
                 if !automatic { self.open_folder(&bundle.path, true); }
-                else if self.settings.notifications_enabled && self.smoke_test.is_none() && bundle.crash_included {
+                else if self.settings.notifications_enabled && self.smoke_test.is_none() && (bundle.crash_included || cfg!(target_os = "macos")) {
                     let _ = tray::notify(&notifications::Notification {
                         title: netburrow_core::text!("NetBurrow 排查包已导出", "NetBurrow bundle exported"),
-                        body: netburrow_core::text!("崩溃记录和日志已保存在本机，可在“日志与诊断”中打开。", "Crash capture and logs saved locally. Open the bundle from Diagnostics."),
+                        body: if cfg!(target_os = "macos") {
+                            netburrow_core::text!("检测到游戏非零退出，可在“日志与诊断”查看本机记录。", "The game exited with a nonzero code. Open Diagnostics to view the local report.")
+                        } else {
+                            netburrow_core::text!("崩溃记录和日志已保存在本机，可在“日志与诊断”中打开。", "Crash capture and logs saved locally. Open the bundle from Diagnostics.")
+                        },
                         warning: false,
                     });
                 }
@@ -394,7 +414,11 @@ impl NetBurrowApp {
         {
             self.active_settings.as_ref().map(|settings| settings.game_path.as_str())
         } else { None };
-        if self.crash_capture.sync(wanted).is_some() {
+        #[cfg(not(target_os = "macos"))]
+        let captured = self.crash_capture.sync(wanted).is_some();
+        #[cfg(target_os = "macos")]
+        let captured = self.mac.detect_exit(wanted.is_some());
+        if captured {
             self.pending_crash_bundle = true;
             self.crash_bundle_export = None;
         }
@@ -405,7 +429,7 @@ impl NetBurrowApp {
         }
     }
 
-    fn set_crash_capture(&mut self, enabled: bool, consent: bool) {
+    pub(super) fn set_crash_capture(&mut self, enabled: bool, consent: bool) {
         if self.smoke_test.is_none() && !cfg!(test) {
             if let Err(error) = netburrow_core::save_crash_capture(enabled, consent) {
                 self.notice = Some(netburrow_core::text_format!("无法保存自动记录设置：{error}", "Could not save crash capture settings: {error}"));
@@ -417,9 +441,11 @@ impl NetBurrowApp {
         self.saved_settings.auto_crash_capture = enabled;
         self.saved_settings.crash_capture_consent = consent;
         self.crash_capture_confirm = false;
+        #[cfg(not(target_os = "macos"))]
         if !enabled { self.crash_capture.stop(); }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn crash_capture_ui(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -456,16 +482,19 @@ impl NetBurrowApp {
         }
     }
 
-    fn open_folder(&mut self, path: &Path, select: bool) {
+    pub(super) fn open_folder(&mut self, path: &Path, select: bool) {
+        #[cfg(not(target_os = "macos"))]
         let mut command = std::process::Command::new("explorer.exe");
+        #[cfg(target_os = "macos")]
+        let mut command = std::process::Command::new("/usr/bin/open");
         if select {
-            command.arg("/select,");
+            command.arg(if cfg!(target_os = "macos") { "-R" } else { "/select," });
         }
         if let Err(error) = command.arg(path).spawn() {
             self.notice = Some(netburrow_core::text_format!("无法打开文件夹：{error}", "Could not open folder: {error}"));
         }
     }
-    /// Writes the embedded license texts next to the settings and opens them in Notepad.
+    /// Open the embedded license texts in the system text viewer.
     fn open_licenses(&mut self) {
         let directory = netburrow_core::config_directory();
         let path = directory.join("licenses.txt");
@@ -477,7 +506,7 @@ impl NetBurrowApp {
             )?;
             std::fs::create_dir_all(&directory)?;
             std::fs::write(&path, text)?;
-            std::process::Command::new("notepad.exe").arg(&path).spawn()?;
+            std::process::Command::new(if cfg!(target_os = "macos") { "/usr/bin/open" } else { "notepad.exe" }).arg(&path).spawn()?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -750,19 +779,23 @@ impl NetBurrowApp {
                             ui.horizontal(|ui| {
                                 if self.update_check.downloaded {
                                     install_clicked = ui.add_enabled_ui(live && !self.update_check.is_busy(), |ui| {
-                                        widgets::button(ui, widgets::Kind::Primary, None, netburrow_core::text!("重启并更新", "Restart and update"), Vec2::new(0.0, 32.0))
+                                        widgets::button(ui, widgets::Kind::Primary, None, if cfg!(target_os = "macos") {
+                                            netburrow_core::text!("在 Finder 中显示", "Show in Finder")
+                                        } else { netburrow_core::text!("重启并更新", "Restart and update") }, Vec2::new(0.0, 32.0))
                                     }).inner.clicked();
                                 } else {
                                     download_clicked = ui.add_enabled_ui(live && !self.update_check.is_busy(), |ui| {
                                         widgets::button(ui, widgets::Kind::Primary, None, netburrow_core::text!("下载更新", "Download update"), Vec2::new(0.0, 32.0))
                                     }).inner.clicked();
                                 }
+                                #[cfg(not(target_os = "macos"))]
                                 ui.hyperlink_to(netburrow_core::text!("手动下载 ↗", "Manual download ↗"), checked.release.download_url());
                                 ui.hyperlink_to(netburrow_core::text!("发行说明 ↗", "Release notes ↗"), checked.release.page_url());
                             });
                             egui::ScrollArea::vertical().id_salt("update-notes").max_height(140.0).show(ui, |ui| {
                                 ui.add(egui::Label::new(&checked.release.notes).wrap());
                             });
+                            #[cfg(not(target_os = "macos"))]
                             ui.add(egui::Label::new(RichText::new(netburrow_core::text!("下载后可稍后更新。安装前请完全退出游戏；工具会结束连接、保留设置并重新启动。", "You can update later after downloading. Fully exit the game before installing; the app will disconnect, preserve settings, and restart.")).small().color(pal().muted)).wrap());
                         }
                     }
@@ -774,13 +807,25 @@ impl NetBurrowApp {
             } else if self.update_check.activity == update_check::Activity::Preparing || self.update_check.activity == update_check::Activity::Restoring {
                 ui.horizontal(|ui| { ui.spinner(); ui.label(netburrow_core::text!("正在校验更新包…", "Verifying update package…")); });
             } else if self.update_check.downloaded {
-                ui.small(netburrow_core::text!("更新已下载，可重启安装。", "Update downloaded and ready to install."));
+                ui.small(if cfg!(target_os = "macos") { netburrow_core::text!("Mac 完整包已校验。", "Mac archive verified.") } else { netburrow_core::text!("更新已下载，可重启安装。", "Update downloaded and ready to install.") });
             }
             if let Some(error) = &self.update_check.action_error {
                 widgets::check_row(ui, widgets::Check::Fail, netburrow_core::text!("更新未完成", "Update not completed"), error);
             }
             if download_clicked { self.update_check.download(); }
+            #[cfg(target_os = "macos")]
+            ui.small(netburrow_core::text!("仅检查 Apple 芯片版。下载后请完全退出游戏和工具，解压 macos-arm64.zip，整体替换应用。设置保留，建议先留好旧版。", "Apple silicon only. Quit the game and NetBurrow, unzip the macos-arm64 package and replace the entire app. Keep your old copy until the new one works. Settings are kept separately."));
             if install_clicked {
+                #[cfg(target_os = "macos")]
+                if let Some(Ok(checked)) = &self.update_check.result {
+                    match mac_update::verified_path(checked) {
+                        Ok(path) => self.open_folder(&path, true),
+                        Err(error) => {
+                            self.update_check.downloaded = false;
+                            self.update_check.action_error = Some(error);
+                        }
+                    }
+                }
                 #[cfg(windows)]
                 match update_package::ensure_game_exited() {
                     Ok(()) => self.update_check.prepare_install(),

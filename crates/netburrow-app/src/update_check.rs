@@ -7,6 +7,7 @@ pub const ISSUES: &str = "https://github.com/stmluyuer/NetBurrow/issues/new";
 #[derive(Clone, Debug)]
 pub struct Release { pub version: String, pub notes: String }
 impl Release {
+    #[cfg(not(target_os = "macos"))]
     pub fn download_url(&self) -> String { format!("{REPOSITORY}/releases/download/v{0}/NetBurrow-{0}-win-x64.zip", self.version) }
     pub fn page_url(&self) -> String { format!("{REPOSITORY}/releases/tag/v{}", self.version) }
 }
@@ -16,10 +17,14 @@ pub struct CheckedRelease {
     pub comparison: Ordering,
     #[cfg(windows)]
     pub signed: super::update_package::SignedRelease,
+    #[cfg(target_os = "macos")]
+    pub signed: super::mac_update::SignedRelease,
 }
 
 enum Completed {
-    Checked(CheckedRelease), Restored(Option<CheckedRelease>), Downloaded,
+    Checked(CheckedRelease), Downloaded,
+    #[cfg(not(target_os = "macos"))]
+    Restored(Option<CheckedRelease>),
     #[cfg(windows)]
     Prepared(super::update_package::PreparedUpdate),
 }
@@ -56,9 +61,11 @@ impl UpdateCheck {
     pub fn begin(&mut self) {
         self.work(Activity::Checking, || {
             #[cfg(windows)] { super::update_package::check().map(Completed::Checked) }
-            #[cfg(not(windows))] { Err("Updates require Windows".into()) }
+            #[cfg(target_os = "macos")] { super::mac_update::check().map(Completed::Checked) }
+            #[cfg(not(any(windows, target_os = "macos")))] { Err("Unsupported platform".into()) }
         });
     }
+    #[cfg(not(target_os = "macos"))]
     pub fn restore(&mut self) {
         self.work(Activity::Restoring, || {
             #[cfg(windows)] { super::update_package::restore().map(Completed::Restored) }
@@ -73,15 +80,16 @@ impl UpdateCheck {
         self.percent = 0;
         self.work(Activity::Downloading, move || {
             #[cfg(windows)] { super::update_package::download(&checked, sender)?; Ok(Completed::Downloaded) }
-            #[cfg(not(windows))] { let _ = (checked, sender); Err("Updates require Windows".into()) }
+            #[cfg(target_os = "macos")] { super::mac_update::download(&checked, sender)?; Ok(Completed::Downloaded) }
+            #[cfg(not(any(windows, target_os = "macos")))] { let _ = (checked, sender); Err("Unsupported platform".into()) }
         });
     }
+    #[cfg(windows)]
     pub fn prepare_install(&mut self) {
         if self.is_busy() || !self.downloaded { return; }
         let Some(checked) = self.checked() else { return; };
         self.work(Activity::Preparing, move || {
-            #[cfg(windows)] { super::update_package::prepare(&checked).map(Completed::Prepared) }
-            #[cfg(not(windows))] { let _ = checked; Err("Updates require Windows".into()) }
+            super::update_package::prepare(&checked).map(Completed::Prepared)
         });
     }
     #[cfg(windows)]
@@ -98,10 +106,12 @@ impl UpdateCheck {
         self.progress = None;
         match result {
             Ok(Completed::Checked(checked)) => {
-                if !self.downloaded || self.newer_release().is_none_or(|old| old.version != checked.release.version) { self.downloaded = false; }
+                if cfg!(target_os = "macos") || !self.downloaded || self.newer_release().is_none_or(|old| old.version != checked.release.version) { self.downloaded = false; }
                 self.result = Some(Ok(checked));
             }
+            #[cfg(not(target_os = "macos"))]
             Ok(Completed::Restored(Some(checked))) => { self.result = Some(Ok(checked)); self.downloaded = true; }
+            #[cfg(not(target_os = "macos"))]
             Ok(Completed::Restored(None)) => {}
             Ok(Completed::Downloaded) => { self.downloaded = true; self.percent = 100; }
             #[cfg(windows)]

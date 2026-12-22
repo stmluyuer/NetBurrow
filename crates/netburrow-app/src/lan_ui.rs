@@ -24,6 +24,8 @@ struct LanImport {
 }
 
 enum LanPrompt {
+    #[cfg(target_os = "macos")]
+    ImportSettings(LanSettings),
     Invite { input: String, error: Option<String> },
     Certificate { import: LanImport, old: String, new: String },
     Authorization { input: String, error: Option<String> },
@@ -33,10 +35,13 @@ enum LanPrompt {
 
 impl LanUi {
     pub(super) fn load(preview: bool) -> Self {
-        let (settings, config_error) = match if preview { Ok(LanSettings::default()) } else { load_lan_settings() } {
+        let (mut settings, config_error) = match if preview { Ok(LanSettings::default()) } else { load_lan_settings() } {
             Ok(settings) => (settings, None),
             Err(error) => (LanSettings::default(), Some(error)),
         };
+        if preview && std::env::args().any(|arg| arg == "--preview-page=lan") {
+            settings.mode = ConnectionMode::Lan;
+        }
         Self {
             settings,
             config_error,
@@ -91,6 +96,59 @@ impl NetBurrowApp {
         }
         self.lan.settings = next;
         true
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn offer_lan_settings_import(&mut self, mut incoming: LanSettings) {
+        if !self.connection_editable() || self.smoke_test.is_some() {
+            self.notice = Some(tr!("请先断开，再导入 LAN 设置", "Disconnect before importing LAN settings.").into());
+            return;
+        }
+        incoming.mode = ConnectionMode::Lan;
+        self.lan.prompt = Some(LanPrompt::ImportSettings(incoming));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn confirm_lan_settings(&mut self, ui: &mut egui::Ui, incoming: LanSettings) {
+        let Some(server) = &incoming.server else { return; };
+        ui.label(RichText::new(tr!("使用这份 LAN 设置？", "Use these LAN settings?")).font(bold(15.0)));
+        ui.label(trf!("服务器 {} · 游戏端口 {}", "Server {} · Game port {}", server.address, incoming.preferred_port));
+        if let Some((old, new)) = self.lan.settings.server.as_ref().and_then(|previous| previous.certificate_change(server)) {
+            ui.colored_label(Tone::Warn.fg(), trf!("证书已变化：{old} → {new}。请先和管理员核对。", "The certificate changed: {old} → {new}. Check with the administrator first."));
+        }
+        if incoming.group.trim().is_empty() {
+            ui.small(tr!("此配置不含授权码，导入后需要另行填写。", "This file has no access code. Enter one after importing."));
+        }
+        let repair = self.lan.config_error.is_some();
+        if repair {
+            ui.label(tr!("先备份损坏文件，再保存这份 LAN 设置。", "The damaged file will be backed up before saving these LAN settings."));
+        } else {
+            ui.label(tr!("替换本机 LAN 设置及房主授权，不更改原版联机或来源文件。", "Replace local LAN settings and host access. Original multiplayer and the source file are unchanged."));
+        }
+        let (apply, cancel) = prompt_buttons(ui, if repair { tr!("备份并保存", "Back up and save") } else { tr!("导入", "Import") });
+        if !apply {
+            if !cancel {
+                self.lan.prompt = Some(LanPrompt::ImportSettings(incoming));
+            }
+            return;
+        }
+        if !self.connection_editable() { return; }
+        let result = if repair {
+            netburrow_core::lan_settings::repair_lan_settings(&incoming)
+        } else {
+            save_lan_settings(&incoming)
+        };
+        if let Err(error) = result {
+            self.notice = Some(error);
+            return;
+        }
+        self.lan.settings = incoming;
+        self.lan.config_error = None;
+        self.lan.check = None;
+        self.lan.failed = false;
+        self.lan.steam_hook_present = Client::steam_hooked_game_running();
+        self.view.history_open = false;
+        self.notice = Some(tr!("LAN 设置已保存", "LAN settings saved").into());
     }
 
     pub(super) fn mode_switch_ui(&mut self, ui: &mut egui::Ui) {
@@ -286,6 +344,19 @@ impl NetBurrowApp {
     }
 
     fn offer_lan_import(&mut self, import: LanImport) {
+        #[cfg(target_os = "macos")]
+        if self.lan.settings.server.is_some()
+            && (self.lan.settings.server.as_ref() != Some(&import.server)
+                || import.group.as_ref().is_some_and(|group| *group != self.lan.settings.group))
+        {
+            // 覆盖已有 LAN 联机组前先确认；切换服务器时不能沿用前一台的授权。
+            self.offer_lan_settings_import(LanSettings {
+                server: Some(import.server),
+                group: import.group.unwrap_or_default(),
+                ..self.lan.settings.clone()
+            });
+            return;
+        }
         if let Some((old, new)) = self.lan.settings.server.as_ref().and_then(|server| server.certificate_change(&import.server)) {
             self.lan.prompt = Some(LanPrompt::Certificate { import, old, new });
         } else {
@@ -297,6 +368,11 @@ impl NetBurrowApp {
         let host = import.server.host().to_owned();
         let mut next = self.lan.settings.clone();
         next.mode = ConnectionMode::Lan;
+        #[cfg(target_os = "macos")]
+        if next.server.as_ref() != Some(&import.server) && import.group.is_none() {
+            // 单独导入另一台服务器的公开配置时，不把旧服务器的组码发给它。
+            next.group.clear();
+        }
         next.server = Some(import.server);
         if let Some(group) = import.group {
             next.group = group;
@@ -381,6 +457,8 @@ impl NetBurrowApp {
         let modal = egui::Modal::new(egui::Id::new("lan-confirmation")).show(context, |ui| {
             ui.set_width(360.0);
             match prompt {
+                #[cfg(target_os = "macos")]
+                LanPrompt::ImportSettings(incoming) => self.confirm_lan_settings(ui, incoming),
                 LanPrompt::Invite { mut input, mut error } => {
                     ui.label(RichText::new(tr!("粘贴管理员提供的房主授权", "Paste host access from your administrator")).font(bold(15.0)));
                     if ui.add(egui::TextEdit::singleline(&mut input).password(true).hint_text("nbl1:…").desired_width(ui.available_width())).changed() {
@@ -551,14 +629,25 @@ impl NetBurrowApp {
         match state {
             NeedsAccess => (tr!("需要房主授权", "Host access required"), tr!("首次使用时，导入管理员提供的房主授权。", "Import host access from your administrator before hosting.").into(), Tone::Neutral, art::Art::Idle),
             Offline => (tr!("公网转发未开启", "Public forwarding is off"), tr!("在游戏的「局域网联机」菜单开房。开启转发后可分享公网地址。", "Host a room from the game's LAN Multiplayer menu. Turn on forwarding to get a public address to share.").into(), Tone::Neutral, art::Art::Idle),
-            HookPresent => (tr!("请先关闭游戏", "Close the game first"), tr!("这个游戏进程已被原版联机接入，请先退出游戏", "Original multiplayer attached to this game process. Exit the game first.").into(), Tone::Warn, art::Art::Error),
+            HookPresent => (tr!("请先关闭游戏", "Close the game first"), netburrow_core::steam_hook_lan_error().into(), Tone::Warn, art::Art::Error),
             Connecting => (tr!("正在连接服务器", "Connecting to server"), String::new(), Tone::Warn, art::Art::Connecting),
             Opening => (tr!("正在申请公网端口", "Requesting a public port"), String::new(), Tone::Info, art::Art::Waiting),
             Ready => {
                 let port = snapshot.host_port.unwrap_or(snapshot.preferred_port);
+                let detail = trf!("在游戏的「局域网联机」菜单用端口 {port} 开房。", "Host a room on port {port} from the game's LAN Multiplayer menu.");
+                #[cfg(target_os = "macos")]
+                let detail = if bidirectional(snapshot) {
+                    tr!("最近 3 秒观察到双向数据。是否已加入请以游戏画面为准。", "Two-way traffic in the last 3 seconds. Check the game to confirm players joined.").into()
+                } else if snapshot.game_port_observed {
+                    trf!("检测到游戏占用端口 {port}，请在游戏内确认已开房。", "Game bound to port {port}. Confirm your room is open in the game.")
+                } else if snapshot.compatibility_port_observed {
+                    trf!("兼容环境占用了端口 {port}。请在游戏内确认开房端口。", "The compatibility environment is using port {port}. Check the room port in the game.")
+                } else {
+                    detail
+                };
                 (
                     tr!("公网转发已开启", "Public forwarding is on"),
-                    trf!("在游戏的「局域网联机」菜单用端口 {port} 开房。", "Host a room on port {port} from the game's LAN Multiplayer menu."),
+                    detail,
                     Tone::Accent,
                     art::Art::Connected,
                 )
@@ -608,6 +697,12 @@ impl NetBurrowApp {
             if let Some(error) = &self.lan.config_error {
                 widgets::banner(ui, Tone::Warn, error, false);
                 ui.small(tr!("新导入的配置仅在本次运行使用", "Newly imported configuration is used for this run only."));
+                #[cfg(target_os = "macos")]
+                if self.lan.settings.server.is_some() && self.connection_editable()
+                    && lan_button(ui, widgets::Kind::Secondary, tr!("备份原文件并保存", "Back up original and save")).clicked()
+                {
+                    self.offer_lan_settings_import(self.lan.settings.clone());
+                }
             }
             if state == LanHome::Ready {
                 if let Some(endpoint) = self.lan.snapshot.public_endpoint {
@@ -642,7 +737,7 @@ impl NetBurrowApp {
             ui.add_space(6.0);
             self.lan_main_action(ui, state);
             ui.horizontal_wrapped(|ui| {
-                if can_edit_room && (self.lan.snapshot.game_port_observed || self.lan.snapshot.room_has_bidirectional)
+                if can_edit_room && (self.lan.snapshot.game_port_observed || self.lan.snapshot.compatibility_port_observed || self.lan.snapshot.room_has_bidirectional)
                     && ui.add_enabled_ui(!self.lan_prompt_open(), |ui| lan_button(ui, widgets::Kind::Ghost, tr!("重开房间", "Reopen room"))).inner.clicked()
                 {
                     self.lan.prompt = Some(LanPrompt::HostCommand(self.lan_command(LanAction::RestartRoom)));
@@ -727,6 +822,8 @@ impl NetBurrowApp {
                 if ui.add_enabled_ui(configured && editable, |ui| lan_button(ui, widgets::Kind::Ghost, tr!("移除", "Remove"))).inner.clicked() {
                     let mut next = self.lan.settings.clone();
                     next.server = None;
+                    #[cfg(target_os = "macos")]
+                    next.group.clear();
                     if self.save_lan_draft(next) {
                         self.lan.check = None;
                         self.lan.failed = false;
@@ -791,6 +888,7 @@ impl NetBurrowApp {
             let observed = game_port.is_some() && snapshot.game_port_observed;
             let game_port_detail = if let Some(port) = game_port {
                 if observed { trf!("检测到游戏占用 {port}", "Observed the game using port {port}") }
+                else if snapshot.compatibility_port_observed { trf!("检测到兼容环境占用 {port}，不确定是否为游戏。", "Port {port} is in use by the compatibility environment. Game ownership is unknown.") }
                 else { trf!("尚未观察到游戏占用 {port}", "No game use observed on port {port}") }
             } else { tr!("当前没有房主目标端口", "No local host target port").into() };
             widgets::check_row(ui, if observed { widgets::Check::Pass } else { widgets::Check::Info }, tr!("游戏端口占用观察", "Game port observation"), &game_port_detail);

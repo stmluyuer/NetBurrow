@@ -1,4 +1,4 @@
-//! Minimal Windows clipboard bridge for the group paste button.
+//! Native text access for the group and invitation paste buttons.
 
 #[cfg(windows)]
 pub fn read_text() -> Result<String, String> {
@@ -43,7 +43,17 @@ pub fn read_text() -> Result<String, String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn read_text() -> Result<String, String> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    // AppKit 中的常量，生命周期覆盖整个进程。
+    NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeString })
+        .map(|value| value.to_string().trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| netburrow_core::text!("剪贴板没有可用文字", "No accessible text in the clipboard").into())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn read_text() -> Result<String, String> {
     Err(netburrow_core::text!("当前平台不支持剪贴板", "Clipboard is unavailable on this platform").to_owned())
 }

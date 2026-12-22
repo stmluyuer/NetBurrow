@@ -62,6 +62,9 @@ pub struct Settings {
     pub server: String,
     pub group: String,
     pub game_path: String,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub crossover: Option<crate::crossover::Environment>,
     pub transport: Transport,
     #[serde(default)]
     pub allow_late_hook: bool,
@@ -96,6 +99,8 @@ impl Default for Settings {
             game_path: autodetect_game()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            #[cfg(target_os = "macos")]
+            crossover: None,
             transport: Transport::Tcp,
             allow_late_hook: false,
             display_name: String::new(),
@@ -114,6 +119,10 @@ impl Default for Settings {
 
 impl Settings {
     pub fn same_connection(&self, other: &Self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.crossover != other.crossover {
+            return false;
+        }
         self.server.trim().eq_ignore_ascii_case(other.server.trim())
             && self.group.trim().eq_ignore_ascii_case(other.group.trim())
             && self.game_path.trim() == other.game_path.trim()
@@ -130,6 +139,11 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_connection()?;
+        self.validate_game()
+    }
+
+    pub fn validate_connection(&self) -> Result<(), String> {
         if self.display_name.chars().count() > 24 || self.display_name.chars().any(char::is_control)
         {
             return Err(crate::text!("显示名最多 24 个字符，不支持换行或控制字符", "Use up to 24 characters, without line breaks or control characters").into());
@@ -145,11 +159,17 @@ impl Settings {
             return Err(crate::text!("服务器地址或端口无效", "Invalid server address or port").into());
         }
         parse_group(&self.group)?;
-        self.validate_game()
+        Ok(())
     }
 
     pub fn validate_game(&self) -> Result<(), String> {
         let path = Path::new(self.game_path.trim());
+        #[cfg(target_os = "macos")]
+        {
+            let environment = self.crossover.as_ref().filter(|env| env.game == path)
+                .ok_or(crate::text!("请选择与游戏对应的 CrossOver 环境", "Choose the CrossOver environment for this game"))?;
+            environment.validate()?;
+        }
         if !path.is_file() {
             return Err(crate::text!("请选择有效的 isaac-ng.exe", "Select an existing isaac-ng.exe file").into());
         }
@@ -199,6 +219,13 @@ pub fn new_group() -> Result<String, String> {
     ))
 }
 
+#[cfg(target_os = "macos")]
+pub fn config_directory() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(std::env::temp_dir)
+        .join("Library/Application Support/NetBurrow")
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn config_directory() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -232,6 +259,10 @@ pub fn save_game_settings(draft: &Settings) -> Result<(), String> {
 fn save_game_settings_in(dir: &Path, draft: &Settings) -> Result<(), String> {
     update_preferences_in(dir, |saved| {
         saved.game_path = draft.game_path.trim().into();
+        #[cfg(target_os = "macos")]
+        {
+            saved.crossover.clone_from(&draft.crossover);
+        }
         saved.transport = draft.transport;
         saved.allow_late_hook = draft.allow_late_hook;
     })
@@ -263,6 +294,9 @@ pub fn save_crash_capture(enabled: bool, consent: bool) -> Result<(), String> {
 
 fn save_crash_capture_in(dir: &Path, enabled: bool, consent: bool) -> Result<(), String> {
     if enabled && !consent {
+        #[cfg(target_os = "macos")]
+        return Err(crate::text!("请先确认允许在本机记录游戏退出情况", "Confirm local game exit recording first.").into());
+        #[cfg(not(target_os = "macos"))]
         return Err(crate::text!("请先阅读自动记录说明并同意 ProcDump 许可", "Read the crash recording notice and accept the ProcDump license first").into());
     }
     update_preferences_in(dir, |settings| {
@@ -302,9 +336,49 @@ fn update_preferences_in(dir: &Path, update: impl FnOnce(&mut Settings)) -> Resu
 fn save_settings_in(dir: &Path, settings: &Settings) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| crate::text_format!("无法创建设置目录：{e}", "Cannot create the settings folder: {e}"))?;
     let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
-    let staging = dir.join("settings.new");
-    fs::write(&staging, bytes).map_err(|e| crate::text_format!("无法写入设置：{e}", "Cannot write settings: {e}"))?;
-    fs::rename(staging, dir.join("settings.json")).map_err(|e| crate::text_format!("无法保存设置：{e}", "Cannot save settings: {e}"))
+    #[cfg(target_os = "macos")]
+    {
+        let path = dir.join("settings.json");
+        if read_settings(&path).is_err() {
+            preserve_invalid(&path)?;
+        }
+        write_private(&path, &bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let staging = dir.join("settings.new");
+        fs::write(&staging, bytes).map_err(|e| crate::text_format!("无法写入设置：{e}", "Cannot write settings: {e}"))?;
+        fs::rename(staging, dir.join("settings.json")).map_err(|e| crate::text_format!("无法保存设置：{e}", "Cannot save settings: {e}"))
+    }
+}
+
+// 只在用户明确要求以新配置重建损坏文件时备份；同一目录内建硬链接，
+// 后续以 rename 原子替换原路径，不复制凭据、不覆盖已有备份。
+#[cfg(target_os = "macos")]
+pub(crate) fn preserve_invalid(path: &Path) -> Result<(), String> {
+    let failure = crate::text!("无法备份损坏的设置，未覆盖原文件", "Cannot back up the damaged settings. The original was not overwritten.");
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err(failure.into());
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    fs::hard_link(path, path.with_extension(format!("{stamp}.bak"))).map_err(|_| failure.into())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let failure = crate::text!("无法保存设置，请检查本机存储空间和目录权限", "Cannot save settings. Check available space and folder permissions.");
+    let id = netburrow_protocol::random_epoch().map_err(|_| failure)?;
+    let staging = path.with_extension(format!("{id}.new"));
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
+        .open(&staging).map_err(|_| failure)?;
+    file.write_all(bytes).and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&staging, path))
+        .map_err(|_| {
+            let _ = fs::remove_file(&staging);
+            failure.to_owned()
+        })
 }
 
 pub fn autodetect_game() -> Option<PathBuf> {

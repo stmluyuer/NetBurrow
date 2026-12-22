@@ -48,7 +48,48 @@ fn choose_file(filter: &str, title: &str) -> Result<Option<String>, String> {
         }
     }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn choose_file(_: &str, prompt: &str) -> Result<Option<String>, String> {
+    pick_mac_file(prompt)?
+        .map(|path| path.into_os_string().into_string().map_err(|_| {
+            netburrow_core::text!("无法读取所选路径", "Cannot read the selected path").to_owned()
+        }))
+        .transpose()
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick_mac_file(prompt: &str) -> Result<Option<std::path::PathBuf>, String> {
+    open_panel(prompt, false)
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick_mac_folder(prompt: &str) -> Result<Option<std::path::PathBuf>, String> {
+    open_panel(prompt, true)
+}
+
+#[cfg(target_os = "macos")]
+fn open_panel(prompt: &str, folder: bool) -> Result<Option<std::path::PathBuf>, String> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSModalResponseCancel, NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::NSString;
+
+    let unavailable = netburrow_core::text!("无法打开文件选择器", "Cannot open the file picker");
+    let panel = NSOpenPanel::openPanel(MainThreadMarker::new().ok_or(unavailable)?);
+    panel.setMessage(Some(&NSString::from_str(prompt)));
+    panel.setCanChooseFiles(!folder);
+    panel.setCanChooseDirectories(folder);
+    // CrossOver.app 是可直接选中的软件包，不进入其 Contents 子目录。
+    panel.setTreatsFilePackagesAsDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    let result = panel.runModal();
+    if result == NSModalResponseCancel { return Ok(None); }
+    if result != NSModalResponseOK { return Err(unavailable.into()); }
+    panel.URL().and_then(|url| url.to_file_path()).map(Some).ok_or_else(|| {
+        netburrow_core::text!("请选择本机可访问的路径", "Select a locally accessible path").into()
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn choose_file(_: &str, _: &str) -> Result<Option<String>, String> {
     Err(netburrow_core::text!("当前平台请直接输入文件路径", "Enter the file path manually on this platform").into())
 }

@@ -16,6 +16,9 @@ impl NetBurrowApp {
             ui.add_space(12.0);
         }
         ui.add_enabled_ui(enabled, |ui| {
+            #[cfg(target_os = "macos")]
+            self.mac.game_settings(ui, draft, &mut self.notice);
+            #[cfg(not(target_os = "macos"))]
             widgets::section(ui, netburrow_core::text!("游戏", "Game"), |ui| {
                 ui.label(RichText::new(netburrow_core::text!("游戏位置", "Game path")).size(13.0).color(pal().muted));
                 ui.add_sized(
@@ -105,6 +108,8 @@ impl NetBurrowApp {
         });
     }
     pub(super) fn preferences_content(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "macos")]
+        self.mac_import_ui(ui);
         widgets::section(ui, netburrow_core::text!("外观", "Appearance"), |ui| {
             let previous = self.settings.theme;
             widgets::segmented(ui, &mut self.settings.theme, &[
@@ -168,7 +173,7 @@ impl NetBurrowApp {
             if widgets::switch_row(
                 ui,
                 &mut self.startup_enabled,
-                netburrow_core::text!("登录 Windows 时启动", "Launch at Windows sign-in"),
+                netburrow_core::text!("登录时启动", "Launch at login"),
                 netburrow_core::text!("启动后需手动启用联机", "Go online manually after launch"),
             ) && self.smoke_test.is_none()
             {
@@ -199,6 +204,8 @@ impl NetBurrowApp {
             }
         });
         widgets::section(ui, netburrow_core::text!("窗口", "Window"), |ui| {
+            #[cfg(target_os = "macos")]
+            ui.small(netburrow_core::text!("最小化后可从 Dock 或菜单栏 NB 恢复。⌘Q 会断开并退出。", "Restore from the Dock or NB menu. ⌘Q disconnects and quits."));
             ui.label(RichText::new(netburrow_core::text!("关闭窗口时", "When closing the window")).size(13.0).color(pal().muted));
             let before = self.settings.minimize_on_close;
             widgets::segmented(ui, &mut self.settings.minimize_on_close, &[

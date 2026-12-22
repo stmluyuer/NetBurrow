@@ -355,25 +355,71 @@ struct SystemFonts {
 
 static SYSTEM_FONTS: OnceLock<SystemFonts> = OnceLock::new();
 
+#[cfg(target_os = "macos")]
+fn mac_system_font() -> Option<egui::FontData> {
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSFont;
+    use objc2_foundation::{NSString, NSURL};
+    use read_fonts::{FileRef, TableProvider, types::NameId};
+
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        static kCTFontURLAttribute: *const NSString;
+        fn CTFontCopyAttribute(font: *const NSFont, key: *const NSString) -> *mut NSURL;
+    }
+
+    // 新系统可能将苹方放在系统资产目录。向 CoreText 查询，不枚举用户字体。
+    for name in ["PingFangSC-Regular", "HiraginoSansGB-W3", "STHeitiSC-Light"] {
+        let Some(font) = NSFont::fontWithName_size(&NSString::from_str(name), 14.) else { continue };
+        // NSFont/CTFont、NSURL/CFURL 可桥接；Copy 返回的 +1 由 Retained 释放。
+        let Some(url) = (unsafe {
+            Retained::from_raw(CTFontCopyAttribute(&*font, kCTFontURLAttribute))
+        }) else { continue };
+        let Some(path) = url.to_file_path() else { continue };
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let Ok(collection) = FileRef::new(&bytes) else { continue };
+        // 同一 TTC 的第 0 项可能是其他字形或字重，按 PostScript 名选简中常规体。
+        let index = collection.fonts().position(|face| {
+            let Ok(table) = face.and_then(|face| face.name()) else { return false };
+            table.name_record().iter().any(|record| {
+                record.name_id() == NameId::POSTSCRIPT_NAME
+                    && record.string(table.string_data()).is_ok_and(|value| value.chars().eq(name.chars()))
+            })
+        });
+        if let Some(index) = index {
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = index as u32;
+            return Some(data);
+        }
+    }
+    None
+}
+
 /// Returns whether the UI can display Chinese, including the CrossOver fallback.
 pub fn init_fonts() -> bool {
     let fonts = SYSTEM_FONTS.get_or_init(|| {
         let mut fonts = SystemFonts { data: Vec::new(), regular: Vec::new(), heavy: Vec::new() };
-        let directory = super::system_font_directory();
-        let mut chinese = false;
-        for (name, file, is_bold) in [
-            ("latin", "segoeui.ttf", false),
-            ("cjk", "msyh.ttc", false),
-            ("cjk-fallback", "simsun.ttc", false),
-            ("latin-bold", "segoeuib.ttf", true),
-            ("cjk-bold", "msyhbd.ttc", true),
-        ] {
-            let Some(directory) = &directory else { break };
-            if name == "cjk-fallback" && chinese { continue; }
-            if let Ok(bytes) = std::fs::read(directory.join(file)) {
-                chinese |= name == "cjk" || name == "cjk-fallback";
-                fonts.data.push((name, Arc::new(egui::FontData::from_owned(bytes))));
-                if is_bold { fonts.heavy.push(name.into()) } else { fonts.regular.push(name.into()) }
+        #[cfg(target_os = "macos")]
+        if let Some(font) = mac_system_font() {
+            fonts.data.push(("cjk", Arc::new(font)));
+            fonts.regular.push("cjk".into());
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Some(directory) = super::system_font_directory() {
+            let mut chinese = false;
+            for (name, file, is_bold) in [
+                ("latin", "segoeui.ttf", false),
+                ("cjk", "msyh.ttc", false),
+                ("cjk-fallback", "simsun.ttc", false),
+                ("latin-bold", "segoeuib.ttf", true),
+                ("cjk-bold", "msyhbd.ttc", true),
+            ] {
+                if name == "cjk-fallback" && chinese { continue; }
+                if let Ok(bytes) = std::fs::read(directory.join(file)) {
+                    chinese |= name == "cjk" || name == "cjk-fallback";
+                    fonts.data.push((name, Arc::new(egui::FontData::from_owned(bytes))));
+                    if is_bold { fonts.heavy.push(name.into()) } else { fonts.regular.push(name.into()) }
+                }
             }
         }
         fonts
@@ -400,7 +446,7 @@ fn apply_fonts(context: &egui::Context) {
     let mut regular = system.regular.clone();
     regular.extend(fonts.families[&egui::FontFamily::Proportional].clone());
     // 干净的 CrossOver 容器通常没有微软雅黑；内置子集只兜底界面用字，不替换系统字体。
-    if super::CROSSOVER {
+    if super::CROSSOVER || cfg!(target_os = "macos") {
         regular.push("kuaile".into());
     }
     let mut heavy = system.heavy.clone();

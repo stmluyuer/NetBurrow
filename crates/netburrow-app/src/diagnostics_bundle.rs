@@ -26,12 +26,20 @@ pub(super) fn export(
         &netburrow_core::diagnostics::directory(),
         &report,
         &netburrow_core::config_directory().join("crashes"),
+        #[cfg(target_os = "macos")]
+        (settings, snapshot),
     )
     .map_err(|error| netburrow_core::text_format!("无法打包日志：{error}", "Cannot create log archive: {error}"))
 }
 
-fn bundle_to(destination: &Path, logs: &Path, report: &Path, crashes: &Path) -> io::Result<Bundle> {
+fn bundle_to(
+    destination: &Path, logs: &Path, report: &Path, crashes: &Path,
+    #[cfg(target_os = "macos")] state: (&netburrow_core::Settings, &netburrow_core::Snapshot),
+) -> io::Result<Bundle> {
+    #[cfg(not(target_os = "macos"))]
     let crash = select_crash(crashes)?;
+    #[cfg(target_os = "macos")]
+    let _ = crashes;
     fs::create_dir_all(destination)?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -39,14 +47,40 @@ fn bundle_to(destination: &Path, logs: &Path, report: &Path, crashes: &Path) -> 
         .as_nanos();
     let path = destination.join(format!("NetBurrow-logs-{stamp}.zip"));
     // Reserve the output so repeated exports cannot overwrite an existing ZIP.
-    let output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    let mut options = OpenOptions::new();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let output = options.write(true).create_new(true).open(&path)?;
     let result = (|| {
         let mut archive = zip::ZipWriter::new(output);
         add_file(&mut archive, "diagnostics.txt", open_file(report, false)?)?;
         let mut missing_logs = Vec::new();
+        #[cfg(target_os = "macos")]
+        {
+            // 只读本次 App 的有限滚动日志，不读取容器里其他 Windows 会话或任何转储。
+            for name in ["client.log", "client.previous.log", "network.log", "network.previous.log"] {
+                let mut file = match open_file(&logs.join(name), false) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        if name == "client.log" { missing_logs.push(name); }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                const LIMIT: u64 = 2 * 1024 * 1024;
+                let start = file.metadata()?.len().saturating_sub(LIMIT);
+                file.seek(io::SeekFrom::Start(start))?;
+                let mut bytes = Vec::new();
+                file.take(LIMIT).read_to_end(&mut bytes)?;
+                let text = String::from_utf8_lossy(&bytes);
+                let text = if start == 0 { &text } else { text.split_once('\n').map_or("", |(_, full)| full) };
+                add_text(&mut archive, name, &netburrow_core::redact_mac_log(text, state.0, state.1))?;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         for name in ["client.log", "injector.log", "hook.log"] {
             match open_file(&logs.join(name), false) {
                 Ok(file) => add_file(&mut archive, name, file)?,
@@ -60,6 +94,7 @@ fn bundle_to(destination: &Path, logs: &Path, report: &Path, crashes: &Path) -> 
             }
         }
         // Rotated files contain the minutes before an incident when export happens later.
+        #[cfg(not(target_os = "macos"))]
         for name in ["client.previous.log", "injector.previous.log", "hook.previous.log", "network.log", "network.previous.log"] {
             match open_file(&logs.join(name), false) {
                 Ok(file) => add_file(&mut archive, name, file)?,
@@ -76,20 +111,26 @@ fn bundle_to(destination: &Path, logs: &Path, report: &Path, crashes: &Path) -> 
                 ),
             )?;
         }
-        let crash_included = !crash.files.is_empty();
-        for (name, file) in crash.files {
-            add_file(&mut archive, &name, file).map_err(|error| {
-                io::Error::new(error.kind(), netburrow_core::text_format!("无法读取崩溃记录 {name}：{error}", "Cannot read crash record {name}: {error}"))
-            })?;
-        }
-        add_text(&mut archive, "crash-capture.txt", &crash.note)?;
+        #[cfg(not(target_os = "macos"))]
+        let (crash_included, crash_note) = {
+            let crash_included = !crash.files.is_empty();
+            for (name, file) in crash.files {
+                add_file(&mut archive, &name, file).map_err(|error| {
+                    io::Error::new(error.kind(), netburrow_core::text_format!("无法读取崩溃记录 {name}：{error}", "Cannot read crash record {name}: {error}"))
+                })?;
+            }
+            add_text(&mut archive, "crash-capture.txt", &crash.note)?;
+            (crash_included, Some(crash.note))
+        };
+        #[cfg(target_os = "macos")]
+        let (crash_included, crash_note) = (false, None);
         // Finalization writes the ZIP directory and must succeed before revealing the file.
         archive.finish()?.sync_all()?;
         Ok(Bundle {
             path: path.clone(),
             missing_logs,
             crash_included,
-            crash_note: Some(crash.note),
+            crash_note,
         })
     })();
     if result.is_err() {
@@ -120,11 +161,13 @@ fn add_text(archive: &mut zip::ZipWriter<File>, name: &str, text: &str) -> io::R
     archive.write_all(text.as_bytes())
 }
 
+#[cfg(not(target_os = "macos"))]
 struct CrashFiles {
     files: Vec<(String, File)>,
     note: String,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn select_crash(root: &Path) -> io::Result<CrashFiles> {
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -273,6 +316,7 @@ fn select_crash(root: &Path) -> io::Result<CrashFiles> {
     Ok(CrashFiles { files, note })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn safe_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && name
@@ -318,6 +362,7 @@ fn open_file(path: &Path, sealed: bool) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn open_directory(path: &Path) -> io::Result<File> {
     let metadata = fs::symlink_metadata(path)?;
     if is_link(&metadata) || !metadata.is_dir() {
@@ -351,7 +396,7 @@ fn open_directory(path: &Path) -> io::Result<File> {
     Ok(directory)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::*;
     use std::{fs::FileTimes, time::Duration};

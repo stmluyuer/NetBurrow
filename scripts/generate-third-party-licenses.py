@@ -23,11 +23,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 NOTICE_NAME = re.compile(r"^(?:licen[cs]e|copying|copyright|notices?|authors|ofl|ufl)(?:[._-]|$)", re.I)
 FETCHED = {}
-KNOWN_DISPATCH_GAP = "dispatch 0.2.0: upstream license retrieval failed: no root license files found at recorded upstream commit"
+KNOWN_DISPATCH_GAP = "dispatch 0.2.0: no upstream copyright line; see author and MIT terms below."
+# These locked crates are now part of the Apple target via winit and naga.
+# Keep their actual declarations separate from the standard SPDX terms.
+SPDX_SUPPLEMENTS = {
+    "dispatch 0.2.0": ("MIT", "9645fb6e878aebd5e959be648a71973a108d4aa0d18eee478d0579066ad99958"),
+    "hexf-parse 0.2.1": ("CC0-1.0", "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"),
+}
 UPSTREAM_FILES = {
     "AccessKit/accesskit": ("AUTHORS", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE.chromium"),
     "DoumanAsh/clipboard-win": ("LICENSE",),
-    "SSheldon/rust-dispatch": (),
     "brendanzab/gl-rs": ("LICENSE",),
     "emilk/egui": ("LICENSE-APACHE", "LICENSE-MIT"),
     "jni-rs/jni-rs": ("LICENSE-APACHE", "LICENSE-MIT"),
@@ -121,6 +126,31 @@ def upstream_notices(manifest, directory):
     return notices
 
 
+def standard_terms(label, manifest, directory):
+    ident, expected = SPDX_SUPPLEMENTS[label]
+    if manifest["license"] != ident:
+        raise ValueError("unexpected declared license")
+    sha = json.loads((directory / ".cargo_vcs_info.json").read_text(encoding="utf-8"))["git"]["sha1"]
+    author = manifest["authors"][0].partition("<")[0].strip()
+    repo = manifest["repository"].replace("http://", "https://")
+    source = f"https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/{ident}.txt"
+    terms = fetch(source).replace("\r\n", "\n").rstrip() + "\n"
+    note = [
+        f"Author (Cargo manifest): {author}",
+        f"Declared at: {repo}/tree/{sha}",
+        "The crate supplies no standalone license; standard terms follow from SPDX.",
+    ]
+    if ident == "MIT":
+        terms = terms.replace("Copyright (c) <year> <copyright holders>\n\n", "")
+        note.extend([
+            "No copyright line is supplied upstream; the unfilled SPDX template line",
+            "is omitted. No copyright holder or date has been inferred.",
+        ])
+    if hashlib.sha256(terms.encode("utf-8")).hexdigest() != expected:
+        raise ValueError("SPDX text changed; review the pinned notice")
+    return (source, terms), note
+
+
 def generate(registry):
     lock = (ROOT / "Cargo.lock").read_bytes()
     packages = sorted(
@@ -157,7 +187,16 @@ def generate(registry):
                     notices.append((f"crate:{label}/{path.relative_to(directory).as_posix()} (embedded name records)", embedded))
         root_license = any(p.parent == directory and "license" in p.name.lower() for p in notice_paths)
         missing_text = not notices
-        if missing_text or package["name"] == "epaint_default_fonts" and not root_license:
+        supplement = []
+        if missing_text and label in SPDX_SUPPLEMENTS:
+            try:
+                standard, supplement = standard_terms(label, manifest, directory)
+                notices.append(standard)
+                if label == "dispatch 0.2.0":
+                    issues.append(KNOWN_DISPATCH_GAP)
+            except (OSError, ValueError, KeyError) as error:
+                issues.append(f"{label}: SPDX supplement failed: {error}")
+        elif missing_text or package["name"] == "epaint_default_fonts" and not root_license:
             try:
                 notices.extend(upstream_notices(manifest, directory))
                 upstream_packages += 1
@@ -173,18 +212,9 @@ def generate(registry):
                         notices.append((f"crate:{label}/{path.relative_to(directory).as_posix()} (notice {index + 1})", block))
                         embedded_notices += 1
         lines = [f"PACKAGE: {label}", f"Source: {package['source']}", f"Cargo checksum: {package.get('checksum', 'not recorded')}", f"Declared license: {manifest.get('license', 'see license-file')}", f"Repository: {manifest.get('repository', 'not declared')}"]
+        lines.extend(supplement)
         if not notices:
             lines.append("UNRESOLVED: no upstream license text or copyright notice found; declaration alone is not a full notice.")
-            if package["name"] == "dispatch" and package["version"] == "0.2.0":
-                lines.extend([
-                    "Known scope exception: Apple Grand Central Dispatch wrapper, retained in this",
-                    "conservative lockfile inventory for non-release Apple targets. It is absent",
-                    "from the Windows x86_64 application, Windows i686 Hook/injector, and Linux",
-                    "x86_64 Relay dependency graphs checked for this release. The crate and its",
-                    "recorded upstream commit supply only an MIT declaration, not license text.",
-                    "No copyright holder or license grant has been fabricated for this package.",
-                    "Recheck the target dependency graphs if release targets or dependencies change.",
-                ])
         for source, body in notices:
             body = body.replace("\r\n", "\n").rstrip() + "\n"
             if not body.strip():
@@ -205,7 +235,8 @@ def generate(registry):
     header = [
         "NETBURROW THIRD-PARTY LICENSES AND NOTICES",
         "",
-        "Generated by: python scripts/generate-third-party-licenses.py",
+        "Base inventory: python scripts/generate-third-party-licenses.py",
+        "Apple target supplement: locked registry sources and the SPDX terms noted below.",
         f"Cargo.lock SHA256: {hashlib.sha256(lock).hexdigest()}",
         f"Inventory: {len(packages)} locked third-party packages; {len(documents)} distinct notice texts.",
         f"Upstream supplement: {upstream_packages} packages, using recorded source commits.",
@@ -224,8 +255,9 @@ def generate(registry):
         "elect every alternative. In particular, r-efi offers MIT/Apache-2.0 as",
         "alternatives to LGPL, and r-efi or other optional packages need not be linked.",
         "Font licenses and Unicode data licenses are separate from Rust code licenses.",
-        "Known non-release exception: dispatch 0.2.0 (Apple GCD) has an MIT declaration",
-        "but no license text in its package or recorded upstream commit; see its entry.",
+        "Two packages do not ship standalone notices: dispatch 0.2.0 (MIT) and",
+        "hexf-parse 0.2.1 (CC0-1.0). For these entries the standard license terms",
+        "are supplied from SPDX License List Data v3.27.0, not attributed to upstream.",
         "This document does not grant rights to Steam, game assets, user-selected fonts,",
         "or other software installed separately, and is not an exhaustive source-code",
         "copyright audit. Existing file-level notices in third-party source still apply.",

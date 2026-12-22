@@ -1,6 +1,10 @@
 //! Network-free renderer captures using the existing smoke-test mode. Never reads user settings.
 use super::*;
 
+pub(super) fn desktop_check() -> bool {
+    cfg!(target_os = "macos") && std::env::args().any(|arg| arg == "--mac-desktop-check")
+}
+
 impl NetBurrowApp {
     pub(super) fn preview_tick(&mut self, context: &egui::Context) {
         let Some(started) = self.smoke_test else {
@@ -90,6 +94,10 @@ impl NetBurrowApp {
         }
         if !self.view.capture_requested && started.elapsed() >= Duration::from_millis(1400) {
             self.view.capture_requested = true;
+            #[cfg(target_os = "macos")]
+            if desktop_check() && let Err(error) = tray::verify_mac_desktop() {
+                eprintln!("AppKit check failed: {error}");
+            }
             if std::env::args().any(|arg| arg.starts_with("--preview-out=")) {
                 context.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             }
@@ -102,6 +110,9 @@ impl NetBurrowApp {
                     if let egui::Event::Screenshot { image, .. } = event {
                         if let Err(error) = save_bmp(Path::new(&path), image) {
                             eprintln!("Preview capture failed: {error}");
+                        }
+                        if desktop_check() {
+                            self.quit_requested.store(true, Ordering::Release);
                         }
                     }
                 }

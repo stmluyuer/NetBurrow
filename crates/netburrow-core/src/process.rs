@@ -301,6 +301,16 @@ mod windows {
     }
 
     pub fn find_games(path: &Path) -> io::Result<Vec<GameProcess>> {
+        enumerate_games(path, false)
+    }
+
+    /// CrossOver 使用独立的瓶子进程空间。同名程序已出现却无法校验时，
+    /// 不能向玩家一直显示“等待启动”，也不能绕过原有身份校验。
+    pub fn find_bottle_games(path: &Path) -> io::Result<Vec<GameProcess>> {
+        enumerate_games(path, true)
+    }
+
+    fn enumerate_games(path: &Path, require_match: bool) -> io::Result<Vec<GameProcess>> {
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -310,6 +320,7 @@ mod windows {
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         let mut valid = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
         let mut found = Vec::new();
+        let mut named = false;
         while valid {
             let end = entry
                 .szExeFile
@@ -317,6 +328,7 @@ mod windows {
                 .position(|v| *v == 0)
                 .unwrap_or(entry.szExeFile.len());
             if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case(name) {
+                named = true;
                 if let Ok(candidate) = describe_process(entry.th32ProcessID) {
                     if same_path(&candidate.path, path) {
                         found.push(candidate);
@@ -324,6 +336,9 @@ mod windows {
                 }
             }
             valid = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+        }
+        if require_match && named && found.is_empty() {
+            return Err(io::Error::other("cannot verify the selected game in this bottle"));
         }
         Ok(found)
     }
@@ -352,7 +367,22 @@ mod windows {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+static LAST_GAME_EXIT: std::sync::Mutex<Option<(u64, u32)>> = std::sync::Mutex::new(None);
+
+/// Event number and exit code of the last observed Steam-mode game in this app run.
+#[cfg(target_os = "macos")]
+pub fn last_game_exit() -> Option<(u64, u32)> {
+    *LAST_GAME_EXIT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn record_game_exit(code: u32) {
+    let mut last = LAST_GAME_EXIT.lock().unwrap_or_else(|e| e.into_inner());
+    *last = Some((last.map_or(1, |(seq, _)| seq + 1), code));
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn find_games(_: &Path) -> io::Result<Vec<GameProcess>> {
     Err(io::Error::other("Windows only"))
 }

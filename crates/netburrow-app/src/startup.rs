@@ -1,6 +1,8 @@
-//! Current-user autorun. Launching the app never writes to the Run key.
+//! Current-user autorun. Launching the app only reads the current registration.
+#[cfg(windows)]
 use std::path::Path;
 
+#[cfg(windows)]
 fn command_line(exe: &Path) -> Result<String, String> {
     let path = exe.to_str().ok_or(netburrow_core::text!("无法读取程序路径", "Cannot read application path"))?;
     if path.contains(['"', '\0']) {
@@ -117,13 +119,115 @@ mod native {
     }
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+mod native {
+    use objc2::{msg_send, rc::Retained, runtime::{AnyClass, AnyObject}};
+    use std::{fs, path::PathBuf};
+
+    #[link(name = "ServiceManagement", kind = "framework")]
+    unsafe extern "C" {}
+
+    fn unavailable() -> String {
+        netburrow_core::text!(
+            "无法更改登录项。请将 NetBurrow.app 移入“应用程序”后重新打开，并检查系统设置中的登录项。",
+            "Cannot update login items. Move NetBurrow.app to Applications, reopen it and check Login Items in System Settings."
+        ).to_owned()
+    }
+
+    fn require_approval() -> String {
+        netburrow_core::text!(
+            "请在系统设置 → 通用 → 登录项中允许 NetBurrow，重新打开应用后生效。",
+            "Allow NetBurrow in System Settings → General → Login Items, then reopen the app."
+        ).to_owned()
+    }
+
+    // macOS 13 起由系统记录主应用，不依赖当前安装路径，也不驻留辅助进程。
+    fn service() -> Result<Retained<AnyObject>, String> {
+        let class = AnyClass::get(c"SMAppService").ok_or_else(unavailable)?;
+        let service: Option<Retained<AnyObject>> = unsafe { msg_send![class, mainAppService] };
+        service.ok_or_else(unavailable)
+    }
+
+    fn status(service: &AnyObject) -> isize {
+        unsafe { msg_send![service, status] }
+    }
+
+    // Monterey 没有 SMAppService；使用用户自己的、一次性启动的登录项。
+    // 按 bundle id 启动，移动 .app 不会把旧路径留在登录项中。
+    const LEGACY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.stmluyuer.NetBurrow.login</string>
+<key>RunAtLoad</key><true/>
+<key>ProgramArguments</key><array>
+<string>/usr/bin/open</string><string>-b</string><string>com.stmluyuer.NetBurrow</string>
+</array></dict></plist>"#;
+
+    fn legacy_path() -> Result<PathBuf, String> {
+        let home = std::env::home_dir().ok_or_else(unavailable)?;
+        Ok(home.join("Library/LaunchAgents/com.stmluyuer.NetBurrow.login.plist"))
+    }
+
+    fn has_legacy_item() -> Result<bool, String> {
+        let path = legacy_path()?;
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Ok(info) if info.is_file() && info.len() == LEGACY.len() as u64
+                && fs::read_to_string(path).is_ok_and(|text| text == LEGACY) => Ok(true),
+            _ => Err(unavailable()),
+        }
+    }
+
+    pub fn is_enabled() -> Result<bool, String> {
+        if has_legacy_item()? { return Ok(true); }
+        if !objc2::available!(macos = 13.0) { return Ok(false); }
+        match status(&*service()?) {
+            1 => Ok(true),
+            2 => Err(require_approval()),
+            _ => Ok(false),
+        }
+    }
+
+    pub fn set_enabled(enabled: bool) -> Result<(), String> {
+        if has_legacy_item()? {
+            if enabled { return Ok(()); }
+            fs::remove_file(legacy_path()?).map_err(|_| unavailable())?;
+        }
+        if !objc2::available!(macos = 13.0) {
+            if enabled {
+                use std::io::Write;
+                let path = legacy_path()?;
+                fs::create_dir_all(path.parent().ok_or_else(unavailable)?).map_err(|_| unavailable())?;
+                let mut file = fs::File::create_new(&path).map_err(|_| unavailable())?;
+                if file.write_all(LEGACY.as_bytes()).is_err() {
+                    let _ = fs::remove_file(path);
+                    return Err(unavailable());
+                }
+            }
+            return Ok(());
+        }
+        let item = service()?;
+        let before = status(&item);
+        if before == 2 && enabled { return Err(require_approval()); }
+        if (before == 1 && enabled) || (before == 0 && !enabled) { return Ok(()); }
+        let ignore_error = std::ptr::null_mut::<*mut objc2_foundation::NSError>();
+        let changed: bool = unsafe {
+            if enabled { msg_send![&*item, registerAndReturnError: ignore_error] }
+            else { msg_send![&*item, unregisterAndReturnError: ignore_error] }
+        };
+        let after = status(&item);
+        if after == 2 { return Err(require_approval()); }
+        if !changed || (after == 1) != enabled { return Err(unavailable()); }
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 pub use native::{is_enabled, set_enabled};
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_enabled() -> Result<bool, String> {
     Ok(false)
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_enabled(_: bool) -> Result<(), String> {
     Err(netburrow_core::text!("仅 Windows 支持登录时启动", "Launch at login requires Windows").into())
 }

@@ -38,7 +38,13 @@ impl PreflightReport {
     }
 }
 
-pub(crate) fn steam_hook_lan_error() -> &'static str {
+pub fn steam_hook_lan_error() -> &'static str {
+    #[cfg(target_os = "macos")]
+    return crate::text!(
+        "尚未确认原版游戏已退出。请关闭游戏；若已关闭仍有提示，请重开 NetBurrow。",
+        "Steam game exit not confirmed. Quit the game. If it is already closed, restart NetBurrow."
+    );
+    #[cfg(not(target_os = "macos"))]
     crate::text!(
         "游戏已被原版联机接入，请先关闭游戏",
         "The running game was attached in Steam mode. Close the game first."
@@ -81,6 +87,8 @@ pub fn preflight(settings: &Settings) -> PreflightReport {
     let directory = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_owned));
+    #[cfg(target_os = "macos")]
+    let directory = directory.as_deref().map(crate::mac_bridge::directory);
     let mut report = local_checks(settings, directory.as_deref());
     if !report.can_start() {
         return report;
@@ -106,7 +114,16 @@ fn local_checks(settings: &Settings, directory: Option<&Path>) -> PreflightRepor
         ),
         Err(error) => report.add(crate::text!("连接与游戏", "Connection and game"), CheckLevel::Failed, error),
     }
-    for name in ["netburrow-injector.exe", "netburrow_hook.dll"] {
+    #[cfg(target_os = "macos")]
+    match crate::mac_bridge::game_path(settings) {
+        Ok(_) => report.add("CrossOver", CheckLevel::Passed, crate::text!(
+            "已确认游戏环境与安装路径。启用后将检测游戏，尚未接入。",
+            "Environment and game paths verified. Game detection starts when enabled; not attached yet."
+        )),
+        Err(error) => report.add("CrossOver", CheckLevel::Failed, error),
+    }
+    for name in ["netburrow-injector.exe", "netburrow_hook.dll",
+        #[cfg(target_os = "macos")] "netburrow-bridge.exe"] {
         let result = directory
             .ok_or_else(|| crate::text!("无法确定程序目录", "Cannot locate the application folder").to_owned())
             .and_then(|directory| {
@@ -119,6 +136,18 @@ fn local_checks(settings: &Settings, directory: Option<&Path>) -> PreflightRepor
             Err(error) => report.add(name, CheckLevel::Failed, error),
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(folder) = directory && !crate::mac_bridge::verify_bundle(folder) {
+        report.add("NetBurrow.app", CheckLevel::Failed, crate::text!(
+            "游戏组件缺失或版本不一致，请重新解压完整的 Mac 应用。",
+            "Missing or mismatched game components. Extract the complete Mac app again."
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let (level, detail) = (CheckLevel::Info, crate::text!(
+        "请在 Steam 确认游戏版本。", "Check the installed version in Steam."
+    ));
+    #[cfg(not(target_os = "macos"))]
     let (level, detail) = match file_version(Path::new(settings.game_path.trim())) {
         Ok(Some(version)) => (CheckLevel::Info, crate::text_format!("文件版本：{version}。", "File version: {version}.")),
         Ok(None) => (
@@ -195,7 +224,7 @@ fn file_version(path: &Path) -> Result<Option<String>, String> {
         )))
     }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn file_version(_: &Path) -> Result<Option<String>, String> {
     Err(crate::text!("当前平台不支持读取 Windows 文件版本", "Reading Windows file versions is not supported on this platform").into())
 }
@@ -213,7 +242,7 @@ mod tests {
                 .iter()
                 .filter(|check| check.level == CheckLevel::Failed)
                 .count(),
-            3
+            if cfg!(target_os="macos") { 5 } else { 3 }
         );
         assert!(
             report

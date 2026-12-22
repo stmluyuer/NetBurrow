@@ -38,6 +38,7 @@ impl PeerInfo {
 pub struct Snapshot {
     pub mode: ConnectionMode,
     pub relay_recovering: bool,
+    pub ipc_recovering: bool,
     pub relay_recoveries: u64,
     pub ipc_recoveries: u64,
     pub path_diagnostics: crate::PathDiagnostics,
@@ -74,7 +75,7 @@ pub(crate) fn peer_diagnostic_lines(snapshot: &Snapshot) -> Vec<String> {
 }
 
 pub(crate) fn probe_relay(settings: &Settings) -> Result<(), String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -86,7 +87,7 @@ pub(crate) fn probe_relay(settings: &Settings) -> Result<(), String> {
                 .map_err(|_| crate::text!("服务器检查超时，请检查网络、地址和端口。", "Server check timed out. Check your network, address, and port.").to_owned())?
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = settings;
         Err(crate::text!("自检仅支持 Windows", "Checks require Windows").into())
@@ -118,9 +119,9 @@ pub struct Client {
 
 impl Client {
     pub fn steam_hooked_game_running() -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         { runtime::steam_hooked_game_running() }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         { false }
     }
 
@@ -134,15 +135,21 @@ impl Client {
             ),
         );
         settings.validate()?;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         return Err(crate::text!("NetBurrow 客户端仅支持 Windows", "NetBurrow client requires Windows").into());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let directory = std::env::current_exe()
                 .map_err(|e| e.to_string())?
                 .parent()
                 .ok_or(crate::text!("程序目录不可用", "Application folder is unavailable"))?
                 .to_owned();
+            #[cfg(target_os = "macos")]
+            let directory = crate::mac_bridge::directory(&directory);
+            #[cfg(target_os = "macos")]
+            if !directory.join("netburrow-bridge.exe").is_file() {
+                return Err(crate::text!("缺少 CrossOver 检测组件，请重新解压完整 Mac 应用。", "Missing CrossOver observer. Extract the complete Mac app again.").into());
+            }
             if !directory.join("netburrow-injector.exe").is_file()
                 || !directory.join("netburrow_hook.dll").is_file()
             {
@@ -177,7 +184,17 @@ impl Client {
         }
     }
     pub fn snapshot(&self) -> Snapshot {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        let mut snapshot = self.state.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if snapshot.ipc_recovering && !snapshot.relay_recovering
+            && matches!(snapshot.phase, Phase::Ready | Phase::Attaching)
+        {
+            snapshot.phase = Phase::Attaching;
+            snapshot.detail = crate::text!(
+                "本地通信中断，正在恢复原游戏连接，请暂时保留游戏。",
+                "Restoring the local game connection. Keep the game open for now."
+            ).into();
+        }
+        snapshot
     }
     pub fn stop(&mut self) {
         let _ = self.stop.send(true);
@@ -195,14 +212,20 @@ impl Drop for Client {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+use crate::process::GameProcess;
 #[cfg(windows)]
+#[path = "mac_bridge/component.rs"]
+mod component;
+
+#[cfg(any(windows, target_os = "macos"))]
 mod runtime {
     use super::*;
     use crate::client_io::{Budget, Mailbox, Writer as SocketWriter, reader_resumable as socket_reader};
     use crate::diagnostics::record as log;
     use crate::{
         Transport,
-        process::{GameProcess, ProcessMonitor, ProcessState, find_games},
+        process::ProcessState,
         settings::parse_group,
     };
     use netburrow_protocol::{
@@ -211,10 +234,8 @@ mod runtime {
     };
     use std::{
         collections::HashSet,
-        io::{self, Read, Write},
-        os::windows::process::CommandExt,
-        path::{Path, PathBuf},
-        process::{Child, Command, Stdio},
+        io,
+        path::PathBuf,
         time::Duration,
     };
     use tokio::{
@@ -237,7 +258,32 @@ mod runtime {
         IPC_CAPABILITIES,
         local::{IPC_TIMEOUT, IPC_WARNING},
     };
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    #[cfg(windows)]
+    use {crate::process::ProcessMonitor, std::{io::Read, process::{Child, Stdio}}};
+    #[cfg(target_os = "macos")]
+    use crate::mac_bridge::{Bridge, ProcessMonitor};
+
+    #[derive(Clone)]
+    enum GameSource {
+        #[cfg(windows)]
+        Local { path: PathBuf, directory: PathBuf },
+        #[cfg(target_os = "macos")]
+        Bottle(Bridge),
+        #[cfg(test)]
+        NoGame,
+    }
+    impl GameSource {
+        fn find(&self) -> io::Result<Vec<GameProcess>> {
+            match self {
+                #[cfg(windows)]
+                Self::Local {path, ..} => crate::process::find_games(path),
+                #[cfg(target_os = "macos")]
+                Self::Bottle(bridge) => bridge.games().map_err(io::Error::other),
+                #[cfg(test)]
+                Self::NoGame => Ok(Vec::new()),
+            }
+        }
+    }
 
     fn group_not_allowed_hint() -> &'static str {
         crate::text!("组码未授权。请联系管理员，或更换已授权组码后重新连接。", "Group code is not authorized. Contact the administrator or use an authorized code, then reconnect.")
@@ -627,6 +673,7 @@ mod runtime {
         epoch: u64,
         nonce: Token,
         since: Instant,
+        #[cfg(windows)]
         helper: Option<Child>,
         monitor: watch::Receiver<ProcessState>,
         monitor_task: Task<()>,
@@ -641,6 +688,9 @@ mod runtime {
                 Ok(None) => {},
                 Err(error) => log("WARN", "game process exit status", &format!("pid={} unavailable: {error}", self.game.pid)),
             }
+            #[cfg(target_os = "macos")]
+            self.process_monitor.stop_helper();
+            #[cfg(windows)]
             if let Some(mut child) = self.helper.take() {
                 if child.try_wait().ok().flatten().is_none() {
                     let _ = child.kill();
@@ -765,8 +815,7 @@ mod runtime {
         }
     }
 
-    fn launch(game: GameProcess, directory: &Path, port: u16) -> io::Result<Launch> {
-        let process_monitor = ProcessMonitor::open(&game)?;
+    fn launch(game: GameProcess, source: &GameSource, port: u16) -> io::Result<Launch> {
         log(
             "INFO",
             "inject",
@@ -777,34 +826,25 @@ mod runtime {
         );
         let nonce = random_token()?;
         let epoch = random_epoch()?;
-        let mut child = Command::new(directory.join("netburrow-injector.exe"))
-            .arg("--pid")
-            .arg(game.pid.to_string())
-            .arg("--created")
-            .arg(game.created.to_string())
-            .arg("--exe")
-            .arg(&game.path)
-            .arg("--dll")
-            .arg(directory.join("netburrow_hook.dll"))
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--epoch")
-            .arg(epoch.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-        if let Err(e) = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("helper stdin unavailable"))?
-            .write_all(&nonce)
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
-        }
+        #[cfg(windows)]
+        let helper;
+        let process_monitor = match source {
+            #[cfg(windows)]
+            GameSource::Local {directory, ..} => {
+                let monitor = ProcessMonitor::open(&game)?;
+                helper = Some(component::start(directory, &game, port, epoch, &nonce, Stdio::piped())?);
+                monitor
+            }
+            #[cfg(target_os = "macos")]
+            GameSource::Bottle(bridge) => {
+                // 下一次请求会替换观察器的当前目标，先根据上一份快照清走已退出实例。
+                // 不能将旧实例丢失的状态当作退出，也不能让它永久阻止切换 LAN。
+                steam_hooked_game_running();
+                bridge.start(&game, port, epoch, nonce)?
+            }
+            #[cfg(test)]
+            GameSource::NoGame => return Err(io::Error::other("no game in fixture")),
+        };
         let process_monitor = Arc::new(process_monitor);
         {
             // 注入器收到凭据后可能先加载 DLL，再建立 IPC。停止工具也不能解除这个约束。
@@ -828,7 +868,8 @@ mod runtime {
             epoch,
             nonce,
             since: Instant::now(),
-            helper: Some(child),
+            #[cfg(windows)]
+            helper,
             monitor,
             monitor_task,
             process_monitor,
@@ -856,6 +897,30 @@ mod runtime {
     pub async fn run(
         settings: Settings,
         directory: PathBuf,
+        stop: watch::Receiver<bool>,
+        state: Shared,
+    ) {
+        #[cfg(windows)]
+        let source = GameSource::Local {path: PathBuf::from(settings.game_path.trim()), directory};
+        #[cfg(target_os = "macos")]
+        let source = {
+            status(&state, Phase::Connecting, crate::text!(
+                "正在检查 CrossOver 游戏环境…", "Checking the CrossOver game environment…"
+            ));
+            match Bridge::open(&settings, &directory, &stop) {
+                Ok(bridge) => GameSource::Bottle(bridge),
+                Err(error) => {
+                    status(&state, if *stop.borrow() { Phase::Stopped } else { Phase::Failed }, error);
+                    return;
+                }
+            }
+        };
+        run_session(settings, source, stop, state).await;
+    }
+
+    async fn run_session(
+        settings: Settings,
+        source: GameSource,
         mut stop: watch::Receiver<bool>,
         state: Shared,
     ) {
@@ -867,7 +932,6 @@ mod runtime {
                 return;
             }
         };
-        let path = PathBuf::from(settings.game_path.trim());
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(l) => l,
             Err(_) => {
@@ -876,12 +940,15 @@ mod runtime {
             }
         };
         let port = listener.local_addr().unwrap().port();
-        let mut seen: HashSet<(u32, u64)> = match find_games(&path) {
+        // 停止联机并不卸载同瓶中已接入的组件。实验性接入也不得重复启动它。
+        let allow_late_hook = settings.allow_late_hook
+            && !(cfg!(target_os = "macos") && steam_hooked_game_running());
+        let mut seen: HashSet<(u32, u64)> = match source.find() {
             // Opt-in changes only the initial baseline. Every attempted process is still
             // recorded below, so reconnects cannot reinitialize the same loaded Hook.
             Ok(games) => games
                 .into_iter()
-                .filter(|_| !settings.allow_late_hook)
+                .filter(|_| !allow_late_hook)
                 .map(|g| (g.pid, g.created))
                 .collect(),
             Err(_) => {
@@ -895,7 +962,7 @@ mod runtime {
             &format!(
                 "excluded_running_processes={} allow_late_hook={}",
                 seen.len(),
-                settings.allow_late_hook
+                allow_late_hook
             ),
         );
         status(&state, Phase::Connecting, crate::text!("正在连接服务器…", "Connecting to server…"));
@@ -952,8 +1019,7 @@ mod runtime {
             );
             let result = connected(
                 &settings,
-                &directory,
-                &path,
+                &source,
                 &listener,
                 port,
                 &mut seen,
@@ -1020,8 +1086,7 @@ mod runtime {
     #[allow(clippy::too_many_arguments)]
     async fn connected(
         settings: &Settings,
-        directory: &Path,
-        game_path: &Path,
+        source: &GameSource,
         listener: &TcpListener,
         port: u16,
         seen: &mut HashSet<(u32, u64)>,
@@ -1046,7 +1111,8 @@ mod runtime {
         let mut discovery: Option<Task<io::Result<Vec<GameProcess>>>> = None;
         let mut next_discovery = Instant::now();
         let mut relay_recovery:Option<Task<io::Result<RelayRecovery>>>=None;
-        let mut ipc_recovery:Option<Task<io::Result<TcpStream>>>=None;
+        // 验证完成前旧游戏可能已经退出，结果仍须属于当前这次接入。
+        let mut ipc_recovery: Option<(u64, Task<io::Result<TcpStream>>)> = None;
         let result = async {
             network.send(&Message::Ping(netburrow_protocol::DIAGNOSTICS_PING)).await?;
             network.send(&Message::Ping(netburrow_protocol::RECOVERY_PING)).await?;
@@ -1069,7 +1135,13 @@ mod runtime {
                             status(state,if hook.is_some(){Phase::Attaching}else{Phase::WaitingForGame},crate::text!("已重新连接，正在恢复游戏接入；请确认游戏是否继续推进", "Reconnected. Restoring game connection; check whether gameplay resumes"));
                         } else {
                             log("INFO","relay recovery","original session resumed; pending reliable frames replayed with duplicate suppression");
-                            status(state,if hook.as_ref().is_some_and(|h|h.acknowledged){Phase::Ready}else{Phase::WaitingForGame},crate::text!("原会话已恢复，请确认游戏是否继续推进", "Previous session restored. Check whether gameplay resumes"));
+                            let phase = match hook.as_ref() {
+                                Some(h) if h.acknowledged => Phase::Ready,
+                                Some(_) => Phase::Attaching,
+                                None if pending.is_some() => Phase::Attaching,
+                                None => Phase::WaitingForGame,
+                            };
+                            status(state, phase, crate::text!("原会话已恢复，请确认游戏是否继续推进", "Previous session restored. Check whether gameplay resumes"));
                         }
                     }
                     event = network.events.recv(), if relay_recovery.is_none() => {
@@ -1179,7 +1251,11 @@ mod runtime {
                         let (socket, address) = incoming?;
                         if !address.ip().is_loopback() || candidate.is_some() || ipc_recovery.is_some() { continue; }
                         if let Some(h)=hook.as_mut() {
-                            if h.recovering_since.is_some() {ipc_recovery=Some(tokio::spawn(Hook::resume_candidate(socket,h.pid,h.nonce,h.steam_id,h.epoch,h.writer.session.clone())));}
+                            if h.recovering_since.is_some() {
+                                ipc_recovery = Some((h.epoch, tokio::spawn(Hook::resume_candidate(
+                                    socket, h.pid, h.nonce, h.steam_id, h.epoch, h.writer.session.clone(),
+                                ))));
+                            }
                             continue;
                         }
                         if let Some(p) = pending.as_ref() {
@@ -1206,9 +1282,15 @@ mod runtime {
                                 }
                             }
                     }
-                    recovered=async {match ipc_recovery.as_mut(){Some(task)=>task.await,None=>std::future::pending().await}}=>{
+                    recovered=async {match ipc_recovery.as_mut(){Some((epoch, task))=>(*epoch, task.await),None=>std::future::pending().await}}=>{
                         ipc_recovery=None;
-                        if let Ok(Ok(socket))=recovered {if let Some(h)=hook.as_mut(){h.finish_resume(socket);change(state,|s|s.ipc_recoveries+=1);log("INFO","ipc recovery","original Hook session resumed");}}
+                        if let (epoch, Ok(Ok(socket))) = recovered
+                            && let Some(h) = hook.as_mut().filter(|h| h.epoch == epoch && h.recovering_since.is_some())
+                        {
+                            h.finish_resume(socket);
+                            change(state, |s| { s.ipc_recovering = false; s.ipc_recoveries += 1; });
+                            log("INFO","ipc recovery","original Hook session resumed");
+                        }
                     }
                     message = async { match hook.as_mut() { Some(h) if h.recovering_since.is_none() => h.input.recv().await, _ => std::future::pending().await } } => {
                         match message {
@@ -1245,7 +1327,13 @@ mod runtime {
                                 let recover=match &ended {Some(Ok(Message::Stop))=>false,Some(Err(e))=>recoverable(e),_=>true};
                                 if let Some(Err(error)) = ended { log("ERROR", "ipc disconnected", &error.to_string()); }
                                 else { log("INFO", "ipc disconnected", "Hook stopped or reader channel closed"); }
-                                if recover {if let Some(h)=hook.as_mut(){h.begin_resume().await;}log("WARN","ipc recovery","waiting up to 3s for original Hook to reconnect");}
+                                if recover {
+                                    if let Some(h)=hook.as_mut(){
+                                        change(state, |s| s.ipc_recovering = true);
+                                        h.begin_resume().await;
+                                    }
+                                    log("WARN","ipc recovery","waiting up to 3s for original Hook to reconnect");
+                                }
                                 else {disconnect_hook(&mut hook, &mut pending, network).await;status(state, Phase::RestartRequired, crate::text!("游戏接入已停止，请重开游戏", "Game connection stopped. Restart the game"));}
                             }
                             _ => return Err(io::Error::other("unexpected Hook message")),
@@ -1271,21 +1359,22 @@ mod runtime {
                             else {disconnect_hook(&mut hook,&mut pending,network).await;status(state,Phase::RestartRequired,crate::text!("游戏接入无法恢复，请重开游戏", "Game connection cannot recover. Restart the game"));}
                         }
                         if hook.as_ref().is_some_and(|h|h.recovering_since.is_some_and(|t|t.elapsed()>=Duration::from_secs(3))) {
-                            if let Some(task)=ipc_recovery.take(){task.abort();}
+                            if let Some((_, task))=ipc_recovery.take(){task.abort();}
                             disconnect_hook(&mut hook,&mut pending,network).await;
                             status(state,Phase::RestartRequired,crate::text!("本地连接恢复超时，请重开游戏", "Local connection recovery timed out. Restart the game"));
                         }
                         if let Some(h)=hook.as_mut() {
                             while let Some((peer,epoch))=h.writer.queue.fault() {h.fail_peer(peer,epoch)?;}
-                            change(state,|s| {s.received=h.received_base+h.writer.count();s.udp_received=h.udp_received_base+h.writer.udp_count();s.ipc_slow=h.recovering_since.is_some() || h.input.age()>=IPC_WARNING || h.writer.slow();s.peer_faults=h.failed.len() as u64;});
+                            change(state,|s| {s.received=h.received_base+h.writer.count();s.udp_received=h.udp_received_base+h.writer.udp_count();s.ipc_recovering=h.recovering_since.is_some();s.ipc_slow=s.ipc_recovering || h.input.age()>=IPC_WARNING || h.writer.slow();s.peer_faults=h.failed.len() as u64;});
                         } else {
-                            change(state,|s| {s.ipc_slow=false;s.hook_health=None;s.process_unknown=false;s.peer_faults=0;});
+                            change(state,|s| {s.ipc_recovering=false;s.ipc_slow=false;s.hook_health=None;s.process_unknown=false;s.peer_faults=0;});
                         }
                         change(state,|s|{s.sent=sent_base+network.writer.count()+network.udp_written;s.udp_sent=udp_base+network.udp_written;});
                         if last_report.elapsed() >= Duration::from_secs(3) {
                             let report = {
                                 let s = state.lock().unwrap_or_else(|p| p.into_inner());
-                                MemberStatus { name:settings.display_name.trim().to_owned(), phase:phase_code(s.phase),
+                                let phase = if s.ipc_recovering && s.phase == Phase::Ready { Phase::Attaching } else { s.phase };
+                                MemberStatus { name:settings.display_name.trim().to_owned(), phase:phase_code(phase),
                                     ping_ms:s.ping_ms.map(|ms| ms.min(u32::MAX as u64 - 1) as u32),
                                     transport:if settings.transport == Transport::Tcp { 0 } else if network.udp_bound { 2 } else { 1 },
                                     sent:s.sent, received:s.received }
@@ -1322,6 +1411,15 @@ mod runtime {
                             if status_since.elapsed() > Duration::from_secs(10) { return Err(io::Error::new(io::ErrorKind::Unsupported, "Relay member status handshake timed out")); }
                             continue;
                         }
+                        #[cfg(target_os = "macos")]
+                        if let Err(error) = match source {
+                            GameSource::Bottle(bridge) => bridge.check(),
+                            #[cfg(test)]
+                            GameSource::NoGame => Ok(()),
+                        } {
+                            status(state, Phase::Failed, error);
+                            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "CrossOver observer failed"));
+                        }
                         let mut games=Vec::new();
                         if pending.is_none() {
                             if discovery.as_ref().is_some_and(|task|task.is_finished()) {
@@ -1330,9 +1428,15 @@ mod runtime {
                                     _=>log("WARN","process discovery","process enumeration temporarily unavailable"),
                                 }
                             }
-                            if discovery.is_none() && Instant::now()>=next_discovery {let path=game_path.to_owned();discovery=Some(tokio::task::spawn_blocking(move||find_games(&path)));next_discovery=Instant::now()+Duration::from_secs(1);}
+                            if discovery.is_none() && Instant::now()>=next_discovery {let source=source.clone();discovery=Some(tokio::task::spawn_blocking(move||source.find()));next_discovery=Instant::now()+Duration::from_secs(1);}
                         }
                         if let Some(p) = pending.as_mut() {
+                            #[cfg(target_os = "macos")]
+                            if let Some(error) = p.process_monitor.helper_error() {
+                                disconnect_hook(&mut hook, &mut pending, network).await;
+                                status(state, Phase::RestartRequired, error);
+                                continue;
+                            }
                             let process_state=*p.monitor.borrow();
                             let unknown=matches!(process_state,ProcessState::Unknown(_));
                             change(state,|s| {if s.process_unknown!=unknown {log("WARN","process monitor",&format!("state={process_state:?}"));}s.process_unknown=unknown;});
@@ -1341,6 +1445,7 @@ mod runtime {
                                 status(state, Phase::WaitingForGame, crate::text!("游戏已退出，等待从 Steam 启动", "Game exited. Start it again from Steam"));
                                 continue;
                             }
+                            #[cfg(windows)]
                             if let Some(child) = p.helper.as_mut() {
                                 if let Some(exit) = child.try_wait()? {
                                     log("INFO", "helper exit", &format!("code={:?} elapsed_ms={}", exit.code(), p.since.elapsed().as_millis()));
@@ -1366,7 +1471,7 @@ mod runtime {
                             let key = (game.pid, game.created);
                             if !seen.contains(&key) {
                                 seen.insert(key);
-                                match launch(game, directory, port) {
+                                match launch(game, source, port) {
                                     Ok(value) => { pending = Some(value); status(state, Phase::Attaching, crate::text!("已检测到游戏，正在接入…", "Game detected. Connecting…")); }
                                     Err(error) => { log("ERROR", "helper launch", &error.to_string()); status(state, Phase::RestartRequired, crate::text!("无法启动注入器，请检查文件权限并重开游戏", "Cannot start the injector. Check file permissions and restart the game")); },
                                 }
@@ -1385,8 +1490,8 @@ mod runtime {
             task.abort();
         }
         if let Some(task)=relay_recovery {task.abort();}
-        if let Some(task)=ipc_recovery {task.abort();}
-        change(state,|s|s.relay_recovering=false);
+        if let Some((_, task))=ipc_recovery {task.abort();}
+        change(state,|s| {s.relay_recovering=false; s.ipc_recovering=false;});
         disconnect_hook(&mut hook, &mut pending, network).await;
         result
     }
@@ -1630,7 +1735,7 @@ mod runtime {
                 let settings = Settings { server: endpoint, ..Settings::default() };
                 let started = Instant::now();
                 let result = timeout(Duration::from_secs(26), connected(
-                    &settings, Path::new("missing-binaries"), Path::new("missing-game"),
+                    &settings, &GameSource::NoGame,
                     &ipc, ipc.local_addr().unwrap().port(), &mut HashSet::new(),
                     &mut network, &mut stopped, &state,
                 )).await.unwrap();
@@ -1876,7 +1981,7 @@ mod runtime {
             // Finishing before the existing three-second retry proves this is terminal.
             timeout(
                 Duration::from_secs(2),
-                run(settings.clone(), PathBuf::new(), stopped, state.clone()),
+                run_session(settings.clone(), GameSource::NoGame, stopped, state.clone()),
             )
             .await
             .unwrap();
@@ -2015,8 +2120,7 @@ mod runtime {
                 Duration::from_secs(2),
                 connected(
                     &settings,
-                    Path::new("missing-binaries"),
-                    Path::new("missing-game"),
+                    &GameSource::NoGame,
                     &ipc,
                     ipc.local_addr().unwrap().port(),
                     &mut HashSet::new(),
