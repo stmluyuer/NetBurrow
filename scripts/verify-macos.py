@@ -33,12 +33,13 @@ PAGES = {
 }
 
 
-def normal_launch(exe, home, env):
+def normal_launch(exe, home, env, attempt):
     # The normal launch path includes configuration, discovery, logs and the single-instance lock.
     config = home / "Library/Application Support/NetBurrow"
-    config.mkdir(parents=True)
-    settings = dict(server="", group="", game_path="", transport="tcp", auto_check_updates=False)
-    (config / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    if attempt == 1:
+        config.mkdir(parents=True)
+        settings = dict(server="", group="", game_path="", transport="tcp", auto_check_updates=False)
+        (config / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     log = home / "Library/Logs/NetBurrow/client.log"
     lock = config / "desktop.lock"
     with subprocess.Popen([exe], cwd=home, env=env) as app:
@@ -46,7 +47,7 @@ def normal_launch(exe, home, env):
             for _ in range(300):
                 if app.poll() is not None:
                     raise RuntimeError(f"Normal launch exited early: {app.returncode}")
-                if log.exists() and "placement initialization complete" in log.read_text("utf-8"):
+                if log.exists() and log.read_text("utf-8").count("placement initialization complete") == attempt:
                     break
                 time.sleep(0.1)
             else:
@@ -57,9 +58,9 @@ def normal_launch(exe, home, env):
                     break
                 time.sleep(0.1)
             time.sleep(1)
-            if app.poll() is not None or lock.stat().st_size or log.read_text("utf-8").count("started version=") != 1:
+            if app.poll() is not None or lock.stat().st_size or log.read_text("utf-8").count("started version=") != attempt:
                 raise RuntimeError("Single instance did not consume the reactivation request")
-            print("Normal startup: client log, first window update, second launch and reactivation OK")
+            print(f"Startup {attempt}: client log, first window update, second launch and reactivation OK")
         finally:
             if app.poll() is None:
                 app.terminate()
@@ -118,7 +119,9 @@ def main():
             if digest in frames:
                 failures.append(f"{name}: identical to {frames[digest]}")
             frames[digest] = name
-        normal_launch(exe, home, env)
+        # SIGTERM is intentional: the next normal instance must reclaim the stale lock file.
+        normal_launch(exe, home, env, 1)
+        normal_launch(exe, home, env, 2)
         launch_bundle(app, home)
     if failures:
         sys.exit("\n".join(failures))

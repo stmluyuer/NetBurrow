@@ -195,7 +195,7 @@ pub fn install() -> Result<(), String> {
 
 /// 在主窗口绘制后检查应用自己的 AppKit 对象。不要求窗口抢到焦点、屏幕解锁
 /// 或状态栏有空位，也不向其他应用发送事件。
-pub fn verify_mac_desktop() -> Result<(), String> {
+pub fn verify_mac_desktop_and_quit() -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("AppKit check is not on the main thread")?;
     let window = main_window(mtm).ok_or("NetBurrow window missing from NSApplication")?;
     if !window.isVisible() || window.isMiniaturized() {
@@ -237,13 +237,18 @@ pub fn verify_mac_desktop() -> Result<(), String> {
                     if item.keyEquivalent().to_string() != "q" || modifiers != 1 << 20 {
                         return Err("Command-Q is not bound to NetBurrow quit".into());
                     }
+                    // 通过实际菜单项目触发退出，不合成键盘事件或调用系统自动化。
+                    menu.performActionForItemAtIndex(menu.indexOfItem(&item));
+                    if !ACTIONS.get().is_some_and(|a| a.quit_requested.load(Ordering::Acquire)) {
+                        return Err("AppKit quit action was not delivered".into());
+                    }
                 }
             }
         }
         Ok(())
     })?;
     println!(
-        "AppKit window: {:.0}x{:.0} pt, scale {scale:.1}; NB menu and Command-Q bound",
+        "AppKit window: {:.0}x{:.0} pt, scale {scale:.1}; NB menu, Command-Q bound, quit dispatched",
         size.width, size.height
     );
     Ok(())

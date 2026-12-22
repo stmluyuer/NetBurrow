@@ -94,10 +94,6 @@ impl NetBurrowApp {
         }
         if !self.view.capture_requested && started.elapsed() >= Duration::from_millis(1400) {
             self.view.capture_requested = true;
-            #[cfg(target_os = "macos")]
-            if desktop_check() && let Err(error) = tray::verify_mac_desktop() {
-                eprintln!("AppKit check failed: {error}");
-            }
             if std::env::args().any(|arg| arg.starts_with("--preview-out=")) {
                 context.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             }
@@ -105,18 +101,21 @@ impl NetBurrowApp {
         let output =
             std::env::args().find_map(|arg| arg.strip_prefix("--preview-out=").map(str::to_owned));
         if let Some(path) = output {
-            context.input(|input| {
-                for event in &input.events {
-                    if let egui::Event::Screenshot { image, .. } = event {
-                        if let Err(error) = save_bmp(Path::new(&path), image) {
-                            eprintln!("Preview capture failed: {error}");
-                        }
-                        if desktop_check() {
-                            self.quit_requested.store(true, Ordering::Release);
-                        }
-                    }
+            // 菜单动作会回调 egui 请求重绘；先释放输入锁，再保存帧和调用 AppKit。
+            let frame = context.input(|input| input.events.iter().find_map(|event| match event {
+                egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                _ => None,
+            }));
+            if let Some(image) = frame {
+                if let Err(error) = save_bmp(Path::new(&path), &image) {
+                    eprintln!("Preview capture failed: {error}");
                 }
-            });
+                #[cfg(target_os = "macos")]
+                if desktop_check() && let Err(error) = tray::verify_mac_desktop_and_quit() {
+                    eprintln!("AppKit check failed: {error}");
+                    self.quit_requested.store(true, Ordering::Release);
+                }
+            }
         }
     }
 }
