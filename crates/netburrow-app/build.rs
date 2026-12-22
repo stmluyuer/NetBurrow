@@ -1,6 +1,10 @@
 use std::{env, io::Write, path::PathBuf, process::Command};
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        // 交叉链接符号表修正后必须重新链接，不能继续打包旧的 Mach-O。
+        println!("cargo:rerun-if-changed=../../scripts/mac-cross/imports.py");
+    }
     println!("cargo:rerun-if-changed=assets/netburrow.ico");
     embed_licenses();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

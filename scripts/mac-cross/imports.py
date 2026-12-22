@@ -37,11 +37,11 @@ IMPORTS = {
     """,
     "CoreGraphics": """
         CGImageCreate CGColorSpaceCreateDeviceRGB CGDataProviderCreateWithData
-        CGDisplayPixelsWide CGDisplayPixelsHigh CGDisplayGetDisplayIDFromUUID CGMainDisplayID
+        CGDisplayPixelsWide CGDisplayPixelsHigh CGMainDisplayID
         CGDisplayModeRelease CGAssociateMouseAndMouseCursorPosition CGDisplayModeRetain
         CGWarpMouseCursorPosition CGShieldingWindowLevel CGReleaseDisplayFadeReservation
         CGDisplayFade CGDisplaySetDisplayMode CGDisplayCapture CGAcquireDisplayFadeReservation
-        CGDisplayBounds CGDisplayCreateUUIDFromDisplayID CGDisplayModeGetRefreshRate
+        CGDisplayBounds CGDisplayModeGetRefreshRate
         CGDisplayCopyDisplayMode CGDisplayModelNumber CGDisplayRelease
         CGRestorePermanentDisplayConfiguration CGGetActiveDisplayList
         CGSSetWindowBackgroundBlurRadius CGSMainConnectionID
@@ -61,7 +61,9 @@ IMPORTS = {
     "UserNotifications": "",
     "ServiceManagement": "",
     "QuartzCore": "",
-    "ApplicationServices": "",
+    # winit 的显示器 UUID 接口来自 ColorSync，由 ApplicationServices 导出。
+    # 误绑到 CoreGraphics 可通过链接，但在第一次枚举显示器时被 dyld 中止。
+    "ApplicationServices": "CGDisplayCreateUUIDFromDisplayID CGDisplayGetDisplayIDFromUUID",
     "iconv": "",
 }
 
