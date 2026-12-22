@@ -16,7 +16,7 @@ env:
 
 jobs:
   components:
-    name: Windows x86 components and simulated host
+    name: Windows x86 components
     runs-on: windows-2025
     timeout-minutes: 25
     steps:
@@ -38,8 +38,6 @@ jobs:
           key: mac-components-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'scripts/build-macos.py') }}
       - name: Build and inspect same-revision PE32 components
         run: python -B scripts/build-macos.py --components-only
-      - name: Run existing local simulator (no Steam or game)
-        run: ./scripts/test-native.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-components
@@ -50,6 +48,21 @@ jobs:
             .local/target/i686-pc-windows-msvc/release/netburrow-bridge.exe
             .local/target/i686-pc-windows-msvc/release/netburrow-injector.exe
             .local/target/i686-pc-windows-msvc/release/netburrow_hook.dll
+
+  simulator:
+    name: Windows x86 simulated host
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Run existing local simulator (no Steam or game)
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add i686-pc-windows-msvc
+          ./scripts/test-native.ps1
 
   core:
     name: Darwin loopback, LAN, discovery and settings

@@ -57,6 +57,8 @@ fn rejects_wrong_proof_then_observes_and_releases_on_stop() {
         target: None,
         selection_error: false,
     };
+    // 对端须先枚举进程才能应答。延迟返回，防止预先入队的字节掩盖 WouldBlock。
+    thread::sleep(Duration::from_millis(50));
     send(&mut peer, &report).unwrap();
     let bridge = task.join().unwrap().unwrap();
     assert_eq!(

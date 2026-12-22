@@ -192,6 +192,9 @@ impl Bridge {
             }
             match listener.accept() {
                 Ok((mut link, _)) => {
+                    // Darwin 接受的 socket 会继承监听器的非阻塞标志。只有 accept
+                    // 需要轮询取消；握手与后续分帧读写必须等到数据到达或超时。
+                    link.set_nonblocking(false).map_err(|_| disconnected())?;
                     link.set_read_timeout(Some(Duration::from_secs(2)))
                         .map_err(|_| disconnected())?;
                     link.set_write_timeout(Some(Duration::from_secs(2)))
@@ -220,11 +223,18 @@ impl Bridge {
                 Err(_) => return Err(disconnected().into()),
             }
         };
-        let first = query(&mut link, Request::Observe).map_err(|_| {
-            crate::text!(
-                "CrossOver 无法读取所选游戏。请检查安装位置及磁盘权限。",
-                "CrossOver cannot read the selected game. Check its location and disk access."
-            )
+        let first = query(&mut link, Request::Observe).map_err(|error| {
+            if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+                crate::text!(
+                    "等待游戏检测超时。请确认 CrossOver 容器响应正常后重试。",
+                    "Game detection timed out. Make sure the CrossOver bottle is responding and try again."
+                )
+            } else {
+                crate::text!(
+                    "未收到游戏检测结果。请检查 CrossOver 中的安装位置及磁盘权限。",
+                    "No game detection result. Check the installation and disk access in CrossOver."
+                )
+            }
         })?;
         if first.selection_error {
             return Err(wrong_game().into());

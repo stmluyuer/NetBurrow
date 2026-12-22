@@ -49,15 +49,19 @@ if (-not $cargo) { throw 'Rust not found. Install Rust with the MSVC toolchain; 
 $targetRoot = Join-Path $repoRoot '.local/target'
 $buildArgs = @('build', '-p', 'netburrow-hook', '-p', 'netburrow-injector', '--target', 'i686-pc-windows-msvc', '--locked', '--target-dir', $targetRoot)
 if ($Offline) { $buildArgs += '--offline' }
-& $cargo @buildArgs
+# Ask Cargo for this build's actual .rlib. Intermediate files may live outside target-dir.
+$artifacts = & $cargo @buildArgs --message-format=json-render-diagnostics
 if ($LASTEXITCODE) { throw 'Native build failed' }
+$protocol = $artifacts | ForEach-Object { ConvertFrom-Json -InputObject $_ } | Where-Object {
+    $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'netburrow_protocol'
+} | ForEach-Object { $_.filenames } | Where-Object { $_ -like '*.rlib' } | Select-Object -First 1
+if (-not $protocol) { throw 'Cargo did not report the protocol library for the fixture' }
+$deps = Split-Path -LiteralPath $protocol
 $fixture = Join-Path $PWD '.local/native-fixture'
 New-Item -ItemType Directory -Path $fixture -Force | Out-Null
 & rustc tests/native/steam_stub.rs --edition=2024 --target i686-pc-windows-msvc --crate-type cdylib --crate-name steam_api -C target-feature=+crt-static -o "$fixture/steam_api.dll"
 if ($LASTEXITCODE) { throw 'Fixture ABI build failed' }
-$deps = Join-Path $PWD '.local/target/i686-pc-windows-msvc/debug/deps'
-$protocol = Get-ChildItem -LiteralPath $deps -Filter 'libnetburrow_protocol-*.rlib' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-& rustc tests/native/host.rs --edition=2024 --target i686-pc-windows-msvc -C target-feature=+crt-static -L "dependency=$deps" --extern "netburrow_protocol=$($protocol.FullName)" -o "$fixture/isaac-ng.exe"
+& rustc tests/native/host.rs --edition=2024 --target i686-pc-windows-msvc -C target-feature=+crt-static -L "dependency=$deps" --extern "netburrow_protocol=$protocol" -o "$fixture/isaac-ng.exe"
 if ($LASTEXITCODE) { throw 'Fixture host build failed' }
 & "$fixture/isaac-ng.exe" "$PWD/.local/target/i686-pc-windows-msvc/debug/netburrow-injector.exe" "$PWD/.local/target/i686-pc-windows-msvc/debug/netburrow_hook.dll"
 if ($LASTEXITCODE) { throw 'Native fixture failed' }

@@ -69,6 +69,17 @@ def normal_launch(exe, home, env):
                     app.kill()
 
 
+def launch_bundle(app, home):
+    # Use LaunchServices as well as the direct executable. A zero exit from open alone
+    # cannot prove that the launched process actually produced a window and a frame.
+    frame = home / "bundle-launch.bmp"
+    subprocess.run(["/usr/bin/open", "-n", "-W", app, "--args", "--smoke-test",
+                    "--mac-desktop-check", f"--preview-out={frame}"], timeout=40, check=True)
+    if not frame.exists() or frame.stat().st_size < 500 * 500 * 3:
+        raise RuntimeError("The bundle did not produce a frame via LaunchServices")
+    print("LaunchServices: opened .app, rendered and closed")
+
+
 def capture(exe, home, env, out, name, options):
     bmp = home / (name + ".bmp")
     target = out / (name + ".png")
@@ -108,6 +119,7 @@ def main():
                 failures.append(f"{name}: identical to {frames[digest]}")
             frames[digest] = name
         normal_launch(exe, home, env)
+        launch_bundle(app, home)
     if failures:
         sys.exit("\n".join(failures))
     print(f"{len(frames)} distinct rendered frames; AppKit and Metal checks passed.")
