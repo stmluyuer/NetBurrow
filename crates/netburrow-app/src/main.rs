@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod clipboard;
+#[cfg(all(windows, feature = "crossover"))]
+mod crossover;
 mod icons;
 mod notifications;
 mod tray;
@@ -35,7 +37,8 @@ use eframe::egui::{self, RichText, Vec2};
 use netburrow_core::{Client, Phase, Settings, SingleInstance, Snapshot, Transport};
 use theme::*;
 
-const WINDOW_TITLE: &str = "NetBurrow";
+const CROSSOVER: bool = cfg!(all(windows, feature = "crossover"));
+const WINDOW_TITLE: &str = if CROSSOVER { "NetBurrow · CrossOver" } else { "NetBurrow" };
 
 fn main() {
     #[cfg(windows)]
@@ -62,26 +65,24 @@ fn main() {
     if !smoke_test {
         netburrow_core::diagnostics::init("client");
     }
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size(Vec2::new(580.0, 720.0))
-            .with_min_inner_size(Vec2::new(520.0, 620.0))
-            .with_title(WINDOW_TITLE).with_icon(icons::window_icon()),
-        ..Default::default()
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size(Vec2::new(580.0, 720.0))
+        .with_min_inner_size(Vec2::new(520.0, 620.0))
+        .with_title(WINDOW_TITLE).with_icon(icons::window_icon());
+    let create_app = move |context: egui::Context| {
+        configure_style(&context);
+        NetBurrowApp::new(context, smoke_test, instance)
     };
 
-    if let Err(error) = eframe::run_native(
+    #[cfg(all(windows, feature = "crossover"))]
+    let result = crossover::run(viewport, create_app);
+    #[cfg(not(all(windows, feature = "crossover")))]
+    let result = eframe::run_native(
         WINDOW_TITLE,
-        native_options,
-        Box::new(move |creation_context| {
-            configure_style(&creation_context.egui_ctx);
-            Ok(Box::new(NetBurrowApp::new(
-                creation_context.egui_ctx.clone(),
-                smoke_test,
-                instance,
-            )))
-        }),
-    ) {
+        eframe::NativeOptions { viewport, ..Default::default() },
+        Box::new(move |cc| Ok(Box::new(create_app(cc.egui_ctx.clone())))),
+    );
+    if let Err(error) = result {
         show_error(&netburrow_core::text_format!("无法打开 NetBurrow\n\n{error}", "Could not open NetBurrow\n\n{error}"));
     }
 }
@@ -162,10 +163,12 @@ impl NetBurrowApp {
         };
         let stop_requested = Arc::new(AtomicBool::new(false));
         let quit_requested = Arc::new(AtomicBool::new(false));
-        let update_check_at = (!smoke_test && !cfg!(test) && settings.auto_check_updates)
+        // 正式更新通道只有 OpenGL 版，兼容包也不能恢复以前缓存的正式更新。
+        let updates_enabled = !CROSSOVER && !smoke_test && !cfg!(test);
+        let update_check_at = (updates_enabled && settings.auto_check_updates)
             .then(|| Instant::now() + Duration::from_millis(500));
         let mut update_check = update_check::UpdateCheck::default();
-        if !smoke_test && !cfg!(test) { update_check.restore(); }
+        if updates_enabled { update_check.restore(); }
         let mut app = Self {
             instance,
             saved_settings: settings.clone(),
@@ -393,6 +396,20 @@ impl NetBurrowApp {
 
 impl eframe::App for NetBurrowApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_ui();
+    }
+
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(context);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_ui(ui);
+    }
+}
+
+impl NetBurrowApp {
+    fn shutdown_ui(&mut self) {
         self.wait_for_lan_stop();
         if self.smoke_test.is_none() {
             if let Some(placement) = window_state::capture() {
@@ -403,7 +420,7 @@ impl eframe::App for NetBurrowApp {
             tray::shutdown();
         }
     }
-    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn tick(&mut self, context: &egui::Context) {
         if std::mem::take(&mut self.restore_window_pending) {
             netburrow_core::diagnostics::record("INFO", "window", "restoring saved placement");
             if let Some(placement) = &self.settings.window_placement {
@@ -483,7 +500,7 @@ impl eframe::App for NetBurrowApp {
         context.request_repaint_after(Duration::from_millis(400));
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn draw_ui(&mut self, ui: &mut egui::Ui) {
         self.main_ui(ui);
         self.lan_prompts_ui(ui.ctx());
     }

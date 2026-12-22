@@ -355,7 +355,7 @@ struct SystemFonts {
 
 static SYSTEM_FONTS: OnceLock<SystemFonts> = OnceLock::new();
 
-/// Loads Windows fonts once; returns whether a Chinese font was found, so startup can avoid missing glyphs.
+/// Returns whether the UI can display Chinese, including the CrossOver fallback.
 pub fn init_fonts() -> bool {
     let fonts = SYSTEM_FONTS.get_or_init(|| {
         let mut fonts = SystemFonts { data: Vec::new(), regular: Vec::new(), heavy: Vec::new() };
@@ -378,7 +378,7 @@ pub fn init_fonts() -> bool {
         }
         fonts
     });
-    fonts.data.iter().any(|(name, _)| name.starts_with("cjk") && !name.ends_with("bold"))
+    super::CROSSOVER || fonts.data.iter().any(|(name, _)| name.starts_with("cjk") && !name.ends_with("bold"))
 }
 
 /// Theme fonts are subsets of the UI's own strings (scripts/subset-theme-fonts.py); other text falls
@@ -399,6 +399,10 @@ fn apply_fonts(context: &egui::Context) {
     );
     let mut regular = system.regular.clone();
     regular.extend(fonts.families[&egui::FontFamily::Proportional].clone());
+    // 干净的 CrossOver 容器通常没有微软雅黑；内置子集只兜底界面用字，不替换系统字体。
+    if super::CROSSOVER {
+        regular.push("kuaile".into());
+    }
     let mut heavy = system.heavy.clone();
     heavy.extend(regular.clone());
     fonts.families.entry(egui::FontFamily::Monospace).or_default().extend(regular.clone());

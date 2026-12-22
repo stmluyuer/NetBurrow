@@ -665,7 +665,7 @@ impl NetBurrowApp {
     }
     fn about_content(&mut self, ui: &mut egui::Ui) {
         let version = format!(
-            "NetBurrow {} · {}",
+            "{WINDOW_TITLE} {} · {}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::ARCH
         );
@@ -692,6 +692,13 @@ impl NetBurrowApp {
         });
         ui.add_space(18.0);
         widgets::section(ui, netburrow_core::text!("更新", "Updates"), |ui| {
+            if CROSSOVER {
+                ui.label(netburrow_core::text!(
+                    "CrossOver 试用版使用 CPU 绘制界面，不接收普通 Windows 版更新。",
+                    "The CrossOver preview renders on the CPU and does not install standard Windows updates."
+                ));
+                return;
+            }
             let live = self.smoke_test.is_none() && !cfg!(test);
             let mut auto_check = self.settings.auto_check_updates;
             if widgets::switch_row(

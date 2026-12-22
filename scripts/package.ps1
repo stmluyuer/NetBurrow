@@ -3,6 +3,7 @@
 param(
     [switch]$SkipBuild,
     [switch]$ClientOnly,
+    [switch]$CrossOver,
     [switch]$KeepVersion,
     [switch]$Offline,
     [ValidatePattern('^[a-z0-9][a-z0-9-]{0,31}$')]
@@ -68,6 +69,20 @@ if (-not $cargo) {
 if (-not $cargo) { throw 'Rust not found. Install Rust with the MSVC toolchain; see README.md.' }
 $distRoot = Join-Path $repoRoot '.local\dist'
 $targetRoot = Join-Path $repoRoot '.local\target'
+$clientBuildArgs = @()
+if ($CrossOver) {
+    # 试用包和正式包不能共用 -SkipBuild 记录，否则同版本可能打错渲染后端。
+    if ($PackageLabel -or $Version -or $PSBoundParameters.ContainsKey('ReleaseNotesPath')) {
+        throw 'CrossOver 仅生成当前版本的独立试用包，请勿指定版本、特别版标记或正式更新说明。'
+    }
+    $KeepVersion = $true
+    $ClientOnly = $true
+    $PackageLabel = 'crossover'
+    $targetRoot = Join-Path $targetRoot 'crossover'
+    $clientBuildArgs = @('--features', 'crossover')
+} elseif ($PackageLabel -eq 'crossover') {
+    throw '请用 -CrossOver 编译兼容版，不能只修改包名。'
+}
 $vpkVersion = '1.2.161'
 $vpk = Join-Path $repoRoot '.local\tools\velopack\vpk.exe'
 if (-not (Test-Path -LiteralPath $vpk -PathType Leaf)) {
@@ -246,7 +261,7 @@ if ($Version -ne $currentVersion) {
 if (-not $SkipBuild) {
     # Refresh workspace package versions in Cargo.lock without updating dependencies.
     Invoke-Cargo metadata --format-version 1 | Out-Null
-    Invoke-Cargo build --release --locked --target-dir $targetRoot --target x86_64-pc-windows-msvc -p netburrow-app --bin NetBurrow
+    Invoke-Cargo build --release --locked --target-dir $targetRoot --target x86_64-pc-windows-msvc -p netburrow-app --bin NetBurrow @clientBuildArgs
     Invoke-Cargo build --release --locked --target-dir $targetRoot --target i686-pc-windows-msvc -p netburrow-injector -p netburrow-hook
     $hashes = @($appBinary, $injectorBinary, $hookDll | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash })
     @{ version = $Version; hashes = $hashes; velopack = $vpkVersion; publicKeyHash = $publicKeyHash } | ConvertTo-Json | Set-Content -LiteralPath $buildRecord -Encoding UTF8

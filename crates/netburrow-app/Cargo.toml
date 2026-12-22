@@ -10,6 +10,9 @@ publish.workspace = true
 name = "NetBurrow"
 path = "src/main.rs"
 
+[features]
+crossover = ["dep:egui-winit"]
+
 [dependencies]
 netburrow-core.workspace = true
 serde.workspace = true
@@ -25,5 +28,6 @@ sha2 = "=0.11.1"
 flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(windows)'.dependencies]
+egui-winit = { version = "=0.35.0", optional = true, default-features = false, features = ["clipboard", "links"] }
 velopack = { version = "=1.2.161", default-features = false, features = ["public-utils"] }
 windows-sys = { workspace = true, features = ["Win32_UI_Controls_Dialogs", "Win32_Networking_WinHttp"] }
