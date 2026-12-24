@@ -21,6 +21,11 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 
+SIGNER = Path(".local/target/x86_64-pc-windows-msvc/release/sign-update.exe")
+PUBLIC_KEY = Path("crates/netburrow-app/assets/update-public-key.bin")
+MAC_FEED = "releases.macos-arm64.json"
+
+
 def request_bytes(request):
     for attempt in range(3):
         try:
@@ -67,6 +72,8 @@ def validate_assets(version, files, *, legacy=False):
     expected = {"latest.json", f"NetBurrow-{version}-win-x64.zip"}
     if not legacy:
         expected |= {"releases.win.json", "releases.win.json.sig", f"NetBurrow-{version}-full.nupkg"}
+        if MAC_FEED in files:
+            expected |= {MAC_FEED, MAC_FEED + ".sig", f"NetBurrow-{version}-macos-arm64.zip"}
     if set(files) != expected:
         raise ValueError(f"Expected exactly {sorted(expected)}, received {sorted(files)}")
     for path in files.values():
@@ -81,6 +88,8 @@ def validate_assets(version, files, *, legacy=False):
         raise ValueError("Invalid update manifest")
     if not legacy:
         validate_signed_bundle(version, files)
+        if MAC_FEED in files:
+            verify_feed(files[MAC_FEED], files[MAC_FEED + ".sig"])
         return
     with zipfile.ZipFile(files[f"NetBurrow-{version}-win-x64.zip"]) as archive:
         # Older packages also contained license/readme files; keep them intact.
@@ -92,17 +101,40 @@ def validate_assets(version, files, *, legacy=False):
             raise ValueError(f"Corrupt ZIP entry: {damaged}")
 
 
-def validate_signed_bundle(version, files):
-    feed_path = files["releases.win.json"]
-    signature_path = files["releases.win.json.sig"]
+def verify_feed(feed_path, signature_path):
     if not 0 < feed_path.stat().st_size <= 1024 * 1024 or signature_path.stat().st_size != 64:
         raise ValueError("Invalid signed feed or signature size")
-    signer = Path(".local/target/x86_64-pc-windows-msvc/release/sign-update.exe")
-    public_key = Path("crates/netburrow-app/assets/update-public-key.bin")
     try:
-        subprocess.run([str(signer), "verify", str(public_key), str(feed_path), str(signature_path)], check=True)
+        subprocess.run([SIGNER, "verify", PUBLIC_KEY, feed_path, signature_path], check=True)
     except subprocess.CalledProcessError as error:
         raise ValueError("Update feed signature verification failed") from error
+
+
+def macos_assets(version, notes, *, sign=False):
+    # 使用两台 Mac 实际启动过的同一份 ZIP，不在发布任务中重新打包。
+    directory = Path(".local/macos-release")
+    archive = directory / f"NetBurrow-{version}-macos-arm64.zip"
+    feed = directory / MAC_FEED
+    signature = directory / (MAC_FEED + ".sig")
+    size = archive.stat().st_size
+    if not 0 < size <= 512 * 1024 * 1024 or not 0 < feed.stat().st_size <= 1024 * 1024:
+        raise ValueError("Invalid Mac ZIP or update manifest size")
+    checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if (directory / "SHA256SUMS").read_text(encoding="ascii").split() != [checksum, archive.name]:
+        raise ValueError("Mac ZIP differs from the tested artifact")
+    expected = {"platform": "macos-arm64", "version": version, "notes": notes.strip(),
+                "filename": archive.name, "size": size, "sha256": checksum}
+    if json.loads(feed.read_bytes()) != expected:
+        raise ValueError("Mac update manifest does not match the tested ZIP and release notes")
+    if sign:
+        subprocess.run([SIGNER, "sign", os.environ["NETBURROW_UPDATE_SIGNING_KEY"],
+                        PUBLIC_KEY, feed, signature], check=True)
+    return {path.name: path for path in (archive, feed, signature)}
+
+
+def validate_signed_bundle(version, files):
+    feed_path = files["releases.win.json"]
+    verify_feed(feed_path, files["releases.win.json.sig"])
     feed = json.loads(feed_path.read_bytes())
     assets = feed.get("Assets") if isinstance(feed, dict) else None
     if not isinstance(assets, list) or len(assets) != 1 or not isinstance(assets[0], dict):
@@ -182,6 +214,8 @@ def publish(repo, version, title, notes, files, latest, dry_run, *, legacy=False
         })
     if release["prerelease"]:
         raise ValueError(f"Refusing to replace a prerelease: {tag}")
+    if not legacy and release["draft"] and release["target_commitish"] != os.environ["GITHUB_SHA"]:
+        raise ValueError(f"Draft {tag} targets another revision")
     existing = {asset["name"]: asset for asset in release["assets"]}
     if set(existing) - set(files):
         raise ValueError(f"Release contains unexpected assets; review them before publishing: {tag}")
@@ -204,6 +238,19 @@ def publish(repo, version, title, notes, files, latest, dry_run, *, legacy=False
         if uploaded["size"] != len(data) or (uploaded.get("digest") and uploaded["digest"] != digest(data)):
             raise ValueError(f"Uploaded asset checksum mismatch: {name}")
     if release["draft"]:
+        if not legacy:
+            # 两个平台全部到齐才公开，防止检查更新时拿到不完整的 Latest。
+            draft = api(f"/repos/{repo}/releases/{release['id']}")
+            remote = {a["name"]: a for a in draft["assets"]}
+            if (not draft["draft"] or draft["tag_name"] != tag
+                    or draft["target_commitish"] != os.environ["GITHUB_SHA"]
+                    or set(remote) != set(files)):
+                raise ValueError("Release draft changed during upload")
+            for name, path in files.items():
+                asset = remote[name]
+                if (asset["state"] != "uploaded" or asset["size"] != path.stat().st_size
+                        or asset.get("digest") != digest(path.read_bytes())):
+                    raise ValueError(f"Unverified draft asset: {name}")
         api(f"/repos/{repo}/releases/{release['id']}", "PATCH", {
             "draft": False, "name": title, "body": notes,
             "make_latest": "true" if latest else "false",
@@ -223,11 +270,12 @@ def current_notes():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["notes", "publish", "copy"])
+    parser.add_argument("command", choices=["notes", "sign-macos", "publish", "copy"])
     parser.add_argument("--source")
     parser.add_argument("--tags", nargs="+")
     parser.add_argument("--historical", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--macos", action="store_true", help="Require the tested and signed Apple Silicon release")
     args = parser.parse_args()
     if args.command == "notes":
         version, notes = current_notes()
@@ -235,20 +283,31 @@ def main():
         Path(".local/release-notes.txt").write_text(notes, encoding="utf-8")
         print(f"Prepared release notes for {version}")
         return
+    if args.command == "sign-macos":
+        macos_assets(*current_notes(), sign=True)
+        return
     repo = os.environ["GITHUB_REPOSITORY"]
     if args.command == "publish":
         version, notes = current_notes()
         archive = Path(f".local/dist/NetBurrow-{version}-win-x64.zip")
         updates = Path(f".local/dist/updates/{version}")
         commit = os.environ["GITHUB_SHA"]
-        notes += (f"\n## 下载与源码\n\nWindows x64：`{archive.name}`，请完整解压。\n\n"
-                  f"SHA-256: `{digest(archive.read_bytes()).split(':')[1]}`\n\n"
-                  f"构建源码：[{commit}](https://github.com/{repo}/commit/{commit})。\n\n"
-                  "GitHub 自动生成的 Source code 压缩包是源码，不是客户端。\n")
         files = {archive.name: archive}
         files.update({name: updates / name for name in [
             "latest.json", "releases.win.json", "releases.win.json.sig", f"NetBurrow-{version}-full.nupkg",
         ]})
+        if args.macos:
+            files.update(macos_assets(version, notes))
+        downloads = f"https://github.com/{repo}/releases/download/v{version}"
+        notes += (f"\n## 下载与源码\n\n[Windows x64 便携版]({downloads}/{archive.name})，请完整解压。\n\n"
+                  f"SHA-256: `{hashlib.sha256(archive.read_bytes()).hexdigest()}`\n\n")
+        if args.macos:
+            mac = files[f"NetBurrow-{version}-macos-arm64.zip"]
+            notes += (f"[Apple Silicon · macOS 12+]({downloads}/{mac.name})，临时签名，未经 Apple 公证。"
+                      f"[使用说明](https://github.com/{repo}/blob/{commit}/docs/macos.md)\n\n"
+                      f"SHA-256: `{hashlib.sha256(mac.read_bytes()).hexdigest()}`\n\n")
+        notes += (f"构建源码：[{commit}](https://github.com/{repo}/commit/{commit})。\n\n"
+                  "GitHub 自动生成的 Source code 压缩包是源码，不是客户端。\n")
         publish(repo, version, f"NetBurrow v{version}", notes, files, True, args.dry_run)
         return
     if not args.source or not args.tags or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.source):

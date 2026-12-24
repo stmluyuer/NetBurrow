@@ -57,7 +57,7 @@ python3 -B scripts/build-macos.py --windows-dir /path/to/same-build-windows-comp
 
 ## 更新与后续验证
 
-- 本次没有发布 Mac 更新。手动更新请保留可用旧版，退出游戏和工具，解压可信的新 Mac ZIP，整体替换 App，勿混用不同版本的组件。配置在包外。
+- 手动更新请保留可用旧版，退出游戏和工具，解压可信的新 Mac ZIP，整体替换 App，勿混用不同版本的组件。配置在包外。
 - Mac 只读取现有仓库最新 Release 的 `releases.macos-arm64.json` 与同名 `.sig`，按已有公钥验证 Ed25519 签名，核对平台、版本、文件名、长度与 SHA-256。完整包缓存在 `~/Library/Caches/NetBurrow/`，验证后由 Finder 展示，不自动覆盖运行中的应用。不读取 Windows 清单或运行 Velopack。
-- 日后获授权发行时，给构建脚本加 `--release-notes <UTF-8说明文件>` 仅生成**未签名**的 Mac 清单。由有权的维护者用现有 `sign-update sign` 为最终清单原始字节签名并验证，随对应 `v<版本>` 的 ZIP 一起提供。若重新签名、公证或变动 ZIP，必须按最终字节重新计算清单、签名。Windows 和 Mac 发布附件互不替代；最新 Release 缺少 Mac 清单时，Mac 端会明确提示暂缺。
+- 手动运行双平台发布工作流时，Mac 构建用 `--release-notes` 生成未签名清单。macOS 15 与 26 启动同一份 ZIP 通过后，发布任务核对原包，再用现有 `sign-update` 签署和验证清单，与 Windows 附件一起发布。若重新签名、公证或变动 ZIP，必须重新测试并按最终字节生成清单和签名。缺少 Mac 清单时，Mac 端会明确提示暂缺。
 - 下一步最可能改变实现的是目标机的首次打开和启动器调用。先确认动态链接、Metal、中文输入与菜单，再确认同一容器观察、游戏 IPC 和 Relay 双就绪；最后用授权测试环境做 Mac/Windows 邀请加入、最小化或短时断网后的游戏推进、退出重开和 LAN 房主实测。Windows 本地模拟和 ZIP 校验均不能替代这些结果。

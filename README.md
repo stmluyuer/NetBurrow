@@ -146,7 +146,7 @@ cargo run --locked --target x86_64-pc-windows-msvc -p netburrow-app --bin sign-u
 
 不要编辑签名后的 `releases.win.json`，不要把特别版或测试包设为最新正式版。发布后，确认未登录也能下载全部五个附件，再用旧客户端检查和新版便携客户端验证更新。若需要同步更新 Relay，须在更新说明中写明；客户端不会代替管理员更新 Relay，也不自动判断 Relay 协议兼容性。更新清单签名用于客户端校验更新来源，不是 Windows 代码签名证书。
 
-也可使用本仓库 Actions 中的 **Publish Windows client**。先在仓库 Secret NETBURROW_UPDATE_SIGNING_KEY_BASE64 配置上述同一份 32 字节私钥的 Base64 编码；不要重新生成密钥。版本提交触发测试和构建验证；缺少 Secret 时明确跳过签名打包与发布。只有手动运行工作流并勾选 publish 才会发布，普通 push 不公开 Release。工作流固定安装 vpk 1.2.161，验证签名、全量包哈希、版本和五个附件后再发布，已发布版本不会被覆盖。
+双平台发布使用本仓库 Actions 中的 [release-client.yml](.github/workflows/release-client.yml)。仓库 Secret NETBURROW_UPDATE_SIGNING_KEY_BASE64 应为上述同一份 32 字节私钥的 Base64 编码；不要重新生成密钥。普通 main 版本提交只验证 Windows，不公开 Release。手动运行时，先在 macOS 15、26 上启动同一份 Apple 芯片版，再打包 Windows（vpk 1.2.161），验证两个平台的更新签名、版本和包哈希。勾选 publish 才会把 Windows 五个附件与 Mac ZIP、`releases.macos-arm64.json` 及其 `.sig` 一起发布；缺少签名密钥时不允许发布，已发布附件不会被覆盖。
 
 **旧版升级过渡：** [NetBurrow-Releases](https://github.com/stmluyuer/NetBurrow-Releases) 保留历史版本及 0.2.6 的 ZIP 和更新清单。0.2.5 及更早版本先升级到 0.2.6，再从本仓库手动下载支持应用内更新的新便携包；旧仓库不再承担后续正式版本发布。历史迁移标签只用于保留下载入口，不代表原包的准确构建源码，详见对应发行说明。
 
