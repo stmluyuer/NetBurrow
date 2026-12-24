@@ -447,7 +447,9 @@ impl NetBurrowApp {
     }
 
     pub(super) fn mac_waiting_row(&self, ui: &mut egui::Ui) {
-        if self.last_snapshot.relay_recovering {
+        if self.last_snapshot.relay_recovering || self.last_snapshot.ipc_recovering
+            || self.last_snapshot.recovery.awaiting_pong()
+        {
             return;
         }
         let Some(env) = self.active_settings.as_ref().and_then(|s| s.crossover.as_ref()) else {

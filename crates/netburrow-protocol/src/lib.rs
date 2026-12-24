@@ -53,10 +53,16 @@ pub const UDP_LIMIT: usize = 1200;
 /// New Relays send DiagnosticsPeers only to clients that used this value.
 pub const DIAGNOSTICS_PING: u64 = 0x4e42_4449_4147_0001;
 pub const RECOVERY_PING: u64 = 0x4e42_5253_554d_0001;
+// 只复用原有 Ping/Pong 字段。普通回显不是支持证明；收到独立答复后才回送 ENABLE。
+pub const FAST_RESUME_PING: u64 = 0x4e42_4641_5354_0001;
+pub const FAST_RESUME_OFFER: u64 = 0x4e42_4641_5354_0002;
+pub const FAST_RESUME_ENABLE: u64 = 0x4e42_4641_5354_0003;
 pub const RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Explicit permission to attempt a fresh, group-authorized Join on a new connection.
 /// This does not authorize replaying records from the lost session.
 pub const RESUME_REJOIN_ALLOWED: &str = "session resume unavailable; rejoin allowed";
+/// 仅向已协商且恢复身份匹配的客户端报告。不能据此清空窗口或自动重新入组。
+pub const RESUME_INVALID_PROGRESS: &str = "session resume acknowledgement outside retained range";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delivery {
@@ -644,6 +650,24 @@ pub fn read_message<R: Read>(reader: &mut R) -> io::Result<Message> {
 
 pub fn write_message<W: Write>(writer: &mut W, message: &Message) -> io::Result<()> {
     writer.write_all(&encode(message)?)
+}
+
+// 与 encode_packet 一致：四个身份/代次、通道、发送类型、载荷长度，以及可选的流号和序号。
+fn packet_len(packet: &Packet) -> usize {
+    4 * 8 + 4 + 1 + 4 + packet.payload.len() + if packet.delivery.is_some() { 16 } else { 0 }
+}
+
+/// 已编码内帧之外的长度前缀、NBP1、类型和可靠序号。
+pub const SESSION_FRAME_OVERHEAD: usize = 4 + TCP_MAGIC.len() + 1 + 8;
+
+/// 含长度前缀，不含可选的 SessionFrame 外层。
+pub fn tcp_data_len(packet: &Packet) -> usize {
+    4 + TCP_MAGIC.len() + 1 + packet_len(packet)
+}
+
+/// 用实际封装而不是游戏载荷判断是否超出 UDP_LIMIT；不为计数复制或编码游戏数据。
+pub fn udp_data_len(packet: &Packet) -> usize {
+    UDP_MAGIC.len() + 1 + 8 + std::mem::size_of::<Token>() + packet_len(packet)
 }
 
 pub fn encode_datagram(datagram: &Datagram) -> io::Result<Vec<u8>> {

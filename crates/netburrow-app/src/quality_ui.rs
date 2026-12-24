@@ -2,22 +2,24 @@
 use super::*;
 use egui::{Align2, FontId, Pos2, Rect, Stroke, pos2};
 use netburrow_core::{
-    Finding, MemberBrief, PeerInfo, SessionBrief, TrendPoint, text as tr, text_format as trf,
+    Finding, IncidentBrief, MemberBrief, PeerInfo, SessionBrief, TrendPoint, text as tr, text_format as trf,
 };
 
 impl NetBurrowApp {
     pub(super) fn quality_content(&self, ui: &mut egui::Ui) {
+        let snapshot = &self.last_snapshot;
+        let now = Instant::now();
+        let incident = snapshot.incident_brief(now);
         if self.client.is_none() {
             widgets::section(ui, tr!("本次联机", "Current session"), |ui| {
                 ui.label(tr!("启用原版联机后，这里会显示本次连接的变化。", "Go online in Original mode to see this session's history."));
                 note(ui, tr!("上次运行的累计数据仍可在「连接检查」中查看。", "See Checks for totals retained from the previous session."));
             });
+            incident_panel(ui, &incident);
             crossplay_help(ui);
             return;
         }
 
-        let snapshot = &self.last_snapshot;
-        let now = Instant::now();
         let brief = SessionBrief::from_snapshot(snapshot, now);
         let points = snapshot.trend_points(now);
         widgets::card(Tone::Neutral).show(ui, |ui| {
@@ -33,6 +35,15 @@ impl NetBurrowApp {
             note(ui, &brief.coverage);
         });
         ui.add_space(12.0);
+        incident_panel(ui, &incident);
+        ui.collapsing(tr!("本机收发与排队 · 最近一分钟", "Local traffic and queues · Last minute"), |ui| {
+            for line in &incident.live { ui.label(line); }
+            note(ui, tr!(
+                "本机写出不代表对方收到。服务器收进、出口改走 TCP 和对端观察：未提供。",
+                "A local write does not prove delivery. Relay ingress, TCP fallback at the Relay and peer observations: not provided."
+            ));
+        });
+        ui.add_space(8.0);
         if !brief.members.is_empty() {
             widgets::section(ui, tr!("好友 · 从本机观察", "Peers · From this computer"), |ui| {
                 for (index, member) in brief.members.iter().enumerate() {
@@ -78,6 +89,32 @@ impl NetBurrowApp {
             });
         }
         crossplay_help(ui);
+    }
+}
+
+fn incident_panel(ui: &mut egui::Ui, incident: &IncidentBrief) {
+    if !incident.headline.is_empty() {
+        widgets::section(ui, tr!("最近一次现场", "Latest incident"), |ui| {
+            ui.label(RichText::new(&incident.headline).font(bold(14.0)));
+            note(ui, &incident.first);
+            ui.label(&incident.directions);
+            ui.collapsing(tr!("对照事件前后的本机收发", "Compare local traffic around the incident"), |ui| {
+                for line in &incident.event { ui.label(line); }
+                note(ui, tr!(
+                    "按采样区间汇总，可能跨过实际停顿边界。消息确认不等于游戏已读取。",
+                    "Sampling intervals can cross stall boundaries. Acknowledged does not mean read by the game."
+                ));
+            });
+        });
+    }
+    if !incident.recovery.is_empty() {
+        ui.collapsing(tr!("最近一次服务器恢复时间线", "Latest Relay recovery timeline"), |ui| {
+            for line in &incident.recovery { ui.label(line); }
+            note(ui, tr!(
+                "时长按本机时钟计算。游戏取包只知道报告区间，网络恢复不代表对局同步。",
+                "Durations use the local clock. Game reads are observed between reports. Network recovery does not prove the game is in sync."
+            ));
+        });
     }
 }
 

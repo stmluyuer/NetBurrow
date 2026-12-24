@@ -4,6 +4,10 @@ use std::{
     thread::JoinHandle,
 };
 
+#[path = "diagnostics/client_log.rs"]
+pub(crate) mod client_log;
+pub(crate) use client_log::peer_diagnostic_lines;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
     #[default]
@@ -40,6 +44,10 @@ pub struct Snapshot {
     pub relay_recovering: bool,
     /// 只在当前会话收到恢复邀请后确认；未收到不代表服务器不支持。
     pub relay_recovery_negotiated: bool,
+    pub fast_resume_negotiated: bool,
+    pub recovery: crate::RecoveryTimeline,
+    pub metrics: crate::TransferMetrics,
+    pub incidents: Arc<crate::IncidentHistory>,
     pub ipc_recovering: bool,
     pub relay_recoveries: u64,
     pub ipc_recoveries: u64,
@@ -88,10 +96,15 @@ impl Snapshot {
     }
 
     #[cfg(any(windows, target_os = "macos"))]
-    fn begin_relay_recovery(&mut self) {
+    fn begin_relay_recovery(&mut self, reason: crate::RecoveryReason, now: std::time::Instant) {
+        // 先固定最近的往返、路径和队列峰值，再清空只能用于当前连接的读数。
+        let new_event = !self.recovery.awaiting_pong();
+        self.start_recovery(reason, now);
+        if new_event {
+            self.disconnects += 1;
+            self.last_disconnect_at = Some(now);
+        }
         self.relay_recovering = true;
-        self.disconnects += 1;
-        self.last_disconnect_at = Some(std::time::Instant::now());
         self.clear_latency();
         self.path_diagnostics.peers.clear();
         self.path_diagnostics.omitted = 0;
@@ -104,20 +117,11 @@ impl Snapshot {
         self.path_diagnostics = Default::default();
         self.relay_recovering = false;
         self.relay_recovery_negotiated = false;
+        self.fast_resume_negotiated = false;
     }
 }
 
 type Shared = Arc<Mutex<Snapshot>>;
-
-/// Local per-peer stages, mapped to the Relay's temporary member number, never Steam IDs.
-pub(crate) fn peer_diagnostic_lines(snapshot: &Snapshot) -> Vec<String> {
-    let Some(health) = &snapshot.hook_health else { return Vec::new(); };
-    health.peers.iter().filter_map(|h| {
-        let member = snapshot.peers.iter().find(|p| !p.is_self && p.steam_id == h.peer && p.game_epoch == h.epoch)?;
-        Some(format!("member={} hook_send_calls={} hook_send_rejected={} hook_received={} game_consumed={} dropped={} discarded={} queued_packets={} queued_bytes={} oldest_ms={} outgoing_packets={} failed={}",
-            member.client_id,h.send_calls,h.send_rejected,h.received,h.consumed,h.dropped,h.discarded,h.queued_packets,h.queued_bytes,h.oldest_ms,h.outgoing_packets,h.failed))
-    }).collect()
-}
 
 pub(crate) fn probe_relay(settings: &Settings) -> Result<(), String> {
     #[cfg(any(windows, target_os = "macos"))]
@@ -135,24 +139,29 @@ pub(crate) fn probe_relay(settings: &Settings) -> Result<(), String> {
     }
 }
 fn change(shared: &Shared, update: impl FnOnce(&mut Snapshot)) {
-    update(&mut shared.lock().unwrap_or_else(|p| p.into_inner()));
+    let started = std::time::Instant::now();
+    let mut snapshot = shared.lock().unwrap_or_else(|p| p.into_inner());
+    snapshot.metrics.lock_wait(started);
+    update(&mut snapshot);
 }
 fn status(shared: &Shared, phase: Phase, detail: impl Into<String>) {
     let detail = detail.into();
+    let mut changed = false;
     change(shared, |s| {
         if s.phase != phase || s.detail != detail {
-            crate::diagnostics::record("INFO", "state", &format!("{phase:?}: {detail}"));
+            changed = true;
             s.logs.push(detail.clone());
             if s.logs.len() > 64 {
                 s.logs.remove(0);
             }
+            s.phase = phase;
+            s.detail.clone_from(&detail);
         }
         if matches!(phase, Phase::WaitingForGame | Phase::RestartRequired) {
             s.clear_game();
         }
-        s.phase = phase;
-        s.detail = detail;
     });
+    if changed { client_log::state(phase, &detail); }
 }
 
 pub struct Client {
@@ -170,7 +179,7 @@ impl Client {
     }
 
     pub fn start(settings: Settings) -> Result<Self, String> {
-        crate::diagnostics::record(
+        client_log::record(
             "INFO",
             "enable",
             &format!(
@@ -229,13 +238,32 @@ impl Client {
     }
     pub fn snapshot(&self) -> Snapshot {
         let mut snapshot = self.state.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if snapshot.ipc_recovering && !snapshot.relay_recovering
+        // 本机接入失败需要用户处理，不能被并行恢复的公网连接遮住。
+        if matches!(snapshot.phase, Phase::Stopped | Phase::Failed | Phase::RestartRequired) {
+            return snapshot;
+        }
+        if snapshot.relay_recovering {
+            snapshot.phase = Phase::Connecting;
+            snapshot.detail = if snapshot.recovery.waiting_for_release() {
+                crate::text!("已联系到服务器，正在恢复原连接。请先保留游戏。", "Server reached. Restoring the original connection. Keep the game open.")
+            } else {
+                crate::text!("正在确认服务器连接，请先保留游戏。", "Checking the server connection. Keep the game open for now.")
+            }.into();
+        } else if snapshot.ipc_recovering
             && matches!(snapshot.phase, Phase::Ready | Phase::Attaching)
         {
             snapshot.phase = Phase::Attaching;
+            snapshot.detail = if snapshot.recovery.awaiting_pong()
+                || snapshot.last_pong_at.is_some_and(|t| t.elapsed() <= std::time::Duration::from_secs(3))
+            {
+                crate::text!("服务器已答复，正在恢复本机游戏接入。请先保留游戏。", "Server reached. Restoring local game access. Keep the game open.")
+            } else {
+                crate::text!("本机游戏通信中断，正在尝试恢复。请先保留游戏。", "Restoring the local game connection. Keep the game open for now.")
+            }.into();
+        } else if snapshot.recovery.awaiting_pong() {
             snapshot.detail = crate::text!(
-                "本地通信中断，正在恢复原游戏连接，请暂时保留游戏。",
-                "Restoring the local game connection. Keep the game open for now."
+                "服务器已答复，正在确认新连接的往返。请先保留游戏。",
+                "The server replied. Checking the new connection in both directions. Keep the game open."
             ).into();
         }
         snapshot
@@ -244,6 +272,7 @@ impl Client {
         let _ = self.stop.send(true);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+            client_log::finish();
         }
     }
     pub fn is_finished(&self) -> bool {
@@ -266,18 +295,19 @@ mod component;
 mod runtime {
     use super::*;
     use crate::client_io::{Budget, Mailbox, Writer as SocketWriter, reader_resumable as socket_reader};
-    use crate::diagnostics::record as log;
+    use super::client_log::{NetworkNote, note, record as log};
     use crate::{
-        Transport,
+        RecoveryEnd, RecoveryReason, TransferMetrics, Transport,
         process::ProcessState,
         settings::parse_group,
     };
     use netburrow_protocol::{
         Datagram, Group, MAX_FRAME, MemberStatus, Message, Packet, Peer, PeerStatus, Token, decode,
-        decode_datagram, encode, encode_datagram, random_epoch, random_token,
+        decode_datagram, encode, encode_datagram, random_epoch, random_token, udp_data_len, UDP_LIMIT,
+        FAST_RESUME_PING, FAST_RESUME_OFFER, FAST_RESUME_ENABLE, DIAGNOSTICS_PING, RECOVERY_PING,
     };
     use std::{
-        collections::HashSet,
+        collections::{HashSet, VecDeque},
         io,
         path::PathBuf,
         time::Duration,
@@ -339,6 +369,7 @@ mod runtime {
         GroupNotAllowed,
         JoinRejected,
         Protocol,
+        InvalidProgress,
         StatusUnsupported,
         StatusUnconfirmed,
         StatusRejected,
@@ -365,7 +396,7 @@ mod runtime {
         fn error(self) -> io::Error {
             let kind = match self {
                 Self::GroupNotAllowed | Self::JoinRejected | Self::StatusRejected => io::ErrorKind::PermissionDenied,
-                Self::Protocol => io::ErrorKind::InvalidData,
+                Self::Protocol | Self::InvalidProgress => io::ErrorKind::InvalidData,
                 // 两种情况都无法继续接入游戏，但只有明确拒绝才能提示升级。
                 Self::StatusUnsupported | Self::StatusUnconfirmed => io::ErrorKind::Unsupported,
             };
@@ -377,6 +408,7 @@ mod runtime {
                 Self::GroupNotAllowed => group_not_allowed_hint(),
                 Self::JoinRejected => crate::text!("服务器拒绝加入。请核对服务器地址和端口，或联系管理员。", "The server denied the join request. Check the address and port or contact the administrator."),
                 Self::Protocol => crate::text!("无法识别服务器响应。请核对原版联机端口和双方协议版本。", "Unrecognized server response. Check the Steam mode port and protocol versions on both ends."),
+                Self::InvalidProgress => crate::text!("可靠数据的确认位置不一致，已停止恢复。请重新启用联机。", "Reliable data acknowledgements do not match. Recovery stopped. Go online again."),
                 Self::StatusUnsupported => crate::text!("服务器不支持成员状态。请联系管理员更新 Relay 后重连。", "This server does not support member status. Ask the administrator to update the Relay, then reconnect."),
                 Self::StatusUnconfirmed => crate::text!("已入组，但未在限时内收到成员状态。请检查网络和服务器后重试。", "Joined the group, but member status did not arrive in time. Check the network and server, then retry."),
                 Self::StatusRejected => crate::text!("已入组，但服务器拒绝了后续请求。请联系管理员查看服务器日志。", "Joined the group, but the server rejected a subsequent request. Ask the administrator to check the server logs."),
@@ -390,6 +422,7 @@ mod runtime {
                 Self::GroupNotAllowed => "Relay group is not allowed",
                 Self::JoinRejected => "Relay rejected join",
                 Self::Protocol => "Unexpected Relay response",
+                Self::InvalidProgress => "Resume acknowledgement outside retained range",
                 Self::StatusUnsupported => "Relay does not support member status; update Relay",
                 Self::StatusUnconfirmed => "Relay member status handshake timed out",
                 Self::StatusRejected => "Relay rejected member status",
@@ -490,10 +523,54 @@ mod runtime {
             }
         }
     }
+
+    // 普通心跳只接受本轮确实发起、尚未答复的序号。换连接清掉未决请求但不复用序号，
+    // 否则留在本机队列中的旧 Pong 和能力回显都可能让新通路看起来已恢复。
+    struct Heartbeats {
+        next: u64,
+        pending: VecDeque<(u64, Instant)>,
+        last_reply: Instant,
+    }
+
+    impl Heartbeats {
+        fn new(now: Instant) -> Self {
+            Self { next: 1, pending: VecDeque::new(), last_reply: now }
+        }
+
+        fn reset(&mut self, now: Instant) {
+            self.pending.clear();
+            self.last_reply = now;
+        }
+
+        fn request(&mut self, now: Instant) -> Message {
+            let sequence = self.next;
+            self.next += 1;
+            if self.pending.len() >= 16 {
+                self.pending.pop_front();
+            }
+            self.pending.push_back((sequence, now));
+            Message::Ping(sequence)
+        }
+
+        fn reply(&mut self, sequence: u64, now: Instant) -> Option<u64> {
+            let index = self.pending.iter().position(|&(value, _)| value == sequence)?;
+            let sent = self.pending[index].1;
+            self.pending.drain(..=index);
+            self.last_reply = now;
+            Some(now.saturating_duration_since(sent).as_millis() as u64)
+        }
+    }
+
     struct Network {
         group: Group,
         resume_key: Option<Token>,
+        fast_resume: bool,
         recovering: bool,
+        recovery_deadline: Option<Instant>,
+        // 自检只完成入组握手，不发布运行状态或现场记录。
+        observer: Option<Shared>,
+        metrics: TransferMetrics,
+        last_incoming_at: Option<std::time::Instant>,
         diagnostics: crate::path_diagnostics::Tracker,
         writer: SocketWriter,
         events: NetworkEvents,
@@ -501,6 +578,7 @@ mod runtime {
         udp: Option<Arc<UdpSocket>>,
         client_id: u64,
         token: Token,
+        udp_requested: bool,
         udp_bound: bool,
         udp_written: u64,
         incoming_budget: Budget,
@@ -587,7 +665,13 @@ mod runtime {
             };
             Ok(Self {
                 group,
-                resume_key:None,recovering:false,
+                resume_key: None,
+                fast_resume: false,
+                recovering: false,
+                recovery_deadline: None,
+                observer: None,
+                metrics: TransferMetrics::default(),
+                last_incoming_at: None,
                 diagnostics: Default::default(),
                 writer,
                 events,
@@ -595,12 +679,44 @@ mod runtime {
                 udp,
                 client_id,
                 token,
+                udp_requested: transport == Transport::Udp,
                 udp_bound: false,
                 udp_written: 0,
                 incoming_budget,
                 outgoing_budget,
             })
         }
+        async fn negotiate(&mut self) -> io::Result<()> {
+            for value in [DIAGNOSTICS_PING, RECOVERY_PING, FAST_RESUME_PING] {
+                self.send(&Message::Ping(value)).await?;
+            }
+            Ok(())
+        }
+
+        fn sample(&mut self, hook: Option<&Hook>) -> (u64, u64) {
+            let Some(state) = &self.observer else { return (0, 0); };
+            // 依次取各自队列的短快照；不在共享状态锁内进入队列或重放窗口。
+            let mut next = std::mem::take(&mut self.metrics);
+            next.tcp_out = self.writer.take_sample();
+            next.tcp_in = self.events.tcp.take_sample();
+            next.udp_in = self.events.udp.take_sample();
+            next.udp_observed = self.udp.is_some();
+            if let Some(h) = hook {
+                next.ipc_observed = true;
+                next.ipc_in = h.input.take_sample();
+                next.ipc_out = h.writer.take_sample();
+            }
+            next.observed_at = Some(std::time::Instant::now());
+            let first = next.incoming(self.last_incoming_at);
+            self.last_incoming_at = next.last_incoming_at;
+            change(state, |s| {
+                // 取实际接纳时刻，不能把断线前已在等待交给 IPC 的包当成新连接首包。
+                if let Some(at) = first { s.recovery.game_packet(at); }
+                s.metrics.merge(next);
+            });
+            (next.tcp_out.queued_packets, next.tcp_out.queued_bytes)
+        }
+
         async fn send(&mut self, message: &Message) -> io::Result<()> {
             if self.recovering && !netburrow_protocol::replayable(message) {return Ok(());}
             if let Message::Bind { epoch, .. } = message {
@@ -627,25 +743,55 @@ mod runtime {
             Ok(())
         }
         async fn packet(&mut self, mut packet: Packet) -> io::Result<bool> {
-            if self.recovering && packet.send_type<=1 {return Ok(false);}
             self.diagnostics.assign(&mut packet);
-            if self.udp_bound && packet.send_type <= 1 {
-                if let Some(socket) = &self.udp {
-                    if let Ok(bytes) = encode_datagram(&Datagram::Data {
-                        client_id: self.client_id,
-                        token: self.token,
-                        packet: packet.clone(),
-                    }) {
-                        match socket.try_send(&bytes) {
-                            Ok(_) => self.udp_written += 1,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(e) => return Err(e),
+            let payload = packet.payload.len();
+            let eligible = packet.send_type <= 1 && udp_data_len(&packet) <= UDP_LIMIT;
+            if packet.send_type > 1 {
+                self.metrics.reliable.add(payload);
+            } else if eligible {
+                self.metrics.eligible.add(payload);
+            } else {
+                self.metrics.oversized.add(payload);
+            }
+            if self.recovering && packet.send_type <= 1 {
+                self.metrics.recovery_skipped.add(payload);
+                return Ok(false);
+            }
+            if eligible {
+                if !self.udp_requested {
+                    self.metrics.tcp_preferred.add(payload);
+                } else if !self.udp_bound {
+                    self.metrics.udp_unbound.add(payload);
+                    if self.udp.is_none() { self.metrics.udp_after_resume.add(payload); }
+                } else if let Some(socket) = &self.udp {
+                    let bytes = encode_datagram(&Datagram::Data {
+                        client_id: self.client_id, token: self.token, packet,
+                    })?;
+                    self.metrics.udp_attempted.add(payload);
+                    // 发送结果只说明本机写出。缓冲忙不计成功，也不再从 TCP 双发。
+                    return match socket.try_send(&bytes) {
+                        Ok(n) if n == bytes.len() => {
+                            self.udp_written += 1;
+                            self.metrics.udp_written.add(payload);
+                            Ok(true)
                         }
-                        return Ok(true);
-                    }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            self.metrics.udp_busy.add(payload);
+                            self.metrics.udp_busy_at.get_or_insert_with(std::time::Instant::now);
+                            Ok(false)
+                        }
+                        Ok(_) => {
+                            self.metrics.udp_failed.add(payload);
+                            Ok(false)
+                        }
+                        Err(e) => {
+                            self.metrics.udp_failed.add(payload);
+                            Err(e)
+                        }
+                    };
                 }
             }
-            self.send(&Message::Data(packet)).await?;
+            self.writer.send(Message::Data(packet))?;
             Ok(false)
         }
     }
@@ -657,79 +803,184 @@ mod runtime {
         Resumed(TcpStream, u64),
         Rejoined(Box<Network>),
     }
+
+    enum ResumeReply {
+        Connected(RelayRecovery),
+        Waiting,
+        Rejected,
+    }
+
+    fn recovery_progress(
+        state: Option<&Shared>,
+        update: impl FnOnce(&mut crate::RecoveryTimeline, std::time::Instant),
+    ) {
+        if let Some(state) = state {
+            let now = std::time::Instant::now();
+            change(state, |s| update(&mut s.recovery, now));
+        }
+    }
+
     impl Network {
-        async fn begin_resume(&mut self,server:String,mut stop:watch::Receiver<bool>)->io::Result<Task<io::Result<RelayRecovery>>> {
-            let key=self.resume_key.ok_or_else(||io::Error::new(io::ErrorKind::ConnectionReset,"Relay disconnected; original session recovery unavailable"))?;
-            self.recovering=true;self.udp_bound=false;
-            for task in &self.tasks {task.abort();}
+        async fn interrupt(
+            &mut self, server: &str, stop: &watch::Receiver<bool>, hook: Option<&Hook>,
+            reason: RecoveryReason,
+        ) -> io::Result<Task<io::Result<RelayRecovery>>> {
+            let now = std::time::Instant::now();
+            self.sample(hook);
+            if let Some(state) = &self.observer {
+                let paths = self.diagnostics.snapshot(now);
+                change(state, |s| {
+                    s.path_diagnostics = paths;
+                    s.begin_relay_recovery(reason, now);
+                });
+            }
+            self.begin_resume(server.to_owned(), stop.clone()).await
+        }
+
+        async fn begin_resume(
+            &mut self, server: String, mut stop: watch::Receiver<bool>,
+        ) -> io::Result<Task<io::Result<RelayRecovery>>> {
+            let key = self.resume_key.ok_or_else(|| io::Error::new(
+                io::ErrorKind::ConnectionReset, "Relay disconnected; original session recovery unavailable",
+            ))?;
+            // 交接确认丢失、或刚接续又失联，都不能从头再领一份恢复预算。
+            let deadline = *self.recovery_deadline.get_or_insert_with(||
+                Instant::now() + netburrow_protocol::RECOVERY_TIMEOUT
+            );
+            self.recovering = true;
+            self.udp_bound = false;
+            for task in &self.tasks { task.abort(); }
             self.writer.suspend().await;
-            // No old reader may advance the receive watermark after the handshake snapshot.
-            for task in &mut self.tasks {let _ = task.await;}
-            // Old UDP binding replies carry no generation. Resume on TCP until next enable.
-            self.udp=None;
+            // 旧任务不再推进连续接收位置后才取水位。旧 UDP 绑定答复不带代次，恢复后保持 TCP。
+            for task in &mut self.tasks { let _ = task.await; }
+            self.udp = None;
             self.tasks.truncate(1);
-            let received=self.writer.session.received();let client_id=self.client_id;
-            let group=self.group;
-            let incoming_budget=self.incoming_budget.clone();
-            let outgoing_budget=self.outgoing_budget.clone();
+            let received = self.writer.session.received();
+            let client_id = self.client_id;
+            let group = self.group;
+            let incoming_budget = self.incoming_budget.clone();
+            let outgoing_budget = self.outgoing_budget.clone();
+            let fast_resume = self.fast_resume;
+            let observer = self.observer.clone();
             Ok(tokio::spawn(async move {
-                let deadline=Instant::now()+netburrow_protocol::RECOVERY_TIMEOUT;
-                let mut attempts=0_u32;
+                let state = observer.as_ref();
+                let mut attempts = 0_u32;
+                let stopped = || io::Error::new(io::ErrorKind::Interrupted, "recovery stopped");
+                let exhausted = || io::Error::new(io::ErrorKind::TimedOut, "Relay session recovery exhausted");
                 loop {
-                    if *stop.borrow(){return Err(io::Error::new(io::ErrorKind::Interrupted,"recovery stopped"));}
-                    if Instant::now()>=deadline{return Err(io::Error::new(io::ErrorKind::TimedOut,"Relay session recovery exhausted"));}
-                    let attempt=async {
-                        let mut socket=TcpStream::connect(server.trim()).await?;socket.set_nodelay(true)?;
-                        write(&mut socket,&Message::Resume{client_id,key,received}).await?;
-                        match read(&mut socket).await.map_err(RelayFailure::response_error)? {
-                            Message::Resumed {client_id:id,received} if id==client_id=>Ok(RelayRecovery::Resumed(socket,received)),
-                            Message::Error(reason) if reason==netburrow_protocol::RESUME_REJOIN_ALLOWED=>{
-                                drop(socket);
-                                let replacement=Self::connect_with_budgets(server.trim(),group,Transport::Tcp,incoming_budget.clone(),outgoing_budget.clone()).await?;
-                                Ok(RelayRecovery::Rejoined(Box::new(replacement)))
+                    if *stop.borrow() { return Err(stopped()); }
+                    if Instant::now() >= deadline { return Err(exhausted()); }
+                    let attempt = async {
+                        let mut socket = TcpStream::connect(server.trim()).await?;
+                        socket.set_nodelay(true)?;
+                        write(&mut socket, &Message::Resume { client_id, key, received }).await?;
+                        let mut response = read(&mut socket).await.map_err(RelayFailure::response_error)?;
+                        // 新 TCP 上的单次随机问答证明本轮双向可达，不充当游戏流量或心跳。
+                        let mut challenged = false;
+                        if let Message::Ping(challenge) = response
+                            && fast_resume && challenge != 0
+                        {
+                            challenged = true;
+                            recovery_progress(state, |r, at| r.waiting(at));
+                            write(&mut socket, &Message::Pong(challenge)).await?;
+                            response = read(&mut socket).await.map_err(RelayFailure::response_error)?;
+                        }
+                        match response {
+                            Message::Resumed { client_id: id, received } if id == client_id => {
+                                recovery_progress(state, |r, at| r.reachable(at));
+                                Ok(ResumeReply::Connected(RelayRecovery::Resumed(socket, received)))
                             }
-                            Message::Error(reason) if reason=="group is not allowed"=>Err(RelayFailure::GroupNotAllowed.error()),
-                            Message::Error(reason) if reason=="session resume pending"=>Err(io::Error::new(io::ErrorKind::WouldBlock,"waiting for old connection to detach")),
-                            _=>Err(io::Error::new(io::ErrorKind::PermissionDenied,"Relay rejected original session recovery")),
+                            Message::Error(reason) if reason == netburrow_protocol::RESUME_REJOIN_ALLOWED => {
+                                recovery_progress(state, |r, at| r.rejected(at));
+                                drop(socket);
+                                let replacement = Self::connect_with_budgets(
+                                    server.trim(), group, Transport::Tcp, incoming_budget.clone(), outgoing_budget.clone(),
+                                ).await?;
+                                Ok(ResumeReply::Connected(RelayRecovery::Rejoined(Box::new(replacement))))
+                            }
+                            Message::Error(reason) if reason == "group is not allowed" => Err(RelayFailure::GroupNotAllowed.error()),
+                            Message::Error(reason) if fast_resume && reason == netburrow_protocol::RESUME_INVALID_PROGRESS => {
+                                recovery_progress(state, |r, at| r.rejected(at));
+                                Err(RelayFailure::InvalidProgress.error())
+                            }
+                            Message::Error(reason) if reason == "session resume pending" => {
+                                recovery_progress(state, |r, at| {
+                                    if challenged { r.reachable(at); } else { r.waiting(at); }
+                                });
+                                Ok(ResumeReply::Waiting)
+                            }
+                            Message::Error(_) => {
+                                // 旧服务器的普通拒绝既不是重新入组许可，也不表示网络不可达。
+                                recovery_progress(state, |r, at| r.rejected(at));
+                                Ok(ResumeReply::Rejected)
+                            }
+                            _ => Err(RelayFailure::Protocol.error()),
                         }
                     };
-                    let attempt_limit=Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now()));
-                    let result=tokio::select!{_=stop.changed()=>return Err(io::Error::new(io::ErrorKind::Interrupted,"recovery stopped")),r=timeout(attempt_limit,attempt)=>r};
-                    attempts=attempts.saturating_add(1);
+                    let limit = IO_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+                    let result = tokio::select! {
+                        biased;
+                        _ = stop.changed() => return Err(stopped()),
+                        r = timeout(limit, attempt) => r,
+                    };
+                    attempts += 1;
+                    let log_attempt = attempts == 1 || attempts % 20 == 0;
                     match result {
-                        Ok(Ok(result))=>return Ok(result),
-                        // 明确的未授权、协议不符或重新入组被拒不再重试。一般的恢复拒绝仍按原预算等待。
-                        Ok(Err(error)) if RelayFailure::from_error(&error).is_some()=>return Err(error),
-                        result=>{
-                            let kind=match result {Ok(Err(e))=>e.kind(),_=>io::ErrorKind::TimedOut};
-                            // A rejected attempt is not the end of the recovery budget.
-                            // Keep the Hook alive; never infer permission to Join from a generic error.
-                            if attempts==1 || attempts%20==0 {
-                                log("WARN","relay recovery",&format!("attempt={attempts} failed kind={kind:?}; retrying within 120s budget"));
+                        Ok(Ok(ResumeReply::Connected(link))) => return Ok(link),
+                        Ok(Ok(ResumeReply::Waiting)) => {
+                            if log_attempt { log("INFO", "relay recovery", "server reached; waiting for previous connection"); }
+                        }
+                        Ok(Ok(ResumeReply::Rejected)) => {
+                            if log_attempt { log("WARN", "relay recovery", "resume rejected; no permission to rejoin"); }
+                        }
+                        Ok(Err(error)) if RelayFailure::from_error(&error).is_some() => return Err(error),
+                        result => {
+                            recovery_progress(state, |r, at| r.unreachable(at));
+                            if log_attempt {
+                                let kind = match result { Ok(Err(e)) => e.kind(), _ => io::ErrorKind::TimedOut };
+                                note(NetworkNote::RecoveryRetry(attempts, kind));
                             }
                         }
                     }
-                    if Instant::now()>=deadline {return Err(io::Error::new(io::ErrorKind::TimedOut,"Relay session recovery exhausted"));}
-                    let delay=Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now()));
-                    tokio::select!{_=stop.changed()=>return Err(io::Error::new(io::ErrorKind::Interrupted,"recovery stopped")),_=tokio::time::sleep(delay)=>{}}
+                    let delay = Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now()));
+                    tokio::select! {
+                        _ = stop.changed() => return Err(stopped()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
             }))
         }
         fn finish_resume(&mut self,socket:TcpStream,received:u64)->io::Result<()> {
-            self.writer.session.acknowledge(received)?;
+            self.writer.session.resume_acknowledge(received)
+                .map_err(|_| RelayFailure::InvalidProgress.error())?;
             let(input,output)=socket.into_split();self.events.tcp.reopen();self.writer.rebind(output);
             self.tasks[0]=socket_reader(input,self.events.tcp.clone(),false,self.writer.session.clone(),self.writer.queue.clone());
-            // 原会话恢复后 Relay 会重发 Members。清掉旧探测，保留协商结果和递增编号，避免迟到回复命中新探测。
-            self.diagnostics.members(self.client_id, &[]);
+            // 不依赖额外刷新通知：成员屏障可能已经在重放窗内。旧探测不能命中新连接。
+            self.diagnostics.resumed();
             self.recovering=false;Ok(())
         }
         async fn finish_recovery(&mut self, recovery: RelayRecovery, hook: &mut Option<Hook>) -> io::Result<bool> {
+            if let Err(error) = self.writer.check() && !recoverable(&error) {
+                return Err(error);
+            }
+            // 最后一批旧读写必须在新读者启动之前结算，避免跨代合算首包或漏记丢弃量。
+            let (queued, queued_bytes) = self.sample(hook.as_ref());
             let RelayRecovery::Rejoined(mut replacement)=recovery else {
                 if let RelayRecovery::Resumed(socket,received)=recovery {self.finish_resume(socket,received)?;}
                 return Ok(false);
             };
             replacement.writer.completed.fetch_add(self.writer.count(),std::sync::atomic::Ordering::Relaxed);
             replacement.udp_written=self.udp_written;
+            replacement.udp_requested = self.udp_requested;
+            replacement.observer = self.observer.take();
+            replacement.recovery_deadline = self.recovery_deadline;
+            if let Some(state) = &replacement.observer {
+                let (frames, bytes) = {
+                    let window = self.writer.session.window.lock().unwrap_or_else(|p| p.into_inner());
+                    (window.pending_len() as u64, window.pending_bytes() as u64)
+                };
+                change(state, |s| s.recovery.discarded_on_rejoin(frames, bytes, queued, queued_bytes));
+            }
             // A fresh Relay has no receive watermark for the old replay window.
             // Drop that window and its queues instead of replaying possibly delivered data twice.
             *self=*replacement;
@@ -742,8 +993,7 @@ mod runtime {
                     for queue in [&self.writer.queue,&self.events.tcp,&self.events.udp] {queue.fail_peer(peer,epoch);}
                 }
             }
-            self.send(&Message::Ping(netburrow_protocol::DIAGNOSTICS_PING)).await?;
-            self.send(&Message::Ping(netburrow_protocol::RECOVERY_PING)).await?;
+            self.negotiate().await?;
             Ok(true)
         }
     }
@@ -801,6 +1051,15 @@ mod runtime {
         }
     }
     impl Hook {
+        async fn interrupt(&mut self, state: &Shared) {
+            let now = std::time::Instant::now();
+            change(state, |s| {
+                s.start_ipc_incident(now);
+                s.ipc_recovering = true;
+            });
+            self.begin_resume().await;
+        }
+
         async fn begin_resume(&mut self) {
             if self.recovering_since.is_none(){
                 self.recovering_since=Some(Instant::now());
@@ -812,7 +1071,7 @@ mod runtime {
         async fn resume_candidate(mut socket:TcpStream,pid:u32,nonce:Token,steam_id:u64,epoch:u64,session:crate::client_io::Session)->io::Result<TcpStream> {
             timeout(Duration::from_millis(500),async {
                 match read(&mut socket).await? {
-                    Message::IpcResume{nonce:n,pid:p,steam_id:s,epoch:e,received} if n==nonce&&p==pid&&s==steam_id&&e==epoch=>session.acknowledge(received)?,
+                    Message::IpcResume{nonce:n,pid:p,steam_id:s,epoch:e,received} if n==nonce&&p==pid&&s==steam_id&&e==epoch=>session.resume_acknowledge(received)?,
                     _=>return Err(io::Error::new(io::ErrorKind::PermissionDenied,"IPC resume identity mismatch")),
                 }
                 write(&mut socket,&Message::SessionAck(session.received())).await?;
@@ -961,17 +1220,46 @@ mod runtime {
         pending: &mut Option<Launch>,
         network: &mut Network,
     ) {
+        let had_game = hook.is_some();
+        if had_game { network.sample(hook.as_ref()); }
         if let Some(mut link) = hook.take() {
             log("INFO", "ipc", "stopping Hook and clearing game binding");
             let _ = link.send(&Message::Stop).await;
         }
         *pending = None;
-        let _ = network
+        let unbound = network
             .send(&Message::Bind {
                 steam_id: 0,
                 epoch: 0,
             })
             .await;
+        if let Err(error) = unbound {
+            // 解绑是身份屏障。不能让仍在使用旧身份的连接静默接纳新一局。
+            network.writer.report_failure(io::Error::new(
+                io::ErrorKind::InvalidData, format!("game binding could not be cleared: {error}"),
+            ));
+        }
+        if had_game {
+            network.sample(None);
+            network.last_incoming_at = None;
+            network.diagnostics.members(network.client_id, &[]);
+            if let Some(state) = &network.observer {
+                change(state, |s| {
+                    s.end_incident_game(std::time::Instant::now());
+                    s.clear_game();
+                    s.path_diagnostics.peers.clear();
+                    s.path_diagnostics.omitted = 0;
+                    // Relay 的解绑通知可能仍在路上，此时本机已经没有能接收旧代数据的游戏。
+                    if let Some(own) = s.peers.iter_mut().find(|p| p.is_self) {
+                        own.steam_id = 0;
+                        own.game_epoch = 0;
+                        own.ready = false;
+                        own.status = None;
+                        own.status_updated = None;
+                    }
+                });
+            }
+        }
     }
 
     pub async fn run(
@@ -1087,8 +1375,10 @@ mod runtime {
                 &state,
             )
             .await;
-            let _ = network.send(&Message::Leave).await;
-            let _ = network.writer.drain().await;
+            if !network.recovering {
+                let _ = network.send(&Message::Leave).await;
+                let _ = network.writer.drain().await;
+            }
             if let Err(error) = &result {
                 log("ERROR", "connection ended", &error.to_string());
             }
@@ -1096,12 +1386,18 @@ mod runtime {
                 break;
             }
             if let Err(error) = &result {
-                change(&state, |s| {
-                    s.disconnects += 1;
-                    s.last_disconnect_at = Some(std::time::Instant::now());
-                });
                 if let Some(failure) = RelayFailure::from_error(error) {
                     status(&state, Phase::Failed, failure.hint());
+                    return;
+                }
+                if network.recovery_deadline.is_some() {
+                    // 恢复耗尽、确认位置无效或恢复中断都不是服务器授权重新入组。
+                    let detail = if error.kind() == io::ErrorKind::TimedOut {
+                        crate::text!("原会话恢复超时。请检查网络后重新启用联机。", "Session recovery timed out. Check your network and go online again.")
+                    } else {
+                        crate::text!("无法安全恢复原会话。请查看诊断后重新启用联机。", "The original session could not be safely restored. Check diagnostics and go online again.")
+                    };
+                    status(&state, Phase::Failed, detail);
                     return;
                 }
                 if error.kind() == io::ErrorKind::PermissionDenied
@@ -1145,6 +1441,8 @@ mod runtime {
         let mut clock = interval(Duration::from_millis(250));
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let since = Instant::now();
+        let mut heartbeats = Heartbeats::new(since);
+        let mut previous_tick = std::time::Instant::now();
         let mut status_since = since;
         let mut last_ping = Instant::now() - Duration::from_secs(1);
         let mut last_stats = Instant::now();
@@ -1158,61 +1456,85 @@ mod runtime {
         let mut relay_recovery:Option<Task<io::Result<RelayRecovery>>>=None;
         // 验证完成前旧游戏可能已经退出，结果仍须属于当前这次接入。
         let mut ipc_recovery: Option<(u64, Task<io::Result<TcpStream>>)> = None;
+        network.observer = Some(state.clone());
         let result = async {
-            network.send(&Message::Ping(netburrow_protocol::DIAGNOSTICS_PING)).await?;
-            network.send(&Message::Ping(netburrow_protocol::RECOVERY_PING)).await?;
+            network.negotiate().await?;
             loop {
+                if *stop.borrow() { return Ok(()); }
                 tokio::select! {
                     _ = stop.changed() => return Ok(()),
                     recovered=async {match relay_recovery.as_mut(){Some(task)=>task.await,None=>std::future::pending().await}}=>{
                         relay_recovery=None;
                         let recovery=recovered.map_err(io::Error::other)??;
+                        if *stop.borrow() { return Ok(()); }
+                        let confirmed_at = std::time::Instant::now();
+                        if pending.as_ref().is_some_and(|p| *p.monitor.borrow() == ProcessState::Exited) {
+                            disconnect_hook(&mut hook, &mut pending, network).await;
+                            status(state, Phase::WaitingForGame, crate::text!("游戏已退出，等待从 Steam 启动", "Game exited. Start it again from Steam"));
+                        }
                         let rejoined=network.finish_recovery(recovery,&mut hook).await?;
-                        network.bind_udp().await?;
+                        let mut local_failure = false;
                         change(state, |s| {
                             s.relay_recoveries += 1;
                             s.relay_recovering = false;
-                            s.clear_hook_health();
                             if rejoined { s.clear_relay(); } else { s.clear_latency(); }
+                            s.recovery.confirmed(confirmed_at, rejoined);
+                            local_failure = matches!(s.phase, Phase::RestartRequired | Phase::Failed);
                         });
+                        // 恢复确认只表示会话接续。继续等真正属于新通路的心跳，不借用握手估算 RTT。
+                        let now = Instant::now();
+                        heartbeats.reset(now);
+                        network.send(&heartbeats.request(now)).await?;
+                        last_ping = now;
                         // 失联期间无法收到成员状态，不能用恢复耗时判断服务器能力。
                         if rejoined || !status_supported { status_since = Instant::now(); }
                         if rejoined {
                             peers.clear();status_supported=false;
                             last_report=Instant::now()-Duration::from_secs(3);
                             log("WARN","relay recovery","Relay allowed fresh join; keeping Hook and rebinding current game; old Relay replay data discarded");
-                            status(state,if hook.is_some(){Phase::Attaching}else{Phase::WaitingForGame},crate::text!("已重新连接，正在恢复游戏接入；请确认游戏是否继续推进", "Reconnected. Restoring game connection; check whether gameplay resumes"));
                         } else {
-                            log("INFO","relay recovery","original session resumed; pending reliable frames replayed with duplicate suppression");
-                            let phase = match hook.as_ref() {
-                                Some(h) if h.acknowledged => Phase::Ready,
-                                Some(_) => Phase::Attaching,
-                                None if pending.is_some() => Phase::Attaching,
-                                None => Phase::WaitingForGame,
-                            };
-                            status(state, phase, crate::text!("原会话已恢复，请确认游戏是否继续推进", "Previous session restored. Check whether gameplay resumes"));
+                            log("INFO","relay recovery","original session resumed; replaying unacknowledged records");
+                        }
+                        // 公网恢复不能清除或延长本地 IPC 的独立恢复窗口。
+                        if !local_failure {
+                            if hook.as_ref().is_some_and(|h| h.acknowledged) {
+                                status(state, Phase::Ready, crate::text!("服务器已连上，本机游戏仍接入。请确认画面是否继续。", "Server connected. Local game still attached. Check whether play continues."));
+                            } else if hook.is_some() || pending.is_some() {
+                                status(state, Phase::Attaching, crate::text!("服务器已连上，正在恢复本机游戏接入。", "Server connected. Restoring local game access."));
+                            } else if status_supported {
+                                status(state, Phase::WaitingForGame, crate::text!("已连接，请从 Steam 启动游戏", "Connected. Start the game from Steam"));
+                            } else {
+                                status(state, Phase::Connecting, crate::text!("已连接，正在等待成员状态…", "Connected. Waiting for member status…"));
+                            }
                         }
                     }
                     event = network.events.recv(), if relay_recovery.is_none() => {
                         match event {
                             Some(NetworkEvent::Tcp(Message::Members(members))) => {
-                                log("INFO", "members", &format!("online={} game_bound={}", members.len(), members.iter().filter(|p| p.steam_id != 0).count()));
+                                note(NetworkNote::Members(members.len(), members.iter().filter(|p| p.steam_id != 0).count()));
                                 peers = members;
-                                network.diagnostics.members(network.client_id, &peers);
+                                // 原会话可能先重放旧成员屏障。仍按原顺序交给下游，但本机观测不能把
+                                // 已退出游戏的通路重新算到当前窗口，也不能在旧代上启动新探测。
+                                let current_binding = hook.as_ref().is_some_and(|h| peers.iter().any(|p|
+                                    p.client_id == network.client_id && p.steam_id == h.steam_id && p.epoch == h.epoch
+                                ));
+                                network.diagnostics.members(network.client_id, if current_binding { &peers } else { &[] });
                                 // 路径只标记成员编号，须与包含游戏代次的成员列表同时发布。
                                 let paths = network.diagnostics.snapshot(std::time::Instant::now());
                                 change(state, |s| {
                                     s.path_diagnostics = paths;
                                     let old = std::mem::take(&mut s.peers);
                                     s.peers = peers.iter().map(|p| {
-                                        let previous = old.iter().find(|old| old.client_id == p.client_id && old.game_epoch == p.epoch);
-                                        PeerInfo { client_id:p.client_id, game_epoch:p.epoch, steam_id:p.steam_id, ready:p.steam_id != 0, is_self:p.client_id == network.client_id,
+                                        let is_self = p.client_id == network.client_id;
+                                        let (steam_id, game_epoch) = if is_self && !current_binding { (0, 0) } else { (p.steam_id, p.epoch) };
+                                        let previous = old.iter().find(|old| old.client_id == p.client_id && old.game_epoch == game_epoch);
+                                        PeerInfo { client_id:p.client_id, game_epoch, steam_id, ready:steam_id != 0, is_self,
                                             status:previous.and_then(|p| p.status.clone()), status_updated:previous.and_then(|p| p.status_updated) }
                                     }).collect();
                                 });
                                 if let Some(h) = hook.as_mut() {
                                     let was_bound = h.bound;
-                                    h.bound = peers.iter().any(|p| p.client_id == network.client_id && p.steam_id == h.steam_id && p.epoch == h.epoch);
+                                    h.bound = current_binding;
                                     if h.bound && !was_bound { network.udp_bound = false; network.bind_udp().await?; }
                                     h.send(&Message::Members(peers.clone())).await?;
                                     if h.ready && h.bound && !h.acknowledged { h.send(&Message::IpcReady).await?; h.acknowledged = true; status(state, Phase::Ready, crate::text!("本机游戏已接入。等好友也接入后，再在游戏中邀请。", "Your game is connected. Once your friends are connected too, invite them in-game.")); }
@@ -1220,7 +1542,9 @@ mod runtime {
                                 }
                             }
                             Some(NetworkEvent::Tcp(Message::Statuses(reports))) => {
-                                if !status_supported && hook.is_none() && pending.is_none() {
+                                if !status_supported && hook.is_none() && pending.is_none()
+                                    && !matches!(state.lock().unwrap_or_else(|p| p.into_inner()).phase, Phase::RestartRequired | Phase::Failed)
+                                {
                                     if seen.is_empty() {
                                         status(state, Phase::WaitingForGame, crate::text!("已连接，请从 Steam 启动游戏", "Connected. Start the game from Steam"));
                                     } else {
@@ -1233,34 +1557,48 @@ mod runtime {
                             Some(NetworkEvent::Tcp(Message::DiagnosticsPeers(members))) => network.diagnostics.capabilities(members),
                             Some(NetworkEvent::Tcp(Message::RecoveryOffer(key))) => {
                                 network.resume_key = Some(key);
-                                change(state, |s| s.relay_recovery_negotiated = true);
+                                change(state, |s| {
+                                    s.relay_recovery_negotiated = true;
+                                    s.fast_resume_negotiated = network.fast_resume;
+                                });
                                 log("INFO", "relay recovery", "original session recovery negotiated");
                             }
                             Some(NetworkEvent::Tcp(Message::PeerProbe(probe))) => {
                                 if let Some(reply) = network.diagnostics.probe(probe, std::time::Instant::now()) { network.send(&Message::PeerProbe(reply)).await?; }
                             }
                             Some(NetworkEvent::Tcp(Message::Data(packet))) => {
-                                network.diagnostics.receive(&packet);
+                                network.diagnostics.receive(&packet, false);
                                 deliver(packet, false, &peers, &mut hook, state).await?;
                             }
                             Some(NetworkEvent::Udp(packet)) => {
-                                network.diagnostics.receive(&packet);
+                                network.diagnostics.receive(&packet, true);
                                 deliver(packet, true, &peers, &mut hook, state).await?;
                             }
-                            Some(NetworkEvent::Tcp(Message::Pong(netburrow_protocol::DIAGNOSTICS_PING))) => {},
-                            Some(NetworkEvent::Tcp(Message::Pong(netburrow_protocol::RECOVERY_PING))) => {},
-                            Some(NetworkEvent::Tcp(Message::Pong(sequence))) => {
-                                let ping = (since.elapsed().as_millis() as u64).saturating_sub(sequence);
-                                let gap = state.lock().unwrap_or_else(|p| p.into_inner()).last_pong_at.map(|t| t.elapsed().as_millis());
-                                if ping >= 500 || gap.is_some_and(|ms| ms >= 2500) {
-                                    crate::diagnostics::network_history(&[format!("relay pong delayed rtt_ms={ping} previous_pong_gap_ms={gap:?}")]);
+                            Some(NetworkEvent::Tcp(Message::Pong(FAST_RESUME_OFFER))) => {
+                                if !network.fast_resume {
+                                    network.send(&Message::Ping(FAST_RESUME_ENABLE)).await?;
+                                    network.fast_resume = true;
+                                    change(state, |s| s.fast_resume_negotiated = s.relay_recovery_negotiated);
+                                    log("INFO", "relay recovery", "fast handoff offered; opt-in sent");
                                 }
+                            }
+                            Some(NetworkEvent::Tcp(Message::Pong(DIAGNOSTICS_PING | RECOVERY_PING | FAST_RESUME_PING | FAST_RESUME_ENABLE))) => {},
+                            Some(NetworkEvent::Tcp(Message::Pong(sequence))) => {
+                                let Some(ping) = heartbeats.reply(sequence, Instant::now()) else { continue; };
+                                network.recovery_deadline = None;
+                                let now = std::time::Instant::now();
+                                let mut gap = None;
                                 change(state, |s| {
+                                    gap = s.last_pong_at.map(|t| now.saturating_duration_since(t).as_millis());
                                     s.ping_ms = Some(ping);
-                                    s.last_pong_at = Some(std::time::Instant::now());
+                                    s.last_pong_at = Some(now);
+                                    s.recovery.round_trip(now);
                                     s.rtt_samples.push_back(ping);
                                     if s.rtt_samples.len() > 20 { s.rtt_samples.pop_front(); }
                                 });
+                                if ping >= 500 || gap.is_some_and(|ms| ms >= 2500) {
+                                    note(NetworkNote::DelayedPong { rtt_ms: ping, gap_ms: gap });
+                                }
                             }
                             Some(NetworkEvent::Tcp(Message::Ping(value))) => network.send(&Message::Pong(value)).await?,
                             Some(NetworkEvent::UdpBound) if network.udp.is_some() => { network.udp_bound = true; log("INFO", "udp", "endpoint bound; unreliable packets may use UDP"); }
@@ -1274,6 +1612,7 @@ mod runtime {
                                 log("WARN", "relay peer disconnected", relay_reason(&reason));
                                 // Members is authoritative for peer cleanup; these errors carry no target identity.
                                 let phase = state.lock().unwrap_or_else(|p| p.into_inner()).phase;
+                                if matches!(phase, Phase::RestartRequired | Phase::Failed) { continue; }
                                 status(state, phase, if reason == "target connection is slow" {
                                     crate::text!("对方因拥堵断开，本机仍在线；等待重新加入。", "Peer disconnected due to congestion. You are still online; waiting for them to rejoin.")
                                 } else {
@@ -1298,17 +1637,17 @@ mod runtime {
                                 }); return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Relay rejected state"));
                             }
                             Some(NetworkEvent::Closed) | None => {
-                                crate::diagnostics::network_history(&["relay interrupted reason=closed".into()]);
-                                relay_recovery=Some(network.begin_resume(settings.server.clone(),stop.clone()).await?);
-                                change(state, Snapshot::begin_relay_recovery);
-                                status(state,Phase::Connecting,crate::text!("连接中断，正在恢复会话；游戏接入暂时保留", "Disconnected. Restoring session; game connection retained for now"));
+                                note(NetworkNote::Closed);
+                                relay_recovery = Some(network.interrupt(
+                                    &settings.server, stop, hook.as_ref(), RecoveryReason::Closed,
+                                ).await?);
                             }
                             Some(NetworkEvent::Fault(e))=>{
-                                crate::diagnostics::network_history(&[format!("relay interrupted reason=read_fault kind={:?} os_error={:?}", e.kind(), e.raw_os_error())]);
+                                note(NetworkNote::ReadFault(e.kind(), e.raw_os_error()));
                                 if !recoverable(&e){return Err(RelayFailure::response_error(e));}
-                                relay_recovery=Some(network.begin_resume(settings.server.clone(),stop.clone()).await?);
-                                change(state, Snapshot::begin_relay_recovery);
-                                status(state,Phase::Connecting,crate::text!("连接中断，正在恢复会话；游戏接入暂时保留", "Disconnected. Restoring session; game connection retained for now"));
+                                relay_recovery = Some(network.interrupt(
+                                    &settings.server, stop, hook.as_ref(), RecoveryReason::Read,
+                                ).await?);
                             }
                             _ => return Err(RelayFailure::Protocol.error()),
                         }
@@ -1352,7 +1691,8 @@ mod runtime {
                     recovered=async {match ipc_recovery.as_mut(){Some((epoch, task))=>(*epoch, task.await),None=>std::future::pending().await}}=>{
                         ipc_recovery=None;
                         if let (epoch, Ok(Ok(socket))) = recovered
-                            && let Some(h) = hook.as_mut().filter(|h| h.epoch == epoch && h.recovering_since.is_some())
+                            && let Some(h) = hook.as_mut().filter(|h| h.epoch == epoch
+                                && h.recovering_since.is_some_and(|t| t.elapsed() < Duration::from_secs(3)))
                         {
                             h.finish_resume(socket);
                             change(state, |s| { s.clear_hook_health(); s.ipc_recovering = false; s.ipc_recoveries += 1; });
@@ -1377,9 +1717,15 @@ mod runtime {
                             }
                             Some(Ok(Message::IpcHealth(mut health))) => {
                                 health.peers.retain(|h|peers.iter().any(|p|p.steam_id==h.peer && p.epoch==h.epoch));
+                                let now = std::time::Instant::now();
                                 change(state, |s| {
+                                    if let Some(previous_at) = s.hook_health_at
+                                        && s.hook_health.as_ref().is_some_and(|previous| health.consumed > previous.consumed)
+                                    {
+                                        s.recovery.game_consumed(previous_at, now);
+                                    }
                                     s.hook_health = Some(health);
-                                    s.hook_health_at = Some(std::time::Instant::now());
+                                    s.hook_health_at = Some(now);
                                 });
                             }
                             Some(Ok(Message::IpcPeerFault {peer,epoch})) => {
@@ -1398,10 +1744,8 @@ mod runtime {
                                 if let Some(Err(error)) = ended { log("ERROR", "ipc disconnected", &error.to_string()); }
                                 else { log("INFO", "ipc disconnected", "Hook stopped or reader channel closed"); }
                                 if recover {
-                                    if let Some(h)=hook.as_mut(){
-                                        change(state, |s| s.ipc_recovering = true);
-                                        h.begin_resume().await;
-                                    }
+                                    network.sample(hook.as_ref());
+                                    if let Some(h) = hook.as_mut() { h.interrupt(state).await; }
                                     log("WARN","ipc recovery","waiting up to 3s for original Hook to reconnect");
                                 }
                                 else {disconnect_hook(&mut hook, &mut pending, network).await;status(state, Phase::RestartRequired, crate::text!("游戏接入已停止，请重开游戏", "Game connection stopped. Restart the game"));}
@@ -1410,6 +1754,10 @@ mod runtime {
                         }
                     }
                     _ = clock.tick() => {
+                        let tick = std::time::Instant::now();
+                        network.metrics.tick(previous_tick, tick);
+                        previous_tick = tick;
+                        network.sample(hook.as_ref());
                         if !network.recovering {
                             for probe in network.diagnostics.tick(std::time::Instant::now()) { network.send(&Message::PeerProbe(probe)).await?; }
                             let paths = network.diagnostics.snapshot(std::time::Instant::now());
@@ -1417,18 +1765,18 @@ mod runtime {
                         }
                         if relay_recovery.is_none() {
                             if let Err(e)=network.writer.check() {
-                                crate::diagnostics::network_history(&[format!("relay interrupted reason=write_fault kind={:?} os_error={:?}", e.kind(), e.raw_os_error())]);
+                                note(NetworkNote::WriteFault(e.kind(), e.raw_os_error()));
                                 if !recoverable(&e){return Err(e);}
-                                relay_recovery=Some(network.begin_resume(settings.server.clone(),stop.clone()).await?);
-                                change(state, Snapshot::begin_relay_recovery);
-                                status(state,Phase::Connecting,crate::text!("发送中断，正在恢复会话；游戏接入暂时保留", "Sending interrupted. Restoring session; game connection retained for now"));
+                                relay_recovery = Some(network.interrupt(
+                                    &settings.server, stop, hook.as_ref(), RecoveryReason::Write,
+                                ).await?);
                             }
                         }
                         while let Some((peer,epoch))=network.writer.queue.fault() { if let Some(h)=hook.as_mut() {h.fail_peer(peer,epoch)?;} }
                         let ipc_error=hook.as_ref().filter(|h|h.recovering_since.is_none()).and_then(|h|h.writer.check().err().or_else(||(h.input.age()>=IPC_TIMEOUT).then(||io::Error::new(io::ErrorKind::TimedOut,"IPC liveness deadline"))));
                         if let Some(error)=ipc_error {
                             log("ERROR","ipc interrupted",&error.to_string());
-                            if recoverable(&error) {if let Some(h)=hook.as_mut(){h.begin_resume().await;}}
+                            if recoverable(&error) {if let Some(h)=hook.as_mut(){h.interrupt(state).await;}}
                             else {disconnect_hook(&mut hook,&mut pending,network).await;status(state,Phase::RestartRequired,crate::text!("游戏接入无法恢复，请重开游戏", "Game connection cannot recover. Restart the game"));}
                         }
                         if hook.as_ref().is_some_and(|h|h.recovering_since.is_some_and(|t|t.elapsed()>=Duration::from_secs(3))) {
@@ -1456,30 +1804,21 @@ mod runtime {
                             last_report = Instant::now();
                         }
                         if last_stats.elapsed() >= Duration::from_secs(10) {
-                            change(state, |s| log("INFO", "traffic", &format!("sent={} received={} udp_sent={} udp_received={} ping_ms={:?} udp_bound={}", s.sent, s.received, s.udp_sent, s.udp_received, s.ping_ms, network.udp_bound)));
-                            let health=state.lock().unwrap_or_else(|p|p.into_inner()).hook_health.clone();
-                            if let Some(h)=health {log("INFO","hook health",&format!("send_calls={} rejected={} read_calls={} consumed={} dropped={} lock_busy={} queued_packets={} queued_bytes={} oldest_ms={} interface_changed={}",h.send_calls,h.send_rejected,h.read_calls,h.consumed,h.dropped,h.lock_busy,h.queued_packets,h.queued_bytes,h.oldest_ms,h.interface_changed));}
-                            let peer_lines=super::peer_diagnostic_lines(&state.lock().unwrap_or_else(|p|p.into_inner()));
-                            for line in peer_lines {log("INFO","peer health",&line);}
-                            if !network.recovering {
-                                let path_lines = network.diagnostics.snapshot(std::time::Instant::now()).lines();
-                                crate::diagnostics::record_batch("INFO", path_lines.iter().map(|line| ("network diagnostics", line.as_str())));
-                            }
                             let drops=network.events.tcp.dropped()+network.events.udp.dropped()+network.writer.queue.dropped()+hook.as_ref().map_or(0,|h|h.input.dropped()+h.writer.queue.dropped());
-                            log("INFO","local handoff",&format!("unreliable_dropped={drops}"));
+                            super::client_log::periodic(state, network.udp_bound, drops);
                             last_stats = Instant::now();
                         }
-                        if relay_recovery.is_none() && network.events.tcp.pong_age() > Duration::from_secs(15) {
-                            crate::diagnostics::network_history(&[format!("relay interrupted reason=heartbeat_timeout pong_age_ms={}", network.events.tcp.pong_age().as_millis())]);
+                        if relay_recovery.is_none() && heartbeats.last_reply.elapsed() > Duration::from_secs(15) {
+                            note(NetworkNote::HeartbeatTimeout(heartbeats.last_reply.elapsed().as_millis()));
                             change(state, |s| s.heartbeat_timeouts += 1);
-                            relay_recovery=Some(network.begin_resume(settings.server.clone(),stop.clone()).await?);
-                            change(state, Snapshot::begin_relay_recovery);
-                            status(state,Phase::Connecting,crate::text!("心跳超时，正在恢复会话；游戏接入暂时保留", "Heartbeat timed out. Restoring session; game connection retained for now"));
+                            relay_recovery = Some(network.interrupt(
+                                &settings.server, stop, hook.as_ref(), RecoveryReason::Heartbeat,
+                            ).await?);
                         }
-                        if last_ping.elapsed() >= Duration::from_secs(1) {
-                            network.send(&Message::Ping(since.elapsed().as_millis() as u64)).await?;
-                            if settings.transport == Transport::Udp && !network.udp_bound { network.bind_udp().await?; }
+                        if relay_recovery.is_none() && last_ping.elapsed() >= Duration::from_secs(1) {
                             last_ping = Instant::now();
+                            network.send(&heartbeats.request(last_ping)).await?;
+                            if settings.transport == Transport::Udp && !network.udp_bound { network.bind_udp().await?; }
                         }
                         // Confirm the Relay extension before attaching a game to an old server.
                         if !status_supported {
@@ -1516,7 +1855,12 @@ mod runtime {
                             }
                             let process_state=*p.monitor.borrow();
                             let unknown=matches!(process_state,ProcessState::Unknown(_));
-                            change(state,|s| {if s.process_unknown!=unknown {log("WARN","process monitor",&format!("state={process_state:?}"));}s.process_unknown=unknown;});
+                            let mut changed = false;
+                            change(state, |s| {
+                                changed = s.process_unknown != unknown;
+                                s.process_unknown = unknown;
+                            });
+                            if changed { super::client_log::process_state(process_state); }
                             if process_state==ProcessState::Exited {
                                 disconnect_hook(&mut hook, &mut pending, network).await;
                                 status(state, Phase::WaitingForGame, crate::text!("游戏已退出，等待从 Steam 启动", "Game exited. Start it again from Steam"));
@@ -1566,10 +1910,30 @@ mod runtime {
         if let Some(task) = discovery {
             task.abort();
         }
-        if let Some(task)=relay_recovery {task.abort();}
-        if let Some((_, task))=ipc_recovery {task.abort();}
-        change(state, |s| { s.clear_game(); s.clear_relay(); });
+        if let Some(task) = relay_recovery {
+            task.abort();
+            // 恢复工作会发布可达性，结束后才能固定终态，不能让迟到的等待答复盖过用户停止。
+            let _ = task.await;
+        }
+        if let Some((_, task)) = ipc_recovery { task.abort(); }
+        let end = if *stop.borrow() || result.is_ok() {
+            RecoveryEnd::Cancelled
+        } else if network.recovery_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            RecoveryEnd::Exhausted
+        } else {
+            RecoveryEnd::Failed
+        };
+        change(state, |s| {
+            let now = std::time::Instant::now();
+            if result.is_err() && !*stop.borrow() && !s.relay_recovering && !s.recovery.awaiting_pong() {
+                s.disconnects += 1;
+                s.last_disconnect_at = Some(now);
+            }
+            s.recovery.finish(now, end);
+        });
+        if hook.is_none() { network.sample(None); }
         disconnect_hook(&mut hook, &mut pending, network).await;
+        change(state, |s| { s.clear_game(); s.clear_relay(); });
         result
     }
 

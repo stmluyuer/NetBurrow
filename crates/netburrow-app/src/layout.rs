@@ -127,12 +127,15 @@ impl NetBurrowApp {
             || self.view.preview_phase.is_some_and(|phase| phase != Phase::Stopped);
         let checking = self.preflight.is_some();
         let phase = self.current_phase();
+        let notice = self.client.as_ref().and_then(|_| self.last_snapshot.home_notice(Instant::now()));
+        let waiting = notice.is_some_and(|(finding, _, _)|
+            matches!(finding, netburrow_core::Finding::Interrupted | netburrow_core::Finding::Attention));
         let (status, tone) = if checking {
             (netburrow_core::text!("正在检查…", "Checking…"), Tone::Neutral)
         } else {
             self.status_label()
         };
-        let (illustration, title) = if checking {
+        let (illustration, title) = if checking || waiting {
             (art::Art::Connecting, status)
         } else {
             match phase {
@@ -150,6 +153,8 @@ impl NetBurrowApp {
                 netburrow_core::text!("正在检查服务器与游戏设置", "Checking server and game settings")
             }
             .into()
+        } else if let Some((_, _, action)) = notice {
+            action.to_owned()
         } else if phase == Phase::Stopped {
             if self.settings.allow_late_hook {
                 netburrow_core::text!("启用后，在游戏主菜单接入", "Go online, then attach from the game main menu")
@@ -219,7 +224,7 @@ impl NetBurrowApp {
                             .wrap(),
                         );
                     }
-                    if phase == Phase::Ready && !checking {
+                    if phase == Phase::Ready && !checking && !waiting {
                         let (quality, reason) =
                             netburrow_core::connection_quality(&self.last_snapshot, Instant::now());
                         let (label, quality_tone) = match quality {
@@ -246,7 +251,7 @@ impl NetBurrowApp {
                     }
                 });
             });
-            if phase == Phase::Ready && self.last_snapshot.rtt_samples.len() >= 2 {
+            if phase == Phase::Ready && !waiting && self.last_snapshot.rtt_samples.len() >= 2 {
                 let samples: Vec<u64> = self.last_snapshot.rtt_samples.iter().copied().collect();
                 widgets::sparkline(ui, &samples, Vec2::new(ui.available_width(), 24.0), ink.gamma_multiply(0.6));
             }
@@ -656,10 +661,11 @@ fn member_row(ui: &mut egui::Ui, peer: &netburrow_core::PeerInfo) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let chip = widgets::status_chip(ui, status, tone);
             if report.is_none() || stale {
-                chip.on_hover_text(netburrow_core::text!(
-                    "尚无近期状态，无法确认游戏是否接入。请这位朋友查看本机提示。",
-                    "No recent status. Ask this friend to check whether their game is attached."
-                ));
+                let hint = peer.status_updated.filter(|_| stale).map_or_else(
+                    || netburrow_core::text!("尚无近期状态，无法确认游戏是否接入。", "No recent report. Game attachment is unknown.").to_owned(),
+                    |at| netburrow_core::text_format!("上次报告为 {} 秒前，当前状态未知。", "Last report {}s ago. Current status unknown.", at.elapsed().as_secs()),
+                );
+                chip.on_hover_text(hint);
             }
             ui.label(RichText::new(ping).size(13.0).color(pal().muted))
                 .on_hover_text(netburrow_core::text!("成员到服务器的往返延迟，不代表玩家间延迟", "Round-trip latency from this member to the server, not between players"));

@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{Settings, Snapshot};
@@ -12,7 +12,7 @@ const LOG_TAIL: u64 = 128 * 1024;
 
 /// A user-observed stall, not an automatic assertion that the game is deadlocked.
 pub fn export_freeze_report(settings: &Settings, snapshot: &Snapshot) -> Result<PathBuf, String> {
-    write_freeze_report(build_report(&crate::diagnostics::directory(), settings, snapshot))
+    write_freeze_report(build_report(&crate::diagnostics::directory(), settings, snapshot, true))
 }
 
 pub fn export_lan_freeze_report(snapshot: &crate::lan::LanSnapshot) -> Result<PathBuf, String> {
@@ -20,7 +20,7 @@ pub fn export_lan_freeze_report(snapshot: &crate::lan::LanSnapshot) -> Result<Pa
 }
 
 fn write_freeze_report(mut report: String) -> Result<PathBuf, String> {
-    crate::diagnostics::record(
+    crate::client::client_log::record(
         "INFO",
         "freeze marker",
         "user reported gameplay not advancing; capturing diagnostics",
@@ -33,8 +33,8 @@ fn write_freeze_report(mut report: String) -> Result<PathBuf, String> {
         .map_err(|error| crate::text_format!("无法导出诊断：{error}", "Cannot export diagnostics: {error}"))
 }
 
-fn report_header(mode: &str) -> String {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+fn report_header(mode: &str, at: SystemTime) -> String {
+    let stamp = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let sec = stamp.as_secs();
     let time = format!("{:02}:{:02}:{:02}.{:03} UTC", (sec / 3600) % 24, (sec / 60) % 60,
         sec % 60, stamp.subsec_millis());
@@ -64,7 +64,7 @@ pub fn export_lan_report(snapshot: &crate::lan::LanSnapshot) -> Result<PathBuf, 
 
 fn build_lan_report(snapshot: &crate::lan::LanSnapshot) -> String {
     use std::fmt::Write as _;
-    let mut report = report_header("LAN");
+    let mut report = report_header("LAN", SystemTime::now());
     for line in snapshot.source_summary() {
         let _ = writeln!(report, "{line}");
     }
@@ -100,7 +100,7 @@ fn export_to(
     settings: &Settings,
     snapshot: &Snapshot,
 ) -> io::Result<PathBuf> {
-    write_report(destination, &build_report(logs, settings, snapshot))
+    write_report(destination, &build_report(logs, settings, snapshot, false))
 }
 
 fn write_report(destination: &Path, report: &str) -> io::Result<PathBuf> {
@@ -148,13 +148,32 @@ fn log_secrets(settings: &Settings, snapshot: &Snapshot) -> Vec<String> {
 /// 归档兼容环境日志和原生日志时，与诊断报告使用相同的过滤规则。
 #[cfg(target_os = "macos")]
 pub fn redact_mac_log(text: &str, settings: &Settings, snapshot: &Snapshot) -> String {
-    redact(text, &log_secrets(settings, snapshot))
+    snapshot.redact_diagnostic_log(text, settings)
 }
 
-fn write_session_brief(out: &mut String, snapshot: &Snapshot) {
+impl Snapshot {
+    /// 普通归档日志与文本诊断使用完全相同的过滤口径，不处理单独授权的闪退转储。
+    pub fn redact_diagnostic_log(&self, text: &str, settings: &Settings) -> String {
+        redact(text, &log_secrets(settings, self))
+    }
+}
+
+fn write_session_brief(out: &mut String, snapshot: &Snapshot, now: Instant, stamp: SystemTime, manual: bool) {
     use std::fmt::Write as _;
-    let brief = crate::SessionBrief::from_snapshot(snapshot, std::time::Instant::now());
-    let _ = writeln!(out, "{}\n{}\n{}", brief.title, brief.action, brief.coverage);
+    let brief = crate::SessionBrief::from_snapshot(snapshot, now);
+    let incident = snapshot.incident_brief(now);
+    if !incident.headline.is_empty() {
+        let _ = writeln!(out, "{}\n{}\n{}", incident.headline, incident.first, incident.directions);
+    } else if manual {
+        out.push_str(crate::text!(
+            "玩家手动标记。没有自动识别到等待起点，不能据此排除短卡。\n",
+            "Manual marker. No wait onset was detected automatically; a brief freeze is still possible.\n"
+        ));
+        if !brief.traffic.is_empty() { let _ = writeln!(out, "{}", brief.traffic); }
+    }
+    let _ = writeln!(out, "{} · {}\n", brief.title, brief.action);
+    out.push_str(&report_header(crate::text!("原版", "Original"), stamp));
+    let _ = writeln!(out, "{}", brief.coverage);
     for line in [&brief.relay, &brief.traffic, &brief.recovery] {
         if !line.is_empty() {
             let _ = writeln!(out, "{line}");
@@ -165,6 +184,11 @@ fn write_session_brief(out: &mut String, snapshot: &Snapshot) {
             crate::text!("本次服务器会话已协商恢复能力。\n", "Relay session recovery was negotiated.\n")
         } else {
             crate::text!("本次服务器会话的恢复能力尚未确认。\n", "Relay session recovery is unconfirmed.\n")
+        });
+        out.push_str(if snapshot.fast_resume_negotiated {
+            crate::text!("快速交接：已协商。\n", "Fast handoff: negotiated.\n")
+        } else {
+            crate::text!("快速交接：尚未确认，仍按普通流程恢复。\n", "Fast handoff: unconfirmed; standard recovery applies.\n")
         });
     }
     if !brief.members.is_empty() {
@@ -187,12 +211,18 @@ fn write_session_brief(out: &mut String, snapshot: &Snapshot) {
         }
     }
     out.push_str(crate::text!("\n--- 详细记录 ---\n", "\n--- Details ---\n"));
+    snapshot.write_incident_details(out, &incident, now);
 }
 
-fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot) -> String {
+fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot, manual: bool) -> String {
+    // 直接调用导出 API 时也固定一次快照；后台打包已经在点击时固定，不再重复计量。
+    let mut captured = snapshot.clone();
+    captured.pin_diagnostics();
+    let snapshot = &captured;
+    let (now, stamp) = snapshot.pinned_time().expect("diagnostic snapshot pinned");
     let secrets = log_secrets(settings, snapshot);
-    let mut result = report_header(crate::text!("原版", "Original"));
-    write_session_brief(&mut result, snapshot);
+    let mut result = String::new();
+    write_session_brief(&mut result, snapshot, now, stamp, manual);
     result.push_str(&crate::text_format!(
         "状态：{:?}\n成员数：{}\n发送：{}\n接收：{}\nUDP 发送：{}\nUDP 接收：{}\n延迟毫秒：{:?}\n\n仅包含状态与最近日志；未导出配置文件、组码、成员身份或数据包内容。\n疑似凭据、长标识符及包含本机路径的日志行会脱敏或省略。\n每份日志最多取末尾 128 KiB。文件仅保存在本机，不会自动上传。\n\n状态详情：{}\n\n最近状态\n",
         "State: {:?}\nMembers: {}\nSent: {}\nReceived: {}\nUDP sent: {}\nUDP received: {}\nLatency (ms): {:?}\n\nContains status and recent logs only; configuration files, group codes, member identities and packet contents are not exported.\nPossible credentials, long identifiers and log lines containing local paths are redacted or omitted.\nIncludes at most the last 128 KiB of each log. Files stay on this computer and are not uploaded automatically.\n\nStatus details: {}\n\nRecent status\n",

@@ -288,7 +288,11 @@ impl NetBurrowApp {
                             self.export_diagnostics();
                         }
                         if widgets::button(ui, widgets::Kind::Secondary, None, netburrow_core::text!("记录卡住现场", "Capture freeze"), Vec2::new(0.0, 32.0))
-                            .on_hover_text(netburrow_core::text!("游戏卡住时，记录时间并导出状态和近期日志", "When the game freezes, record the time and export current status and recent logs"))
+                            .on_hover_text(if self.lan_selected() {
+                                netburrow_core::text!("游戏卡住时，记录时间并导出状态和近期日志", "When the game freezes, record the time and export current status and recent logs")
+                            } else {
+                                netburrow_core::text!("按点击时刻保存近期采样、最近一次现场和日志。画面恢复后也可以记录。", "Save available samples, the latest incident and logs at this marker, even after gameplay resumes.")
+                            })
                             .clicked()
                         {
                             self.export_diagnostics_at(true);
@@ -603,6 +607,11 @@ impl NetBurrowApp {
                 } else {
                     netburrow_core::text!("服务器会话恢复：尚未确认", "Relay session recovery: unconfirmed")
                 });
+                ui.small(if self.last_snapshot.fast_resume_negotiated {
+                    netburrow_core::text!("快速交接：已协商", "Fast handoff: negotiated")
+                } else {
+                    netburrow_core::text!("快速交接：尚未确认，使用普通恢复流程", "Fast handoff: unconfirmed; using standard recovery")
+                });
                 if widgets::button(ui, widgets::Kind::Ghost, None,
                     netburrow_core::text!("查看联机质量与逐成员收发 →", "View quality and peer traffic →"),
                     Vec2::new(0.0, 30.0)).clicked()
@@ -636,7 +645,7 @@ impl NetBurrowApp {
                     let name = peer.and_then(|peer| peer.status.as_ref()).filter(|s| !s.name.is_empty()).map(|s| s.name.clone()).unwrap_or_else(|| netburrow_core::text_format!("成员 {}", "Member {}", p.member));
                     let path = if !p.supported { netburrow_core::text!("未协商成员探测", "Peer probing not negotiated").to_owned() }
                         else if p.probe_timed_out { netburrow_core::text!("探测超时", "Probe timed out").to_owned() }
-                        else if let Some(rtt) = p.rtt_ms { netburrow_core::text_format!("往返 {rtt} ms · {} ms 前成功", "Round trip {rtt} ms · Last success {} ms ago", p.success_age_ms.unwrap_or_default()) }
+                        else if let Some((rtt, age)) = p.rtt_ms.zip(p.success_age_ms) { netburrow_core::text_format!("上次往返 {rtt} ms · {age} ms 前", "Last round trip {rtt} ms · {age} ms ago") }
                         else { netburrow_core::text!("等待回复", "Awaiting reply").to_owned() };
                     ui.label(netburrow_core::text_format!("{name} · {path} · 超时 {} 次", "{name} · {path} · Timeouts {}", p.probe_timeouts));
                     for (i, f) in p.flows.iter().enumerate() {
@@ -655,7 +664,11 @@ impl NetBurrowApp {
                             status.name.clone()
                         };
                         if peer.status_is_stale() {
-                            ui.label(netburrow_core::text_format!("{name} · 已过期", "{name} · Stale"));
+                            let stale = peer.status_updated.map_or_else(
+                                || netburrow_core::text_format!("{name} · 当前状态未知", "{name} · Current status unknown"),
+                                |at| netburrow_core::text_format!("{name} · 上次报告 {} 秒前，当前状态未知", "{name} · Last report {}s ago; current status unknown", at.elapsed().as_secs()),
+                            );
+                            ui.label(stale);
                         } else {
                             ui.label(netburrow_core::text_format!("{name} · 接收 {} / 发送 {} 包", "{name} · Received {} / Sent {} packets",
                                 status.received, status.sent

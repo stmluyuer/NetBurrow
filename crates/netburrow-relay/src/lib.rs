@@ -3,6 +3,8 @@
 
 mod allowed_groups;
 mod diagnostics;
+mod forwarding;
+mod handover;
 mod lan;
 mod lan_identity;
 
@@ -12,23 +14,26 @@ pub use lan_identity::init_lan_identity;
 
 const GROUP_NOT_ALLOWED: &str = "group is not allowed";
 
-use diagnostics::{Stats, increment, record};
+use diagnostics::{Sample, Stats, increment};
+use forwarding::{Direction, Flow, Kind, Member, Outlet, Trace, Waiting};
+use handover::Handover;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     io::{self, ErrorKind},
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use netburrow_protocol::{
     Datagram, Group, MemberStatus, Message, Packet, Peer, PeerStatus, Token, decode,
-    decode_datagram, encode, encode_datagram, random_token,
+    decode_datagram, encode, encode_datagram, random_token, replayable, tcp_data_len, udp_data_len,
+    FAST_RESUME_ENABLE, FAST_RESUME_OFFER, FAST_RESUME_PING, SESSION_FRAME_OVERHEAD,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -48,6 +53,7 @@ const MAX_HANDSHAKE_BODY: usize = 37;
 // Clients send a heartbeat every second. Bound silence and incomplete frames so
 // a lost FIN cannot keep an old socket attached throughout the recovery window.
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -217,20 +223,18 @@ where
     let state = Arc::new(Mutex::new(initial_state));
     let handshakes = Arc::new(Semaphore::new(config.max_clients.min(MAX_PENDING_HANDSHAKES)));
     let stats = state.lock().await.stats.clone();
-    record(
-        "INFO",
-        "started",
-        format_args!(
-            "port={} max_clients={} allowed_groups={} protocol=NBP1 member_status=true",
-            tcp.local_addr()?.port(),
-            config.max_clients,
-            config.allowed_groups.len()
-        ),
-    );
+    stats.start_logging()?;
+    let port = tcp.local_addr()?.port();
+    let max_clients = config.max_clients;
+    let groups = config.allowed_groups.len();
+    stats.event("INFO", "started", move || {
+        format!("port={port} max_clients={max_clients} allowed_groups={groups} protocol=NBP1 member_status=true")
+    });
     let (stopping, _) = watch::channel(false);
     let mut udp_task = tokio::spawn(udp_loop(udp, state.clone(), stopping.subscribe()));
     let mut clients = JoinSet::new();
     let mut summary = tokio::time::interval(Duration::from_secs(10));
+    let mut last_summary = Instant::now();
     summary.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(shutdown);
 
@@ -238,15 +242,26 @@ where
         tokio::select! {
             _ = &mut shutdown => break Ok(()),
             _ = summary.tick() => {
-                let mut locked=state.lock().await;
-                let expired:Vec<_>=locked.clients.iter().filter(|(_,c)|c.resume_failed.load(Ordering::Acquire)||c.detached_until.is_some_and(|t|Instant::now()>=t)).map(|(id,_)|*id).collect();
-                for id in expired {for notice in locked.remove(id,Instant::now()){let _=locked.enqueue(notice.target,notice.message);}}
-                let line = locked.summary();
-                record("INFO", "summary", format_args!("{line}"));
+                let capture = {
+                    let mut locked = state.lock().await;
+                    let now = Instant::now();
+                    let expired: Vec<_> = locked.clients.iter()
+                        .filter(|(_, c)| c.resume_failed.load(Ordering::Acquire)
+                            || c.detached_until.is_some_and(|deadline| now >= deadline))
+                        .map(|(id, _)| *id).collect();
+                    for id in expired {
+                        locked.disconnect(id);
+                    }
+                    let capture = locked.capture(now.saturating_duration_since(last_summary));
+                    last_summary = now;
+                    capture
+                };
+                stats.publish(capture.sample());
             }
             result = &mut udp_task => {
                 increment(&stats.io_failed);
-                record("ERROR", "udp_loop_stopped", format_args!("task_failed={}", result.is_err()));
+                let failed = result.is_err();
+                stats.event("ERROR", "udp_loop_stopped", move || format!("task_failed={failed}"));
                 break Err(io::Error::other("UDP receive loop stopped"));
             }
             accepted = tcp.accept() => match accepted {
@@ -264,14 +279,15 @@ where
                 }
                 Err(error) => {
                     increment(&stats.io_failed);
-                    record("ERROR", "accept_failed", format_args!("kind={:?}", error.kind()));
+                    let kind = error.kind();
+                    stats.event("ERROR", "accept_failed", move || format!("kind={kind:?}"));
                     break Err(error);
                 },
             },
             Some(result) = clients.join_next(), if !clients.is_empty() => {
                 if result.is_err() {
                     increment(&stats.io_failed);
-                    record("ERROR", "client_task_failed", format_args!(""));
+                    stats.event("ERROR", "client_task_failed", String::new);
                 }
             },
         }
@@ -284,12 +300,11 @@ where
         udp_task.abort();
         let _ = udp_task.await;
     }
-    let line = state.lock().await.summary();
-    record(
-        "INFO",
-        "stopped",
-        format_args!("success={} {line}", result.is_ok()),
-    );
+    let capture = state.lock().await.capture(last_summary.elapsed());
+    let mut sample = capture.sample();
+    sample.stopped = Some(result.is_ok());
+    stats.publish(sample);
+    stats.stop_logging().await;
     result
 }
 
@@ -302,14 +317,10 @@ async fn client_loop(
     handshake: OwnedSemaphorePermit,
 ) {
     let stats = state.lock().await.stats.clone();
-    // Game traffic consists of latency-sensitive small frames in both directions.
     if let Err(error) = stream.set_nodelay(true) {
         increment(&stats.io_failed);
-        record(
-            "ERROR",
-            "tcp_nodelay_failed",
-            format_args!("kind={:?}", error.kind()),
-        );
+        let kind = error.kind();
+        stats.event("ERROR", "tcp_nodelay_failed", move || format!("kind={kind:?}"));
         return;
     }
     let first = tokio::select! {
@@ -319,257 +330,346 @@ async fn client_loop(
     let Ok(Ok(first)) = first else {
         increment(&stats.handshake_rejected);
         let _ = tokio::time::timeout(config.handshake_timeout, write_tcp_message(
-            &mut stream,
-            &Message::Error("first message must be Join".into()),
-        ))
-        .await;
+            &mut stream, &Message::Error("first message must be Join".into()),
+        )).await;
         return;
     };
-
-    // Authorize before allocating membership or generating a UDP token.
-    // Resume can only restore an existing session admitted by this same list;
-    // the list is immutable for the lifetime of the process.
     if let Message::Join { group } = &first {
         if !config.allowed_groups.contains(group) {
             increment(&stats.handshake_rejected);
-            record("WARN", "group_rejected", format_args!(""));
-            let _ = tokio::time::timeout(
-                config.handshake_timeout,
-                write_tcp_message(&mut stream, &Message::Error(GROUP_NOT_ALLOWED.into())),
-            )
-            .await;
+            stats.event("WARN", "group_rejected", String::new);
+            let _ = tokio::time::timeout(config.handshake_timeout, write_tcp_message(
+                &mut stream, &Message::Error(GROUP_NOT_ALLOWED.into()),
+            )).await;
             return;
         }
     }
 
-    let (sender, receiver) = mpsc::channel(config.outgoing_messages);
-    let (closing, _) = watch::channel(false);
-    let resumed = matches!(first,Message::Resume{..});
-    let joined = if let Message::Resume {client_id,key,received} = first {
-        let mut locked=state.lock().await;
-        locked.resume(client_id,key,received,Instant::now())
-    } else if let Message::Join {group}=first {
+    let resumed = matches!(first, Message::Resume { .. });
+    let mut challenge = None;
+    let joined = {
         let mut locked = state.lock().await;
-        let added=locked.add(
-            group,
-            remote.ip(),
-            sender.clone(),
-            closing,
-            config.outgoing_bytes,
-            config.max_clients,
-        );
-        if let Ok((id,..))=&added {locked.clients.get_mut(id).unwrap().receiver=Some(Arc::new(Mutex::new(receiver)));}
-        added
-    } else {
-        Err(invalid("first message must be Join or Resume"))
-    };
-    let joined = match joined {Ok(joined)=>joined,Err(error)=>{
-        increment(&stats.capacity_rejected);
-        let reason=if resumed {
-            record("WARN", "session_resume_rejected", format_args!("kind={:?} reason={error}", error.kind()));
-            match error.kind() {
-                ErrorKind::WouldBlock => "session resume pending",
-                // No old membership remains to take over. A fresh Join must still
-                // pass the group allowlist and the ordinary game identity checks.
-                ErrorKind::NotFound => netburrow_protocol::RESUME_REJOIN_ALLOWED,
-                _ => "session resume rejected",
+        match first {
+            Message::Resume { client_id, key, received } => {
+                let result = locked.resume(client_id, key, received, Instant::now());
+                if matches!(&result, Err(error) if error.kind() == ErrorKind::WouldBlock) {
+                    let client = locked.clients.get_mut(&client_id).unwrap();
+                    match client.handover.begin(client.generation) {
+                        Ok(Some(proof)) => {
+                            increment(&stats.handover_started);
+                            challenge = Some((client_id, received, proof));
+                        }
+                        Ok(None) => {}
+                        Err(_) => stats.event("WARN", "handover_challenge_failed", String::new),
+                    }
+                }
+                result.and_then(|(id, _, members, notices)| {
+                    // resume 已应用本轮接收水位。若还有真正未确认的成员屏障，
+                    // 后续成员变化也已顺序入队；反复丢失 Resumed 不应挤满同一份刷新。
+                    let client = &locked.clients[&id];
+                    let generation = client.generation;
+                    if client.pending_members.load(Ordering::Acquire) == 0
+                        && locked.enqueue(id, Message::Members(members)).is_err()
+                    {
+                        locked.disconnect(id);
+                        return Err(invalid("resume membership unavailable"));
+                    }
+                    locked.notices(notices);
+                    Ok((id, generation))
+                })
             }
-        } else {"relay is full"};
-        let _ = tokio::time::timeout(config.handshake_timeout,
-            write_tcp_message(&mut stream, &Message::Error(reason.into()))).await;
-        return;
-    }};
-    let (client_id, token, members, notices) = joined;
-    drop(handshake);
-    let (receiver,window,enabled,failed,generation,mut closed)={
-        let locked=state.lock().await;
-        let client=&locked.clients[&client_id];
-        (client.receiver.as_ref().unwrap().clone(),client.window.clone(),client.recovery_enabled.clone(),client.resume_failed.clone(),client.generation,client.closing.subscribe())
-    };
-    if resumed {
-        let received=window.lock().unwrap_or_else(|p|p.into_inner()).received_through();
-        if write_tcp_message(&mut stream,&Message::Resumed {client_id,received}).await.is_err() {detach(client_id,generation,&state).await;return;}
-    }
-    if !resumed {increment(&stats.joined);record("INFO", "joined", format_args!("client={client_id}"));}
-    {
-        let locked = state.lock().await;
-        if !resumed {let _ = locked.enqueue(
-            client_id,
-            Message::Welcome {
-                client_id,
-                udp_token: token,
-            },
-        );}
-        let _ = locked.enqueue(client_id, Message::Members(members));
-        for notice in notices {
-            let _ = locked.enqueue(notice.target, notice.message);
+            Message::Join { group } => {
+                let (sender, receiver) = mpsc::channel(config.outgoing_messages);
+                let (closing, _) = watch::channel(false);
+                locked.add(
+                    group, remote.ip(), sender, closing, config.outgoing_bytes, config.max_clients,
+                ).map(|(client_id, token, members, notices)| {
+                    locked.clients.get_mut(&client_id).unwrap().receiver = Some(Arc::new(Mutex::new(receiver)));
+                    let _ = locked.enqueue(client_id, Message::Welcome { client_id, udp_token: token });
+                    let _ = locked.enqueue(client_id, Message::Members(members));
+                    locked.notices(notices);
+                    (client_id, 0)
+                })
+            }
+            _ => Err(invalid("first message must be Join or Resume")),
         }
+    };
+    // 挑战只占这条已鉴权的新连接，不占用握手名额，也不让它拥有会话写端。
+    drop(handshake);
+    let (client_id, generation) = match joined {
+        Ok(joined) => joined,
+        Err(error) => {
+            let reason = if resumed && error.kind() == ErrorKind::WouldBlock {
+                increment(&stats.resume_pending);
+                if let Some((client_id, received, proof)) = challenge {
+                    proof.exchange(&mut stream, &state, client_id, received).await;
+                }
+                "session resume pending"
+            } else if resumed {
+                increment(&stats.resume_rejected);
+                let kind = error.kind();
+                stats.event("WARN", "session_resume_rejected", move || format!("kind={kind:?} reason={error}"));
+                match kind {
+                    ErrorKind::NotFound => netburrow_protocol::RESUME_REJOIN_ALLOWED,
+                    ErrorKind::InvalidData => netburrow_protocol::RESUME_INVALID_PROGRESS,
+                    _ => "session resume rejected",
+                }
+            } else {
+                increment(&stats.capacity_rejected);
+                "relay is full"
+            };
+            let _ = tokio::time::timeout(config.handshake_timeout,
+                write_tcp_message(&mut stream, &Message::Error(reason.into()))).await;
+            return;
+        }
+    };
+
+    // 两半套接字和写入 future 都由同一作用域拥有。作用域退出后才允许接续，
+    // 包括确认写出失败、读到半帧、写入超时和提前交接的情况。
+    let terminal = attached(
+        stream, client_id, generation, resumed, &state, stats, stopping,
+    ).await;
+    if terminal {
+        let mut locked = state.lock().await;
+        if locked.clients.get(&client_id).is_some_and(|c| c.generation == generation) {
+            locked.disconnect(client_id);
+        }
+    } else {
+        detach(client_id, generation, &state).await;
+    }
+}
+
+async fn attached(
+    mut stream: TcpStream,
+    client_id: u64,
+    generation: u64,
+    resumed: bool,
+    state: &Arc<Mutex<State>>,
+    stats: Arc<Stats>,
+    mut stopping: watch::Receiver<bool>,
+) -> bool {
+    let (receiver, window, enabled, failed, mut closed, observe) = {
+        let locked = state.lock().await;
+        let Some(client) = locked.clients.get(&client_id) else { return true };
+        (
+            client.receiver.as_ref().unwrap().clone(),
+            client.window.clone(),
+            client.recovery_enabled.clone(),
+            client.resume_failed.clone(),
+            client.closing.subscribe(),
+            client.handover.observe(),
+        )
+    };
+    if failed.load(Ordering::Acquire) || *closed.borrow() { return true; }
+    if resumed {
+        let received = window.lock().unwrap_or_else(|p| p.into_inner()).received_through();
+        let response = Message::Resumed { client_id, received };
+        if !matches!(tokio::time::timeout(CLIENT_WRITE_TIMEOUT,
+            write_tcp_message(&mut stream, &response)).await, Ok(Ok(())))
+        {
+            increment(&stats.io_failed);
+            return false;
+        }
+        if failed.load(Ordering::Acquire) || *closed.borrow() { return true; }
+        stats.event("INFO", "session_resumed", move || format!("client={client_id} generation={generation}"));
+    } else {
+        increment(&stats.joined);
+        stats.event("INFO", "joined", move || format!("client={client_id}"));
     }
 
-    let (reader, writer) = stream.into_split();
-    let writer_stop = stopping.clone();
-    let mut writer_task = tokio::spawn(resumable_writer_loop(
-        writer,
-        receiver,
-        writer_stop,
-        closed.clone(),
-        stats.clone(),
-        window.clone(),enabled.clone(),failed.clone(),
-    ));
-    let mut reader = reader;
-    let mut terminal=false;
+    let (mut reader, writer) = stream.into_split();
+    let write = resumable_writer_loop(
+        writer, receiver, stopping.clone(), closed.clone(), stats.clone(),
+        window.clone(), enabled.clone(), failed.clone(),
+    );
+    tokio::pin!(write, observe);
+    let mut allow_handover = true;
     loop {
         if failed.load(Ordering::Acquire) || *closed.borrow() {
-            terminal = true;
-            break;
+            return true;
         }
-        tokio::select! {
-            _ = &mut writer_task => {terminal=failed.load(Ordering::Acquire);break;},
-            message = tokio::time::timeout(CLIENT_READ_TIMEOUT, read_tcp_message(&mut reader)) => {
-                // Expiration closes this socket; never retry a partially consumed frame.
-                let message = message.unwrap_or_else(|_| {
-                    Err(io::Error::new(ErrorKind::TimedOut, "TCP receive deadline"))
-                });
-                let mut message = match message {
-                    Ok(message) => message,
-                    Err(error) => {
-                        if error.kind() != ErrorKind::UnexpectedEof { increment(&stats.io_failed); }
-                        record("INFO", "read_closed", format_args!("client={client_id} kind={:?}", error.kind()));
-                        terminal=matches!(error.kind(),ErrorKind::InvalidData|ErrorKind::InvalidInput);
-                        break;
-                    }
-                };
-                // A replacement socket owns the session; the previous reader cannot mutate it.
-                if !state.lock().await.clients.get(&client_id).is_some_and(|c|c.generation==generation && !c.resume_failed.load(Ordering::Acquire)) {
-                    terminal=failed.load(Ordering::Acquire);break;
+        let incoming = tokio::select! {
+            biased;
+            _ = stopping.changed() => return false,
+            _ = closed.changed() => return true,
+            _ = &mut write => return failed.load(Ordering::Acquire),
+            message = tokio::time::timeout(CLIENT_READ_TIMEOUT, read_tcp_message(&mut reader)) => message,
+            // 信号到达本身不取消 read_exact。观察期结束与完整帧同时就绪时，优先处理帧。
+            _ = &mut observe, if allow_handover => {
+                increment(&stats.handover_released);
+                stats.event("INFO", "handover_released", move || format!("client={client_id} generation={generation}"));
+                return false;
+            }
+        };
+        let mut message = match incoming.unwrap_or_else(|_| {
+            Err(io::Error::new(ErrorKind::TimedOut, "TCP receive deadline"))
+        }) {
+            Ok(message) => message,
+            Err(error) => {
+                let kind = error.kind();
+                if kind != ErrorKind::UnexpectedEof { increment(&stats.io_failed); }
+                stats.event("INFO", "read_closed", move || format!("client={client_id} kind={kind:?}"));
+                return matches!(kind, ErrorKind::InvalidData | ErrorKind::InvalidInput);
+            }
+        };
+        {
+            let started = Instant::now();
+            let mut locked = state.lock().await;
+            stats.lock_wait_peak_us.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let Some(client) = locked.clients.get_mut(&client_id) else { return true };
+            if client.generation != generation || failed.load(Ordering::Acquire) {
+                return true;
+            }
+            if client.handover.progress() {
+                allow_handover = false;
+                increment(&stats.handover_cancelled);
+                stats.event("INFO", "handover_cancelled", move || format!("client={client_id} generation={generation}"));
+            }
+        }
+
+        let mut sequence = None;
+        match &message {
+            Message::SessionAck(n) => {
+                if window.lock().unwrap_or_else(|p| p.into_inner()).acknowledge(*n).is_err() {
+                    return true;
                 }
-                let mut sequence=None;
-                match &message {
-                    Message::SessionAck(n)=>{
-                        if window.lock().unwrap_or_else(|p|p.into_inner()).acknowledge(*n).is_err(){terminal=true;break;}
+                continue;
+            }
+            Message::SessionFrame { sequence: n, body } => {
+                if !enabled.load(Ordering::Acquire) { return true; }
+                let classification = window.lock().unwrap_or_else(|p| p.into_inner()).classify(*n);
+                match classification {
+                    Ok(false) => {
+                        increment(&stats.sequence_duplicate);
+                        let through = window.lock().unwrap_or_else(|p| p.into_inner()).received_through();
+                        if state.lock().await.enqueue(client_id, Message::SessionAck(through)).is_err() {
+                            return false;
+                        }
                         continue;
                     }
-                    Message::SessionFrame {sequence:n,body}=>{
-                        if !enabled.load(Ordering::Acquire){terminal=true;break;}
-                        let classification=window.lock().unwrap_or_else(|p|p.into_inner()).classify(*n);
-                        match classification {
-                            Ok(false)=>{let through=window.lock().unwrap_or_else(|p|p.into_inner()).received_through();let _=state.lock().await.enqueue(client_id,Message::SessionAck(through));continue;}
-                            Ok(true)=>{},Err(_)=>{terminal=true;break;}
+                    Ok(true) => {}
+                    Err(_) => {
+                        if *n == 0 {
+                            increment(&stats.protocol_rejected);
+                        } else {
+                            increment(&stats.sequence_gap);
                         }
-                        sequence=Some(*n);
-                        match netburrow_protocol::decode_session_body(body) {Ok(inner)=>message=inner,Err(_)=>{terminal=true;break;}}
+                        return true;
                     }
-                    _=>{}
                 }
-                let leave = handle_tcp_message(client_id, message, &state).await;
-                if failed.load(Ordering::Acquire) { terminal=true;break; }
-                if let Some(n)=sequence {
-                    if window.lock().unwrap_or_else(|p|p.into_inner()).received(n).is_err(){terminal=true;break;}
-                    let _=state.lock().await.enqueue(client_id,Message::SessionAck(n));
+                sequence = Some(*n);
+                let Ok(inner) = netburrow_protocol::decode_session_body(body) else { return true };
+                if !matches!(inner, Message::Data(_) | Message::Bind { .. } | Message::Leave) {
+                    increment(&stats.protocol_rejected);
+                    return true;
                 }
-                if leave { terminal=true;break; }
+                message = inner;
             }
-            changed = stopping.changed() => {
-                if changed.is_ok() && *stopping.borrow() { break; }
+            _ => {}
+        }
+        match message {
+            Message::Data(packet) => {
+                let origin = Origin::Tcp { sequenced: sequence.is_some() };
+                match execute_route(client_id, Route::Incoming { packet, origin }, state, None).await {
+                    Delivery::Accepted => {}
+                    Delivery::Retry => return false,
+                    Delivery::Terminal => return true,
+                }
             }
-            changed = closed.changed() => {
-                if changed.is_ok() && *closed.borrow() { terminal=true;break; }
+            other => {
+                if handle_tcp_message(client_id, other, state).await { return true; }
             }
         }
-    }
-    if !writer_task.is_finished(){writer_task.abort();let _ = writer_task.await;}
-    if state.lock().await.clients.get(&client_id).is_some_and(|c|c.generation==generation) {
-        if terminal {disconnect(client_id,&state).await;} else {detach(client_id,generation,&state).await;}
+        if failed.load(Ordering::Acquire) { return true; }
+        if let Some(n) = sequence {
+            if window.lock().unwrap_or_else(|p| p.into_inner()).received(n).is_err() {
+                return true;
+            }
+            if state.lock().await.enqueue(client_id, Message::SessionAck(n)).is_err() {
+                return false;
+            }
+        }
     }
 }
 
 async fn handle_tcp_message(client_id: u64, message: Message, state: &Arc<Mutex<State>>) -> bool {
+    let mut locked = state.lock().await;
     match message {
         Message::Bind { steam_id, epoch } => {
-            let result = state
-                .lock()
-                .await
-                .bind(client_id, steam_id, epoch, Instant::now());
-            match result {
+            match locked.bind(client_id, steam_id, epoch, Instant::now()) {
                 Ok(notices) => {
-                    record(
-                        "INFO",
-                        "game_binding",
-                        format_args!("client={client_id} bound={}", steam_id != 0 && epoch != 0),
-                    );
-                    let locked = state.lock().await;
-                    for notice in notices {
-                        let _ = locked.enqueue(notice.target, notice.message);
-                    }
+                    let bound = steam_id != 0 && epoch != 0;
+                    locked.stats.event("INFO", "game_binding", move || {
+                        format!("client={client_id} bound={bound}")
+                    });
+                    locked.notices(notices);
                 }
-                Err(text) => send_error(client_id, state, text).await,
+                Err(text) => locked.send_error(client_id, text),
             }
-            false
         }
         Message::Status(status) => {
-            let result = state
-                .lock()
-                .await
-                .report_status(client_id, status, Instant::now());
-            match result {
-                Ok(notices) => {
-                    let locked = state.lock().await;
-                    for notice in notices {
-                        let _ = locked.enqueue(notice.target, notice.message);
-                    }
-                }
-                Err(text) => send_error(client_id, state, text).await,
+            match locked.report_status(client_id, status, Instant::now()) {
+                Ok(notices) => locked.notices(notices),
+                Err(text) => locked.send_error(client_id, text),
             }
-            false
         }
-        Message::Data(packet) => {
-            let action = {
-                let locked = state.lock().await;
-                increment(&locked.stats.tcp_data_received);
-                locked.route_tcp(client_id, packet)
-            };
-            execute_route(client_id, action, state, None).await;
-            false
+        Message::Ping(FAST_RESUME_PING) => {
+            if locked.enqueue(client_id, Message::Pong(FAST_RESUME_OFFER)).is_ok() {
+                if let Some(client) = locked.clients.get_mut(&client_id) {
+                    client.handover.offered();
+                }
+            }
         }
         Message::Ping(value) => {
-            let mut locked = state.lock().await;
             let _ = locked.enqueue(client_id, Message::Pong(value));
-            if value == netburrow_protocol::RECOVERY_PING {
-                if let Some(client)=locked.clients.get_mut(&client_id) {
-                    if client.resume_key.is_none() {client.resume_key=netburrow_protocol::random_token().ok();}
-                    if let Some(key)=client.resume_key {let _=locked.enqueue(client_id,Message::RecoveryOffer(key));}
-                }
-            }
-            if value == netburrow_protocol::DIAGNOSTICS_PING {
-                if let Some(client) = locked.clients.get_mut(&client_id) {
-                    let changed = !client.diagnostics;
-                    client.diagnostics = true;
-                    let group = client.group;
-                    if changed {
-                        for notice in locked.diagnostic_notices(group) { let _ = locked.enqueue(notice.target, notice.message); }
+            match value {
+                FAST_RESUME_ENABLE => {
+                    if let Some(client) = locked.clients.get_mut(&client_id) {
+                        client.handover.enable();
                     }
                 }
+                netburrow_protocol::RECOVERY_PING => {
+                    let Some(client) = locked.clients.get(&client_id) else { return true };
+                    let key = match client.resume_key {
+                        Some(key) => key,
+                        None => match random_token() {
+                            Ok(key) => key,
+                            Err(_) => {
+                                locked.stats.event("WARN", "recovery_offer_failed", String::new);
+                                return false;
+                            }
+                        }
+                    };
+                    if locked.enqueue(client_id, Message::RecoveryOffer(key)).is_ok() {
+                        locked.clients.get_mut(&client_id).unwrap().resume_key = Some(key);
+                    }
+                }
+                netburrow_protocol::DIAGNOSTICS_PING => {
+                    if let Some(client) = locked.clients.get_mut(&client_id) {
+                        let changed = !client.diagnostics;
+                        client.diagnostics = true;
+                        let group = client.group;
+                        if changed {
+                            locked.notices(locked.diagnostic_notices(group));
+                        }
+                    }
+                }
+                _ => {}
             }
-            false
         }
         Message::PeerProbe(probe) => {
-            let mut locked = state.lock().await;
-            // Probe overload is lossy telemetry, never a reason to fail a game peer.
             if let Some(target) = locked.probe_target(client_id, &probe, Instant::now()) {
                 let _ = locked.enqueue(target, Message::PeerProbe(probe));
             }
-            false
         }
-        Message::Leave => true,
+        Message::Leave => return true,
         Message::Join { .. } => {
-            send_error(client_id, state, "Join is only valid during handshake").await;
-            true
+            locked.send_error(client_id, "Join is only valid during handshake");
+            return true;
         }
-        _ => {
-            send_error(client_id, state, "message is not accepted from a client").await;
-            false
-        }
+        _ => locked.send_error(client_id, "message is not accepted from a client"),
     }
+    false
 }
 
 async fn udp_loop(
@@ -585,7 +685,8 @@ async fn udp_loop(
                 let (length, source) = match received {
                     Ok(value) => value,
                     Err(error) => {
-                        record("ERROR", "udp_receive_failed", format_args!("kind={:?}", error.kind()));
+                        let kind = error.kind();
+                        stats.event("ERROR", "udp_receive_failed", move || format!("kind={kind:?}"));
                         return;
                     }
                 };
@@ -605,8 +706,7 @@ async fn udp_loop(
                         }
                     }
                     Datagram::Data { client_id, token, packet } => {
-                        increment(&stats.udp_data_received);
-                        let route = state.lock().await.route_udp(client_id, token, source, packet);
+                        let route = Route::Incoming { packet, origin: Origin::Udp { token, address: source } };
                         execute_route(client_id, route, &state, Some(&udp)).await;
                     }
                     Datagram::Bound { .. } => { increment(&stats.udp_invalid); }
@@ -624,116 +724,291 @@ async fn execute_route(
     route: Route,
     state: &Arc<Mutex<State>>,
     udp: Option<&Arc<UdpSocket>>,
-) {
-    match route {
-        Route::Tcp { target, message } => {
-            let queued = { state.lock().await.enqueue(target, message) };
-            match queued {
-                Err(QueueError::Full(_)) => {
-                    disconnect(target, state).await;
-                    send_error(client_id, state, "target connection is slow").await;
+) -> Delivery {
+    let started = Instant::now();
+    let (address, datagram, flow, stats) = {
+        let mut locked = state.lock().await;
+        locked.stats.lock_wait_peak_us.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        // 目标和游戏代次的检查、TCP 入队与成员通知共用同一临界区。
+        let (route, sequenced, flow) = if let Route::Incoming { packet, origin } = route {
+            let payload = packet.payload.len();
+            let kind = (packet.send_type <= 3).then(|| Kind::of(&packet));
+            let (route, wire, via_udp, sequenced) = match origin {
+                Origin::Tcp { sequenced } => {
+                    increment(&locked.stats.tcp_data_received);
+                    let wire = tcp_data_len(&packet) + if sequenced { SESSION_FRAME_OVERHEAD } else { 0 };
+                    (locked.route_tcp(client_id, packet), wire, false, sequenced)
                 }
-                Err(QueueError::Closed) => {
-                    disconnect(target, state).await;
-                    send_error(client_id, state, "target connection closed").await;
-                }
-                Err(QueueError::Invalid) => send_error(client_id, state, "invalid TCP data").await,
-                Ok(()) => {}
-            }
-        }
-        Route::Udp {
-            target,
-            address,
-            datagram,
-        } => {
-            let Some(socket) = udp else {
-                return;
-            };
-            match encode_datagram(&datagram) {
-                Ok(bytes) => {
-                    let result = socket.send_to(&bytes, address).await;
-                    let locked = state.lock().await;
-                    if result.is_ok() {
-                        increment(&locked.stats.udp_data_sent);
-                    } else {
-                        increment(&locked.stats.io_failed);
+                Origin::Udp { token, address } => {
+                    increment(&locked.stats.udp_data_received);
+                    let wire = udp_data_len(&packet);
+                    let route = locked.route_udp(client_id, token, address, packet);
+                    if matches!(route, Route::Rejected("connection is not active" | "UDP endpoint is not bound")) {
+                        increment(&locked.stats.udp_invalid);
+                        return Delivery::Accepted;
                     }
+                    (route, wire, true, false)
                 }
-                Err(_) => send_error(client_id, state, "invalid UDP data").await,
+            };
+            let target = match &route {
+                Route::Tcp { target, .. } | Route::Udp { target, .. } => Some(*target),
+                _ => None,
+            };
+            let flow = locked.direction(client_id, target);
+            if let Some(flow) = &flow {
+                flow.received(kind, payload, via_udp, wire);
+                match &route {
+                    Route::Tcp { .. } | Route::Udp { .. } => flow.routed.add(wire),
+                    Route::Rejected(_) => flow.rejected.add(wire),
+                    Route::TargetUnavailable => flow.unavailable.add(wire),
+                    Route::TargetEpochExpired => flow.expired.add(wire),
+                    Route::Incoming { .. } => unreachable!(),
+                }
+                if via_udp && matches!(route, Route::Tcp { .. }) {
+                    flow.udp_to_tcp_unbound.add(wire);
+                }
             }
-            let _ = target;
+            (route, sequenced, flow)
+        } else {
+            (route, false, None)
+        };
+        match route {
+            Route::Tcp { target, message } => {
+                return locked.forward_tcp(client_id, target, message, sequenced, flow);
+            }
+            Route::Udp { address, datagram, .. } => (address, datagram, flow, locked.stats.clone()),
+            Route::Rejected(text) => {
+                locked.send_error(client_id, text);
+                return if sequenced { Delivery::Terminal } else { Delivery::Accepted };
+            }
+            Route::TargetUnavailable => {
+                increment(&locked.stats.target_unavailable);
+                return Delivery::Accepted;
+            }
+            Route::TargetEpochExpired => {
+                increment(&locked.stats.target_epoch_expired);
+                return Delivery::Accepted;
+            }
+            Route::Incoming { .. } => unreachable!(),
         }
-        Route::Rejected(text) => send_error(client_id, state, text).await,
-        Route::TargetUnavailable => {
-            increment(&state.lock().await.stats.target_unavailable);
+    };
+    let Some(socket) = udp else { return Delivery::Terminal };
+    let bytes = match encode_datagram(&datagram) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            increment(&stats.udp_invalid);
+            if let (Some(flow), Datagram::Data { packet, .. }) = (&flow, &datagram) {
+                flow.invalid.add(udp_data_len(packet));
+            }
+            state.lock().await.send_error(client_id, "invalid UDP data");
+            return Delivery::Terminal;
         }
-        Route::TargetEpochExpired => {
-            increment(&state.lock().await.stats.target_epoch_expired);
+    };
+    if let Some(flow) = &flow {
+        flow.udp_attempted.add(bytes.len());
+    }
+    match socket.send_to(&bytes, address).await {
+        Ok(sent) if sent == bytes.len() => {
+            increment(&stats.udp_data_sent);
+            if let Some(flow) = flow { flow.udp_written.add(sent); }
         }
+        result => {
+            increment(&stats.io_failed);
+            if let Some(flow) = flow {
+                if result.is_err_and(|error| error.kind() == ErrorKind::WouldBlock) {
+                    flow.udp_would_block.add(bytes.len());
+                } else {
+                    flow.udp_failed.add(bytes.len());
+                }
+            }
+        }
+    }
+    Delivery::Accepted
+}
+
+impl State {
+    fn forward_tcp(
+        &mut self,
+        source: u64,
+        target: u64,
+        message: Message,
+        sequenced: bool,
+        flow: Option<Arc<Flow>>,
+    ) -> Delivery {
+        let Message::Data(packet) = &message else { return Delivery::Terminal };
+        let unreliable = matches!(packet.send_type, 0 | 1);
+        let framed = !unreliable && self.clients.get(&target).is_some_and(Client::framing);
+        let bytes = tcp_data_len(packet) + if framed { SESSION_FRAME_OVERHEAD } else { 0 };
+        let Err(error) = self.enqueue_tracked(target, message, flow.clone()) else {
+            return Delivery::Accepted;
+        };
+        if let Some(flow) = &flow {
+            match error {
+                QueueError::Full("messages") => &flow.full_messages,
+                QueueError::Full("client_bytes") => &flow.full_client_bytes,
+                QueueError::Full("group_bytes") => &flow.full_group_bytes,
+                QueueError::Full("total_bytes") => &flow.full_total_bytes,
+                QueueError::Full(_) => unreachable!(),
+                QueueError::Closed => &flow.closed,
+                QueueError::Invalid => &flow.invalid,
+            }.add(bytes);
+        }
+        match error {
+            QueueError::Full(_) if unreliable => {
+                increment(&self.stats.unreliable_rejected);
+                return Delivery::Accepted;
+            }
+            QueueError::Full("group_bytes" | "total_bytes") if sequenced
+                && bytes <= Priority::Reliable.ceiling(self.group_queue_limit)
+                && bytes <= Priority::Reliable.ceiling(self.total_queue_limit) =>
+            {
+                // 共享容量暂时不足不归责某个接收者。来源重连时按未推进的水位重试；
+                // 单帧永远装不下则不能靠重连解决。
+                self.stats.event("WARN", "shared_capacity_retry", move || {
+                    format!("from={source} to={target} bytes={bytes}")
+                });
+                return Delivery::Retry;
+            }
+            QueueError::Invalid => {
+                self.send_error(source, "invalid TCP data");
+                return if sequenced { Delivery::Terminal } else { Delivery::Accepted };
+            }
+            _ => {}
+        }
+        let fits = self.clients.get(&target).is_some_and(|client| {
+            bytes <= Priority::Reliable.ceiling(client.max_queued_bytes)
+                && bytes <= Priority::Reliable.ceiling(self.group_queue_limit)
+                && bytes <= Priority::Reliable.ceiling(self.total_queue_limit)
+        });
+        self.disconnect(target);
+        let reason = if fits && matches!(error, QueueError::Full("messages" | "client_bytes")) {
+            "target connection is slow"
+        } else {
+            "target connection closed"
+        };
+        self.send_error(source, reason);
+        if sequenced { Delivery::Retry } else { Delivery::Accepted }
+    }
+
+    fn send_error(&self, client_id: u64, text: &'static str) {
+        increment(&self.stats.protocol_rejected);
+        if !self.clients.contains_key(&client_id) { return; }
+        self.stats.event("WARN", "protocol_rejected", move || {
+            format!("client_id={client_id} reason={text}")
+        });
+        let _ = self.enqueue(client_id, Message::Error(text.into()));
     }
 }
 
-async fn send_error(client_id: u64, state: &Arc<Mutex<State>>, text: &'static str) {
-    let locked = state.lock().await;
-    increment(&locked.stats.protocol_rejected);
-    record(
-        "WARN",
-        "protocol_rejected",
-        format_args!("client_id={client_id} reason={text}"),
-    );
-    let _ = locked.enqueue(client_id, Message::Error(text.into()));
-}
-
-async fn disconnect(client_id: u64, state: &Arc<Mutex<State>>) {
-    let notices = state.lock().await.remove(client_id, Instant::now());
-    let locked = state.lock().await;
-    for notice in notices {
-        let _ = locked.enqueue(notice.target, notice.message);
+async fn detach(client_id: u64, generation: u64, state: &Arc<Mutex<State>>) {
+    let mut locked = state.lock().await;
+    let Some(client) = locked.clients.get_mut(&client_id) else { return };
+    if client.generation != generation || client.detached_until.is_some() {
+        return;
+    }
+    if client.recovery_enabled.load(Ordering::Acquire) && !client.resume_failed.load(Ordering::Acquire) {
+        client.detached_until = Some(Instant::now() + netburrow_protocol::RECOVERY_TIMEOUT);
+        client.udp_address = None;
+        locked.stats.event("WARN", "session_detached", move || {
+            format!("client={client_id} generation={generation} recovery_seconds={}", netburrow_protocol::RECOVERY_TIMEOUT.as_secs())
+        });
+    } else {
+        locked.disconnect(client_id);
     }
 }
-async fn detach(client_id:u64,generation:u64,state:&Arc<Mutex<State>>) {
-    let mut locked=state.lock().await;
-    if let Some(client)=locked.clients.get_mut(&client_id) {
-        if client.generation!=generation {return;}
-        if client.recovery_enabled.load(Ordering::Acquire) && !client.resume_failed.load(Ordering::Acquire) {
-            client.detached_until=Some(Instant::now()+netburrow_protocol::RECOVERY_TIMEOUT);
-            client.udp_address=None;
-            record("WARN","session_detached",format_args!("client={client_id} recovery_seconds=120"));
-            return;
+
+async fn write_outbound(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    message: &Message,
+    mut writing: Option<forwarding::Writing>,
+    stats: &Stats,
+    failed: &AtomicBool,
+) -> bool {
+    let result = tokio::time::timeout(CLIENT_WRITE_TIMEOUT, write_tcp_message(writer, message)).await;
+    let kind = match result {
+        Ok(Ok(())) => {
+            if let Some(writing) = &mut writing {
+                writing.complete = true;
+            }
+            return true;
         }
+        Ok(Err(error)) => error.kind(),
+        Err(_) => ErrorKind::TimedOut,
+    };
+    if matches!(kind, ErrorKind::InvalidInput | ErrorKind::InvalidData) {
+        failed.store(true, Ordering::Release);
     }
-    for notice in locked.remove(client_id,Instant::now()){let _=locked.enqueue(notice.target,notice.message);}
+    increment(&stats.io_failed);
+    stats.event("WARN", "write_closed", move || format!("kind={kind:?}"));
+    false
 }
 
-async fn resumable_writer_loop(mut writer:tokio::net::tcp::OwnedWriteHalf,receiver:Arc<Mutex<mpsc::Receiver<Queued>>>,mut stopping:watch::Receiver<bool>,mut closed:watch::Receiver<bool>,stats:Arc<Stats>,window:Arc<std::sync::Mutex<ReplayWindow>>,enabled:Arc<std::sync::atomic::AtomicBool>,failed:Arc<std::sync::atomic::AtomicBool>) {
+async fn resumable_writer_loop(
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    receiver: Arc<Mutex<mpsc::Receiver<Queued>>>,
+    mut stopping: watch::Receiver<bool>,
+    mut closed: watch::Receiver<bool>,
+    stats: Arc<Stats>,
+    window: SharedWindow,
+    enabled: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+) {
     if failed.load(Ordering::Acquire) || *closed.borrow() { return; }
-    let replay=window.lock().unwrap_or_else(|p|p.into_inner()).pending();
-    for (sequence,body) in replay {
+    let replay = window.lock().unwrap_or_else(|p| p.into_inner()).replay();
+    for (sequence, body, trace) in replay {
         if failed.load(Ordering::Acquire) || *closed.borrow() { return; }
-        if !matches!(tokio::time::timeout(Duration::from_secs(15),write_tcp_message(&mut writer,&Message::SessionFrame{sequence,body})).await,Ok(Ok(()))){return;}
+        if sequence <= window.lock().unwrap_or_else(|p| p.into_inner()).snapshot().acknowledged_through {
+            continue;
+        }
+        let writing = trace.map(|trace| trace.writing(body.len() + SESSION_FRAME_OVERHEAD, true));
+        let message = Message::SessionFrame { sequence, body };
+        if !write_outbound(&mut writer, &message, writing, &stats, &failed).await { return; }
+        window.lock().unwrap_or_else(|p| p.into_inner()).mark_written(sequence);
     }
     loop {
-        let next=async {receiver.lock().await.recv().await};
-        tokio::select! {
-            item=next=>{
-                let Some(mut queued)=item else{return;};
-                if failed.load(Ordering::Acquire) || *closed.borrow() { return; }
-                let offer=matches!(queued.message,Message::RecoveryOffer(_));
-                let message=if enabled.load(Ordering::Acquire)&&netburrow_protocol::replayable(&queued.message) {
-                    let Ok(body)=encode(&queued.message) else{return;};
-                    let sequence=match window.lock().unwrap_or_else(|p|p.into_inner()).retain(body.clone()) {Ok(n)=>n,Err(_)=>{failed.store(true,Ordering::Release);return;}};
-                    // Transfer the existing queue reservation to replay storage until ACK/drop.
-                    queued.released=true;
-                    Message::SessionFrame{sequence,body}
-                } else {queued.message.clone()};
-                let result=tokio::time::timeout(Duration::from_secs(15),write_tcp_message(&mut writer,&message)).await;
-                queued.release();
-                if !matches!(result,Ok(Ok(()))){return;}
-                if offer {enabled.store(true,Ordering::Release);}
-                if matches!(queued.message,Message::Data(_)){increment(&stats.tcp_data_written);}
-            }
-            _=stopping.changed()=>return,
-            _=closed.changed()=>return,
+        let next = async { receiver.lock().await.recv().await };
+        let item = tokio::select! {
+            item = next => item,
+            _ = stopping.changed() => return,
+            _ = closed.changed() => return,
+        };
+        let Some(Queued { message, charge, waiting }) = item else { return };
+        if failed.load(Ordering::Acquire) || *closed.borrow() { return; }
+        let offer = matches!(message, Message::RecoveryOffer(_));
+        let game_data = matches!(message, Message::Data(_));
+        let (outbound, immediate_charge) = if enabled.load(Ordering::Acquire) && replayable(&message) {
+            let Ok(body) = encode(&message) else {
+                failed.store(true, Ordering::Release);
+                increment(&stats.queue_invalid);
+                return;
+            };
+            let trace = waiting.as_ref().map(|waiting| waiting.trace.clone());
+            let retained = window.lock().unwrap_or_else(|p| p.into_inner())
+                .retain_charged(body.clone(), charge, trace);
+            let sequence = match retained {
+                Ok(sequence) => sequence,
+                Err(error) => {
+                    failed.store(true, Ordering::Release);
+                    let kind = error.kind();
+                    stats.event("WARN", "replay_retention_failed", move || format!("kind={kind:?}"));
+                    return;
+                }
+            };
+            (Message::SessionFrame { sequence, body }, None)
+        } else {
+            (message, Some(charge))
+        };
+        let writing = waiting.map(Waiting::begin);
+        if !write_outbound(&mut writer, &outbound, writing, &stats, &failed).await { return; }
+        drop(immediate_charge);
+        if let Message::SessionFrame { sequence, .. } = outbound {
+            window.lock().unwrap_or_else(|p| p.into_inner()).mark_written(sequence);
+        }
+        if offer {
+            enabled.store(true, Ordering::Release);
+        }
+        if game_data {
+            increment(&stats.tcp_data_written);
         }
     }
 }
@@ -766,35 +1041,98 @@ struct State {
     total_queue_limit: usize,
     group_queue_limit: usize,
     group_budgets: HashMap<Group, Arc<AtomicUsize>>,
+    directions: HashMap<Direction, Arc<Flow>>,
     stats: Arc<Stats>,
 }
 
-struct ReplayWindow {
-    frames:netburrow_protocol::resume::Window,
-    budget:Arc<AtomicUsize>,
-    total:Arc<AtomicUsize>,
-    group:Arc<AtomicUsize>,
+type SharedWindow = Arc<std::sync::Mutex<ReplayWindow>>;
+
+struct Capture {
+    totals: Sample,
+    outlets: Vec<(Member, usize, Arc<Outlet>, SharedWindow)>,
+    directions: Vec<(Direction, Arc<Flow>)>,
 }
-impl ReplayWindow {
-    fn new(budget:Arc<AtomicUsize>,total:Arc<AtomicUsize>,group:Arc<AtomicUsize>)->Self{Self{frames:Default::default(),budget,total,group}}
-    fn acknowledge(&mut self,n:u64)->io::Result<()> {
-        let before=self.frames.pending_bytes();self.frames.acknowledge(n)?;
-        let released=before-self.frames.pending_bytes();
-        self.budget.fetch_sub(released,Ordering::AcqRel);self.total.fetch_sub(released,Ordering::AcqRel);self.group.fetch_sub(released,Ordering::AcqRel);Ok(())
+
+impl Capture {
+    fn sample(mut self) -> Sample {
+        // 只在成员表锁外访问各自的重放窗口，日志线程不持有游戏包或这些锁。
+        for (member, waiting, outlet, window) in self.outlets {
+            let mut window = window.lock().unwrap_or_else(|p| p.into_inner());
+            let snapshot = window.snapshot();
+            let peak = window.take_ack_peak();
+            drop(window);
+            self.totals.outlets.push(outlet.snapshot(member, waiting, snapshot, peak));
+        }
+        self.totals.flows = self.directions.into_iter()
+            .filter_map(|(direction, flow)| flow.snapshot(direction))
+            .collect();
+        self.totals
     }
 }
-impl std::ops::Deref for ReplayWindow {type Target=netburrow_protocol::resume::Window;fn deref(&self)->&Self::Target{&self.frames}}
-impl std::ops::DerefMut for ReplayWindow {fn deref_mut(&mut self)->&mut Self::Target{&mut self.frames}}
-impl Drop for ReplayWindow {fn drop(&mut self){let bytes=self.frames.pending_bytes();self.budget.fetch_sub(bytes,Ordering::AcqRel);self.total.fetch_sub(bytes,Ordering::AcqRel);self.group.fetch_sub(bytes,Ordering::AcqRel);}}
+
+#[derive(Default)]
+struct ReplayWindow {
+    frames: netburrow_protocol::resume::Window,
+    retained: VecDeque<Retained>,
+}
+
+struct Retained {
+    sequence: u64,
+    _charge: Charge,
+    trace: Option<Trace>,
+}
+
+impl ReplayWindow {
+    fn can_resume(&self, received: u64) -> bool {
+        let acknowledged = self.frames.snapshot().acknowledged_through;
+        received >= acknowledged && received - acknowledged <= self.frames.pending_len() as u64
+    }
+
+    fn retain_charged(&mut self, body: Vec<u8>, charge: Charge, trace: Option<Trace>) -> io::Result<u64> {
+        let sequence = self.frames.retain(body)?;
+        self.retained.push_back(Retained { sequence, _charge: charge, trace });
+        Ok(sequence)
+    }
+
+    fn acknowledge(&mut self, through: u64) -> io::Result<()> {
+        self.frames.acknowledge(through)?;
+        while self.retained.front().is_some_and(|entry| entry.sequence <= through) {
+            self.retained.pop_front();
+        }
+        Ok(())
+    }
+
+    fn replay(&self) -> Vec<(u64, Vec<u8>, Option<Trace>)> {
+        self.frames.pending().into_iter().enumerate()
+            .map(|(index, (sequence, body))| {
+                let trace = self.retained.get(index).and_then(|entry| entry.trace.clone());
+                (sequence, body, trace)
+            })
+            .collect()
+    }
+}
+
+impl std::ops::Deref for ReplayWindow {
+    type Target = netburrow_protocol::resume::Window;
+    fn deref(&self) -> &Self::Target { &self.frames }
+}
+
+impl std::ops::DerefMut for ReplayWindow {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.frames }
+}
 
 struct Client {
     receiver: Option<Arc<Mutex<mpsc::Receiver<Queued>>>>,
-    window: Arc<std::sync::Mutex<ReplayWindow>>,
-    recovery_enabled: Arc<std::sync::atomic::AtomicBool>,
-    resume_failed: Arc<std::sync::atomic::AtomicBool>,
+    window: SharedWindow,
+    recovery_enabled: Arc<AtomicBool>,
+    resume_failed: Arc<AtomicBool>,
     resume_key: Option<Token>,
     detached_until: Option<Instant>,
     generation: u64,
+    handover: Handover,
+    binding: u64,
+    pending_members: Arc<AtomicUsize>,
+    outlet: Arc<Outlet>,
     diagnostics: bool,
     probe_window: Option<Instant>,
     probe_count: u32,
@@ -814,35 +1152,89 @@ struct Client {
     reported_status: Option<ReportedStatus>,
 }
 
+impl Client {
+    fn member(&self, id: u64) -> Member {
+        Member { id, generation: self.generation, binding: self.binding }
+    }
+
+    fn framing(&self) -> bool {
+        // RecoveryOffer 成功入队后，所有后续可重放帧都排在它后面。
+        self.resume_key.is_some() || self.recovery_enabled.load(Ordering::Acquire)
+    }
+}
+
 struct ReportedStatus {
     status: MemberStatus,
     game_epoch: u64,
     reported_at: Instant,
 }
 
-struct Queued {
+struct Submission {
     message: Message,
-    bytes: usize,
-    budget: Arc<AtomicUsize>,
-    total_budget: Arc<AtomicUsize>,
-    group_budget: Arc<AtomicUsize>,
-    released: bool,
+    framed: bool,
+    members: Option<Arc<AtomicUsize>>,
+    trace: Option<Trace>,
 }
 
-impl Queued {
-    fn release(&mut self) {
-        if !self.released {
-            self.budget.fetch_sub(self.bytes, Ordering::AcqRel);
-            self.total_budget.fetch_sub(self.bytes, Ordering::AcqRel);
-            self.group_budget.fetch_sub(self.bytes, Ordering::AcqRel);
-            self.released = true;
-        }
+impl From<Message> for Submission {
+    fn from(message: Message) -> Self {
+        Self { message, framed: false, members: None, trace: None }
     }
 }
 
-impl Drop for Queued {
+struct Queued {
+    message: Message,
+    charge: Charge,
+    waiting: Option<Waiting>,
+}
+
+// 同一份额度从未发队列转交给重放窗口；确认、拒绝、关闭只能释放一次。
+struct Charge {
+    bytes: usize,
+    members: Option<Arc<AtomicUsize>>,
+    budget: Arc<AtomicUsize>,
+    total_budget: Arc<AtomicUsize>,
+    group_budget: Arc<AtomicUsize>,
+}
+
+impl Drop for Charge {
     fn drop(&mut self) {
-        self.release();
+        if let Some(counter) = &self.members {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.budget.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.total_budget.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.group_budget.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Priority {
+    Telemetry,
+    Unreliable,
+    Reliable,
+    Control,
+}
+
+impl Priority {
+    fn of(message: &Message) -> Self {
+        match message {
+            Message::PeerProbe(_) | Message::Statuses(_) | Message::DiagnosticsPeers(_) => Self::Telemetry,
+            Message::Data(packet) if matches!(packet.send_type, 0 | 1) => Self::Unreliable,
+            Message::Data(_) => Self::Reliable,
+            _ => Self::Control,
+        }
+    }
+
+    fn ceiling(self, maximum: usize) -> usize {
+        // 在现有限额内分层预留，不改变 FIFO 顺序或放宽任何一级上限。
+        let reserved = match self {
+            Self::Telemetry => maximum.div_ceil(4),
+            Self::Unreliable => maximum.div_ceil(8),
+            Self::Reliable => maximum.div_ceil(32),
+            Self::Control => 0,
+        };
+        maximum - reserved.min(maximum.saturating_sub(1))
     }
 }
 
@@ -851,14 +1243,26 @@ struct Notice {
     message: Message,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum QueueError {
     Full(&'static str),
     Closed,
     Invalid,
 }
 
+enum Origin {
+    Tcp { sequenced: bool },
+    Udp { token: Token, address: SocketAddr },
+}
+
+enum Delivery {
+    Accepted,
+    Retry,
+    Terminal,
+}
+
 enum Route {
+    Incoming { packet: Packet, origin: Origin },
     Tcp {
         target: u64,
         message: Message,
@@ -882,12 +1286,13 @@ impl State {
             total_queue_limit,
             group_queue_limit: total_queue_limit,
             group_budgets: HashMap::new(),
+            directions: HashMap::new(),
             stats: Arc::new(Stats::default()),
         }
     }
 
-    fn summary(&self) -> String {
-        self.stats.summary(
+    fn capture(&mut self, interval: Duration) -> Capture {
+        let totals = self.stats.summary(
             self.clients.len(),
             self.clients
                 .values()
@@ -898,7 +1303,37 @@ impl State {
                 .filter(|client| client.udp_address.is_some())
                 .count(),
             self.queued_total.load(Ordering::Relaxed),
-        )
+            interval,
+        );
+        let outlets = self.clients.iter().map(|(id, client)| {
+            let waiting = client.output.max_capacity() - client.output.capacity();
+            (client.member(*id), waiting, client.outlet.clone(), client.window.clone())
+        }).collect();
+        let mut directions = Vec::with_capacity(self.directions.len());
+        self.directions.retain(|direction, flow| {
+            // 排队、写入或待确认记录持有自己的引用；空闲方向不长期占统计名额。
+            let active = Arc::strong_count(flow) > 1;
+            directions.push((*direction, flow.clone()));
+            active
+        });
+        Capture { totals, outlets, directions }
+    }
+
+    fn direction(&mut self, source: u64, target: Option<u64>) -> Option<Arc<Flow>> {
+        let from = self.clients.get(&source)?.member(source);
+        let to = target.and_then(|id| self.clients.get(&id).map(|client| client.member(id)))
+            .unwrap_or_default();
+        let key = Direction { from, to };
+        if let Some(flow) = self.directions.get(&key) {
+            return Some(flow.clone());
+        }
+        if self.directions.len() == forwarding::MAX_DIRECTIONS {
+            increment(&self.stats.direction_omitted);
+            return None;
+        }
+        let flow = Arc::new(Flow::default());
+        self.directions.insert(key, flow.clone());
+        Some(flow)
     }
 
     fn add(
@@ -922,11 +1357,20 @@ impl State {
         let queued_bytes=Arc::new(AtomicUsize::new(0));
         // Keep the group counter after removal: old writers/replay can still own reservations.
         let group_queued_bytes = self.group_budgets.entry(group).or_default().clone();
-        let window=Arc::new(std::sync::Mutex::new(ReplayWindow::new(queued_bytes.clone(),self.queued_total.clone(),group_queued_bytes.clone())));
         self.clients.insert(
             client_id,
             Client {
-                receiver:None,window,recovery_enabled:Default::default(),resume_failed:Default::default(),resume_key:None,detached_until:None,generation:0,
+                receiver: None,
+                window: SharedWindow::default(),
+                recovery_enabled: Default::default(),
+                resume_failed: Default::default(),
+                resume_key: None,
+                detached_until: None,
+                generation: 0,
+                handover: Handover::default(),
+                binding: 0,
+                pending_members: Arc::default(),
+                outlet: Arc::new(Outlet::new()),
                 diagnostics: false,
                 probe_window: None,
                 probe_count: 0,
@@ -951,16 +1395,48 @@ impl State {
         Ok((client_id, token, members, notices))
     }
 
-    fn resume(&mut self,id:u64,key:Token,received:u64,now:Instant)->io::Result<(u64,Token,Vec<Peer>,Vec<Notice>)> {
-        let client=self.clients.get_mut(&id).ok_or_else(||io::Error::new(ErrorKind::NotFound,"unknown resume session"))?;
-        if client.resume_key!=Some(key)||!client.recovery_enabled.load(Ordering::Acquire)||client.resume_failed.load(Ordering::Acquire) {return Err(invalid("invalid resume session"));}
-        match client.detached_until {None=>return Err(io::Error::new(ErrorKind::WouldBlock,"session still attached")),Some(deadline) if now>=deadline=>return Err(invalid("expired resume session")),_=>{}}
-        client.window.lock().unwrap_or_else(|p|p.into_inner()).acknowledge(received)?;
-        client.detached_until=None;
-        client.generation=client.generation.checked_add(1).ok_or_else(||invalid("session generation exhausted"))?;
-        let token=client.token;let group=client.group;
-        record("INFO","session_resumed",format_args!("client={id}"));
-        Ok((id,token,self.members(group),self.diagnostic_notices(group)))
+    fn resume(
+        &mut self,
+        id: u64,
+        key: Token,
+        received: u64,
+        now: Instant,
+    ) -> io::Result<(u64, Token, Vec<Peer>, Vec<Notice>)> {
+        let client = self.clients.get_mut(&id)
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "unknown resume session"))?;
+        if client.resume_key != Some(key)
+            || !client.recovery_enabled.load(Ordering::Acquire)
+            || client.resume_failed.load(Ordering::Acquire)
+            || *client.closing.borrow()
+        {
+            return Err(invalid("invalid resume session"));
+        }
+        if client.detached_until.is_some_and(|deadline| now >= deadline) {
+            return Err(invalid("expired resume session"));
+        }
+        let mut window = client.window.lock().unwrap_or_else(|p| p.into_inner());
+        // 探测时仅检查，不提前释放任何记录；重复 ACK 与要求回退水位的 Resume 不同。
+        if !window.can_resume(received) {
+            // 只有已核验身份且完成协商的客户端才认识独立的水位失败答复。
+            return Err(if client.handover.negotiated() {
+                io::Error::new(ErrorKind::InvalidData, netburrow_protocol::RESUME_INVALID_PROGRESS)
+            } else {
+                invalid("invalid resume acknowledgement")
+            });
+        }
+        if client.detached_until.is_none() {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "session still attached"));
+        }
+        let generation = client.generation.checked_add(1)
+            .ok_or_else(|| invalid("session generation exhausted"))?;
+        window.acknowledge(received)?;
+        drop(window);
+        client.detached_until = None;
+        client.generation = generation;
+        client.handover.attached();
+        let token = client.token;
+        let group = client.group;
+        Ok((id, token, self.members(group), self.diagnostic_notices(group)))
     }
 
     fn bind(
@@ -995,6 +1471,7 @@ impl State {
         client.epoch = epoch;
         client.udp_address = None;
         if game_changed {
+            client.binding = client.binding.saturating_add(1);
             client.last_status_at = None;
             client.reported_status = None;
         }
@@ -1042,7 +1519,10 @@ impl State {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return false;
         };
-        if client.token != token || client.ip != address.ip() {
+        if client.token != token || client.ip != address.ip()
+            || client.detached_until.is_some() || client.generation != 0
+            || client.resume_failed.load(Ordering::Acquire)
+        {
             return false;
         }
         client.udp_address = Some(address);
@@ -1099,8 +1579,11 @@ impl State {
     }
 
     fn valid_target(&self, source: &Client, packet: &Packet) -> Result<u64, Route> {
-        if source.resume_failed.load(Ordering::Acquire) {
+        if source.resume_failed.load(Ordering::Acquire) || source.detached_until.is_some() {
             return Err(Route::Rejected("connection is not active"));
+        }
+        if packet.send_type > 3 {
+            return Err(Route::Rejected("invalid game send type"));
         }
         if source.steam_id == 0
             || source.epoch == 0
@@ -1148,13 +1631,42 @@ impl State {
     }
 
     fn enqueue(&self, client_id: u64, message: Message) -> Result<(), QueueError> {
+        self.enqueue_tracked(client_id, message, None)
+    }
+
+    fn enqueue_tracked(
+        &self,
+        client_id: u64,
+        message: Message,
+        flow: Option<Arc<Flow>>,
+    ) -> Result<(), QueueError> {
         let client = self.clients.get(&client_id).ok_or(QueueError::Closed)?;
-        if client.resume_failed.load(Ordering::Acquire) { return Err(QueueError::Closed); }
-        if client.detached_until.is_some() && !netburrow_protocol::replayable(&message) {return Ok(());}
-        let members = matches!(&message, Message::Members(_));
+        if client.resume_failed.load(Ordering::Acquire) {
+            return Err(QueueError::Closed);
+        }
+        if client.detached_until.is_some() && !replayable(&message) {
+            if let (Some(flow), Message::Data(packet)) = (flow, &message) {
+                flow.detached.add(tcp_data_len(packet));
+            }
+            return Ok(());
+        }
+        let priority = Priority::of(&message);
+        let members = matches!(message, Message::Members(_));
+        let welcome = matches!(message, Message::Welcome { .. });
+        let framed = client.framing() && replayable(&message);
+        let data = match (&message, flow) {
+            (Message::Data(packet), Some(flow)) => Some((flow, Kind::of(packet), packet.payload.len())),
+            _ => None,
+        };
+        let trace = Some(Trace { outlet: client.outlet.clone(), data });
         let result = enqueue(
             &client.output,
-            message,
+            Submission {
+                message,
+                framed,
+                members: (members && framed).then(|| client.pending_members.clone()),
+                trace,
+            },
             client.max_queued_bytes,
             client.queued_bytes.clone(),
             self.total_queue_limit,
@@ -1162,27 +1674,40 @@ impl State {
             self.group_queue_limit,
             client.group_queued_bytes.clone(),
         );
-        if let Err(QueueError::Full(reason)) = &result {
-            // Concurrent sending/ACKs can advance these snapshots after the rejection.
-            let replay_bytes = client.window.lock().unwrap_or_else(|p| p.into_inner()).pending_bytes();
-            record("WARN", "queue_full", format_args!(
-                "client={client_id} reason={reason} queued_messages={} max_messages={} queued_bytes={} max_bytes={} replay_bytes={replay_bytes} total_queued_bytes={} total_max_bytes={}",
-                client.output.max_capacity() - client.output.capacity(), client.output.max_capacity(),
-                client.queued_bytes.load(Ordering::Acquire), client.max_queued_bytes,
-                self.queued_total.load(Ordering::Acquire), self.total_queue_limit,
-            ));
-        }
-        if result.is_err() {
+        if let Err(error) = &result {
             increment(&self.stats.queue_failed);
-            if members {
-                // A missing identity barrier makes later data unsafe to acknowledge.
-                // Retained sessions must also fail: replay cannot recreate this notice.
+            increment(match error {
+                QueueError::Full("messages") => &self.stats.full_messages,
+                QueueError::Full("client_bytes") => &self.stats.full_client_bytes,
+                QueueError::Full("group_bytes") => &self.stats.full_group_bytes,
+                QueueError::Full("total_bytes") => &self.stats.full_total_bytes,
+                QueueError::Full(_) => unreachable!(),
+                QueueError::Closed => &self.stats.queue_closed,
+                QueueError::Invalid => &self.stats.queue_invalid,
+            });
+            if priority == Priority::Telemetry {
+                increment(&self.stats.telemetry_rejected);
+            }
+            if members || welcome {
+                // 缺失身份屏障时，后续数据既不能接纳也不能恢复重放。
                 client.resume_failed.store(true, Ordering::Release);
                 client.closing.send_replace(true);
-                record("WARN", "members_queue_failed", format_args!("client={client_id}"));
+                let event = if members { "members_queue_failed" } else { "welcome_queue_failed" };
+                self.stats.event("WARN", event, move || format!("client={client_id}"));
             }
         }
         result
+    }
+
+    fn notices(&self, notices: Vec<Notice>) {
+        for notice in notices {
+            let _ = self.enqueue(notice.target, notice.message);
+        }
+    }
+
+    fn disconnect(&mut self, client_id: u64) {
+        let notices = self.remove(client_id, Instant::now());
+        self.notices(notices);
     }
 
     fn remove(&mut self, client_id: u64, now: Instant) -> Vec<Notice> {
@@ -1190,8 +1715,14 @@ impl State {
             return Vec::new();
         };
         increment(&self.stats.disconnected);
-        record("INFO", "disconnected", format_args!("client={client_id}"));
-        let _ = client.closing.send(true);
+        let generation = client.generation;
+        let binding = client.binding;
+        let reserved = client.queued_bytes.load(Ordering::Acquire);
+        let unsent = client.output.max_capacity() - client.output.capacity();
+        self.stats.event("INFO", "disconnected", move || {
+            format!("client={client_id} generation={generation} binding={binding} reserved_bytes={reserved} unsent={unsent}")
+        });
+        client.closing.send_replace(true);
         let mut notices = self.notices_for_group(client.group, None);
         notices.extend(self.status_notices_for_group(client.group, now));
         notices.extend(self.diagnostic_notices(client.group));
@@ -1261,7 +1792,7 @@ impl State {
 
 fn enqueue(
     output: &mpsc::Sender<Queued>,
-    message: Message,
+    submission: impl Into<Submission>,
     maximum: usize,
     budget: Arc<AtomicUsize>,
     total_maximum: usize,
@@ -1269,43 +1800,50 @@ fn enqueue(
     group_maximum: usize,
     group_budget: Arc<AtomicUsize>,
 ) -> Result<(), QueueError> {
-    let bytes = encode(&message).map_err(|_| QueueError::Invalid)?.len();
-    let reserved = budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-        current.checked_add(bytes).filter(|next| *next <= maximum)
-    });
-    if reserved.is_err() {
+    let Submission { message, framed, members, trace } = submission.into();
+    let priority = Priority::of(&message);
+    let mut bytes = encode(&message).map_err(|_| QueueError::Invalid)?.len();
+    if framed {
+        bytes += SESSION_FRAME_OVERHEAD;
+        if bytes > netburrow_protocol::MAX_FRAME {
+            return Err(QueueError::Invalid);
+        }
+    }
+    if output.is_closed() {
+        return Err(QueueError::Closed);
+    }
+    let reserve = |budget: &AtomicUsize, limit: usize| {
+        budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current.checked_add(bytes).filter(|next| *next <= priority.ceiling(limit))
+        }).is_ok()
+    };
+    if !reserve(&budget, maximum) {
         return Err(QueueError::Full("client_bytes"));
     }
-    if group_budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-        current.checked_add(bytes).filter(|next| *next <= group_maximum)
-    }).is_err() {
+    if !reserve(&group_budget, group_maximum) {
         budget.fetch_sub(bytes, Ordering::AcqRel);
         return Err(QueueError::Full("group_bytes"));
     }
-    let total_reserved =
-        total_budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            current
-                .checked_add(bytes)
-                .filter(|next| *next <= total_maximum)
-        });
-    if total_reserved.is_err() {
+    if !reserve(&total_budget, total_maximum) {
         budget.fetch_sub(bytes, Ordering::AcqRel);
         group_budget.fetch_sub(bytes, Ordering::AcqRel);
         return Err(QueueError::Full("total_bytes"));
     }
-    match output.try_send(Queued {
-        message,
-        bytes,
-        budget: budget.clone(),
-        total_budget: total_budget.clone(),
-        group_budget,
-        released: false,
-    }) {
-        Ok(()) => Ok(()),
-        // The returned Queued owns the reservation and releases it on drop.
-        Err(mpsc::error::TrySendError::Full(_)) => Err(QueueError::Full("messages")),
-        Err(mpsc::error::TrySendError::Closed(_)) => Err(QueueError::Closed),
+    if let Some(counter) = &members {
+        counter.fetch_add(1, Ordering::AcqRel);
     }
+    let charge = Charge { bytes, members, budget, total_budget, group_budget };
+    let limit = output.max_capacity();
+    if limit - output.capacity() >= priority.ceiling(limit) {
+        return Err(QueueError::Full("messages"));
+    }
+    let slot = output.try_reserve().map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => QueueError::Full("messages"),
+        mpsc::error::TrySendError::Closed(_) => QueueError::Closed,
+    })?;
+    let waiting = trace.map(|trace| trace.queued(bytes));
+    slot.send(Queued { message, charge, waiting });
+    Ok(())
 }
 
 fn invalid(message: &'static str) -> io::Error {

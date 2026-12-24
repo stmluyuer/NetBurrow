@@ -1,4 +1,5 @@
 //! Bounded network diagnostics. Metadata never changes game packet admission or delivery.
+use crate::PacketCount;
 use netburrow_protocol::{Delivery, Packet, Peer, PeerProbe};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,6 +27,9 @@ pub struct PathPeer {
     pub probe_timed_out: bool,
     pub rtt_ms: Option<u64>,
     pub success_age_ms: Option<u64>,
+    /// 只代表本机在当前成员路径观察到的末段，不能反推对端如何发给 Relay。
+    pub tcp_in: PacketCount,
+    pub udp_in: PacketCount,
     pub flows: [SequenceReport; 2],
 }
 #[derive(Clone, Debug, Default)]
@@ -50,6 +54,14 @@ impl PathDiagnostics {
         )];
         for p in &self.peers {
             lines.push(format!("path member={} supported={} tcp_probe_sent={} replies={} timeouts={} pending={} timed_out={} rtt_ms={:?} success_age_ms={:?}", p.member, p.supported, p.probe_sent, p.probe_received, p.probe_timeouts, p.probe_pending, p.probe_timed_out, p.rtt_ms, p.success_age_ms));
+            lines.push(format!(
+                "local_receive member={} tcp_packets={} tcp_payload_bytes={} udp_packets={} udp_payload_bytes={}",
+                p.member, p.tcp_in.packets, p.tcp_in.bytes, p.udp_in.packets, p.udp_in.bytes,
+            ));
+            if !self.relay_supported || !p.supported {
+                lines.push(format!("sequence member={} unavailable=not_negotiated", p.member));
+                continue;
+            }
             for (lane, f) in p.flows.iter().enumerate() {
                 lines.push(format!("sequence member={} reliable={} assigned={} sent_stream={} received_stream={} highest={} received={} gaps_detected={} missing_window={} reordered={} duplicates={} too_old={} stream_changes={}", p.member, lane == 1, f.assigned, f.sent_stream, f.received_stream, f.highest, f.received, f.gaps_detected, f.missing_window, f.reordered, f.duplicates, f.too_old, f.stream_changes));
             }
@@ -62,6 +74,8 @@ impl PathDiagnostics {
 struct Flow {
     report: SequenceReport,
     seen: BTreeSet<u64>,
+    // 原会话接续时，队友可能仍在沿用旧流号。之前已经观察过的序号不是新窗口的缺口。
+    before_resume: u64,
 }
 impl Flow {
     fn receive(&mut self, d: Delivery) {
@@ -76,10 +90,11 @@ impl Flow {
             }
             r.received_stream = d.stream;
             r.highest = 0;
+            self.before_resume = 0;
             self.seen.clear();
         }
         r.received += 1;
-        if d.sequence <= r.highest.saturating_sub(WINDOW) {
+        if d.sequence <= self.before_resume.max(r.highest.saturating_sub(WINDOW)) {
             r.too_old += 1;
             return;
         }
@@ -95,12 +110,14 @@ impl Flow {
             r.reordered += 1;
         }
         self.seen.insert(d.sequence);
-        r.missing_window = r.highest.min(WINDOW) - self.seen.len() as u64;
+        r.missing_window = (r.highest - self.before_resume).min(WINDOW) - self.seen.len() as u64;
     }
 }
 struct PeerState {
     peer: Peer,
     flows: [Flow; 2],
+    tcp_in: PacketCount,
+    udp_in: PacketCount,
     pending: Option<(u64, Instant)>,
     last_attempt: Option<Instant>,
     last_success: Option<Instant>,
@@ -115,6 +132,8 @@ impl PeerState {
         Self {
             peer,
             flows: Default::default(),
+            tcp_in: PacketCount::default(),
+            udp_in: PacketCount::default(),
             pending: None,
             last_attempt: None,
             last_success: None,
@@ -137,6 +156,20 @@ pub(crate) struct Tracker {
     omitted: usize,
 }
 impl Tracker {
+    /// 只接续仍属于同一游戏代次的接收水位；不沿用旧探测、耗时或发送统计。
+    /// 后续 Members 屏障仍会依次移除已退出、换局的路径。
+    pub fn resumed(&mut self) {
+        for previous in self.peers.values_mut() {
+            let mut next = PeerState::new(previous.peer.clone());
+            for (new, old) in next.flows.iter_mut().zip(&previous.flows) {
+                new.report.received_stream = old.report.received_stream;
+                new.report.highest = old.report.highest;
+                new.before_resume = old.report.highest;
+            }
+            *previous = next;
+        }
+    }
+
     pub fn capabilities(&mut self, peers: Vec<u64>) {
         self.supported = true;
         self.capable = peers.into_iter().take(1024).collect();
@@ -212,8 +245,8 @@ impl Tracker {
             sequence,
         });
     }
-    pub fn receive(&mut self, packet: &Packet) {
-        let (Some(own), Some(d)) = (&self.own, packet.delivery) else {
+    pub fn receive(&mut self, packet: &Packet, udp: bool) {
+        let Some(own) = &self.own else {
             return;
         };
         if packet.to != own.steam_id || packet.target_epoch != own.epoch {
@@ -224,7 +257,9 @@ impl Tracker {
             .iter_mut()
             .find(|(_, p)| p.peer.steam_id == packet.from && p.peer.epoch == packet.source_epoch)
         {
-            if self.capable.contains(id) {
+            let counter = if udp { &mut peer.udp_in } else { &mut peer.tcp_in };
+            counter.add(packet.payload.len());
+            if let Some(d) = packet.delivery && self.capable.contains(id) {
                 peer.flows[usize::from(packet.send_type >= 2)].receive(d);
             }
         }
@@ -328,6 +363,8 @@ impl Tracker {
                     success_age_ms: p
                         .last_success
                         .map(|t| now.saturating_duration_since(t).as_millis() as u64),
+                    tcp_in: p.tcp_in,
+                    udp_in: p.udp_in,
                     flows: std::array::from_fn(|i| p.flows[i].report.clone()),
                 })
                 .collect(),

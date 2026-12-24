@@ -1,5 +1,5 @@
 //! Passive local observations: no new network requests and no changes to packet delivery.
-use crate::Snapshot;
+use crate::{Snapshot, client::client_log};
 use std::{
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
@@ -18,28 +18,41 @@ impl Monitor {
             let mut previous = start;
             let mut interfaces = String::new();
             let mut last_interfaces = start;
-            crate::diagnostics::network_history(&["start interval_ms=1000; adapters describe local links only, not Internet or Steam reachability; peer probes use existing 5s TCP probes; sub-second outages may be missed; game counters are latest Hook reports, not packet timestamps".into()]);
+            client_log::network_history(&["start interval_ms=1000; adapters describe local links only, not Internet or Steam reachability; peer probes use existing 5s TCP probes; sub-second outages may be missed; game counters are latest Hook reports, not packet timestamps".into()]);
             loop {
-                let now = Instant::now();
-                // Copy under the lock; OS queries and disk writes do not hold the shared state lock.
-                let snapshot = state.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                // 中断前的即时点与周期点共用一个取数边界，避免重复结算或覆盖更新的现场。
+                let (snapshot, now, sampled_at) = {
+                    let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+                    let now = Instant::now();
+                    let sampled_at = client_log::Stamp::now();
+                    current.capture_interval(now);
+                    (current.clone(), now, sampled_at)
+                };
                 let trends = Arc::new(crate::SessionTrends::next(&snapshot, now));
-                state.lock().unwrap_or_else(|p| p.into_inner()).trends = trends;
+                {
+                    let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+                    if Arc::ptr_eq(&current.incidents, &snapshot.incidents) {
+                        current.trends = trends;
+                    }
+                }
                 let mut lines = sample(&snapshot, now, now.duration_since(start), now.duration_since(previous));
                 let current = adapter_states();
-                if current != interfaces || now.duration_since(last_interfaces) >= Duration::from_secs(30) {
-                    lines.push(format!("adapters {current}"));
+                if current != interfaces {
+                    client_log::network_history(&[format!("adapters {current}")]);
                     interfaces = current;
                     last_interfaces = now;
+                } else if now.duration_since(last_interfaces) >= Duration::from_secs(30) {
+                    lines.push(format!("adapters {current}"));
+                    last_interfaces = now;
                 }
-                crate::diagnostics::network_history(&lines);
+                client_log::sample(sampled_at, lines);
                 previous = now;
                 match stopped.recv_timeout(Duration::from_secs(1)) {
                     Err(mpsc::RecvTimeoutError::Timeout) => {},
                     _ => break,
                 }
             }
-            crate::diagnostics::network_history(&["stop monitor ended".into()]);
+            client_log::network_history(&["stop monitor ended".into()]);
         });
         match worker {
             Ok(worker) => Some(Self {
@@ -47,7 +60,7 @@ impl Monitor {
                 worker: Some(worker),
             }),
             Err(error) => {
-                crate::diagnostics::record(
+                client_log::record(
                     "WARN",
                     "network history",
                     &format!("monitor unavailable: {error}"),

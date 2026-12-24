@@ -1,4 +1,5 @@
 //! Local bounded socket handoff. Never await a data-queue permit in a socket reader.
+use crate::IoSample;
 use netburrow_protocol::{
     MAX_FRAME, Message, decode, encode,
     local::{Admission, Frames, IPC_TIMEOUT, Limits},
@@ -28,6 +29,9 @@ impl Session {
     pub fn enable(&self) {self.enabled.store(true,Ordering::Release);}
     pub fn received(&self)->u64 {self.window.lock().unwrap_or_else(|p|p.into_inner()).received_through()}
     pub fn acknowledge(&self,n:u64)->io::Result<()> {self.window.lock().unwrap_or_else(|p|p.into_inner()).acknowledge(n)}
+    pub fn resume_acknowledge(&self, n: u64) -> io::Result<()> {
+        self.window.lock().unwrap_or_else(|p| p.into_inner()).resume_acknowledge(n)
+    }
 }
 
 struct State {
@@ -35,9 +39,63 @@ struct State {
     closed: bool,
     error: Option<io::Error>,
     active: Instant,
-    pong: Instant,
     writing_since: Option<Instant>,
+    replay_since: Option<Instant>,
+    sample: IoSample,
 }
+impl State {
+    fn discarded(&mut self, bytes: usize) {
+        self.sample.discarded_packets += 1;
+        self.sample.discarded_bytes += bytes as u64;
+    }
+
+    fn removed_since(&mut self, expected: (usize, usize)) {
+        let (count, bytes) = self.frames.usage(None);
+        self.sample.discarded_packets += (expected.0 - count) as u64;
+        self.sample.discarded_bytes += (expected.1 - bytes) as u64;
+    }
+
+    fn admission(&mut self, result: Admission, bytes: usize, before: (usize, usize), drops: u64) {
+        match result {
+            Admission::Queued => {
+                self.sample.accepted(bytes, Instant::now());
+                // 可靠包入队时可能挤掉一个或多个已接纳的不可靠包。
+                self.removed_since((before.0 + 1, before.1 + bytes));
+            }
+            Admission::Dropped if self.frames.dropped == drops => {
+                // 旧游戏、已隔离成员的包不消耗队列容量，也不属于拥堵。
+                self.discarded(bytes);
+            }
+            Admission::Dropped | Admission::PeerFailed(..) => {
+                self.sample.rejected_packets += 1;
+                self.sample.rejected_bytes += bytes as u64;
+                self.sample.rejected_at.get_or_insert_with(Instant::now);
+                self.removed_since(before);
+            }
+        }
+    }
+
+    fn finish_write(&mut self, now: Instant) {
+        if let Some(start) = self.writing_since.take() {
+            self.sample.write_elapsed(start, now);
+        }
+    }
+
+    fn account_replay(&mut self, now: Instant) {
+        if let Some(start) = &mut self.replay_since {
+            // 跨采样的重放只计本段，保留不足一毫秒的余量。
+            let elapsed = (now - *start).as_millis() as u64;
+            self.sample.replay_ms += elapsed;
+            *start += Duration::from_millis(elapsed);
+        }
+    }
+}
+enum CompletedFrame {
+    Control,
+    Game { bytes: usize, udp: bool },
+    Replay { inner_bytes: usize },
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Budget(Arc<Mutex<Vec<std::sync::Weak<Mutex<State>>>>>);
 #[derive(Clone)]
@@ -49,7 +107,7 @@ pub(crate) struct Mailbox {
 impl Mailbox {
     pub fn reopen(&self) {
         let mut s=self.state.lock().unwrap_or_else(|p|p.into_inner());
-        s.closed=false;s.error=None;s.active=Instant::now();s.pong=s.active;s.writing_since=None;
+        s.closed=false;s.error=None;s.active=Instant::now();
     }
     #[cfg(test)]
     pub fn new(by_source: bool) -> Self {
@@ -61,8 +119,9 @@ impl Mailbox {
             closed: false,
             error: None,
             active: Instant::now(),
-            pong: Instant::now(),
             writing_since: None,
+            replay_since: None,
+            sample: IoSample::default(),
         }));
         {
             let mut queues = budget.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -82,13 +141,16 @@ impl Mailbox {
         let queues = self.budget.0.lock().unwrap_or_else(|p| p.into_inner());
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed {
+            if let Message::Data(packet) = &message {
+                state.discarded(packet.payload.len());
+            }
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "local queue closed",
             ));
         }
         let mut limits = Limits::default();
-        if let Message::Data(p) = &message {
+        let game = if let Message::Data(p) = &message {
             let key = state.frames.packet_key(p);
             for queue in queues
                 .iter()
@@ -103,21 +165,23 @@ impl Mailbox {
                 limits.peer_packets = limits.peer_packets.saturating_sub(peer_count);
                 limits.peer_bytes = limits.peer_bytes.saturating_sub(peer_bytes);
             }
-        }
+            Some((p.payload.len(), state.frames.usage(None), state.frames.dropped))
+        } else {
+            None
+        };
         let result = state
             .frames
             .push_limited(message, udp, limits)
             .map_err(io::Error::other);
+        if let (Some((bytes, before, drops)), Ok(admission)) = (game, &result) {
+            state.admission(*admission, bytes, before, drops);
+        }
         drop(state);
         self.notify.notify_one();
         result
     }
-    pub fn observed(&self, pong: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.active = Instant::now();
-        if pong {
-            state.pong = state.active;
-        }
+    fn observed(&self) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).active = Instant::now();
     }
     pub fn age(&self) -> Duration {
         self.state
@@ -126,27 +190,65 @@ impl Mailbox {
             .active
             .elapsed()
     }
-    pub fn pong_age(&self) -> Duration {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pong
-            .elapsed()
+    pub fn take_sample(&self) -> IoSample {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        state.account_replay(now);
+        let mut sample = std::mem::take(&mut state.sample);
+        let (packets, bytes) = state.frames.usage(None);
+        sample.queued_packets = packets as u64;
+        sample.queued_bytes = bytes as u64;
+        sample.oldest_ms = state.frames.oldest_packet_at().map(|at| (now - at).as_millis() as u64);
+        sample.writing_ms = state.writing_since.map(|at| (now - at).as_millis() as u64);
+        sample
+    }
+    fn completed(&self, session: &Session, sequence: Option<u64>, frame: CompletedFrame) {
+        let now = Instant::now();
+        // 与 Writer::take_sample 一样先锁窗口再锁队列。采样不能把一帧同时算成在写和已写。
+        let mut window = sequence.map(|n| {
+            (session.window.lock().unwrap_or_else(|p| p.into_inner()), n)
+        });
+        if let Some((window, n)) = &mut window {
+            window.mark_written(*n);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.finish_write(now);
+        match frame {
+            CompletedFrame::Control => {}
+            CompletedFrame::Game { bytes, udp } => {
+                state.sample.written_packets += 1;
+                state.sample.written_bytes += bytes as u64;
+                if udp {
+                    state.sample.udp_packets += 1;
+                    state.sample.udp_bytes += bytes as u64;
+                }
+            }
+            CompletedFrame::Replay { inner_bytes } => {
+                state.sample.replay_frames += 1;
+                state.sample.replay_bytes += inner_bytes as u64;
+            }
+        }
+    }
+    fn finish_writing(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        state.finish_write(now);
+        state.account_replay(now);
+        state.replay_since = None;
     }
     pub fn fail_peer(&self, peer: u64, epoch: u64) {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .frames
-            .fail(peer, epoch);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let before = state.frames.usage(None);
+        state.frames.fail(peer, epoch);
+        state.removed_since(before);
+        drop(state);
         self.notify.notify_one();
     }
     pub fn set_local_epoch(&self, epoch: u64) {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .frames
-            .set_local_epoch(epoch);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let before = state.frames.usage(None);
+        state.frames.set_local_epoch(epoch);
+        state.removed_since(before);
     }
     pub fn dropped(&self) -> u64 {
         self.state
@@ -185,11 +287,16 @@ impl Mailbox {
                         return Some(Ok((Message::IpcPeerFault { peer, epoch }, false)));
                     }
                 }
-                if let Some(message) = state.frames.pop_tagged() {
-                    if !faults {
-                        state.writing_since = Some(Instant::now());
+                if let Some((message, udp, queued_at)) = state.frames.pop_timed() {
+                    let now = Instant::now();
+                    // 入口交给主循环、出口开始写都在这里计一次；心跳和控制帧不稀释游戏包分布。
+                    if matches!(message, Message::Data(_)) {
+                        state.sample.dequeued(queued_at, now);
                     }
-                    return Some(Ok(message));
+                    if !faults {
+                        state.writing_since = Some(now);
+                    }
+                    return Some(Ok((message, udp)));
                 }
                 if state.closed {
                     return None;
@@ -230,6 +337,7 @@ impl Writer {
         self.task.abort();
         // Cancellation must finish before a replacement snapshots the replay window.
         let _ = (&mut self.task).await;
+        self.queue.finish_writing();
     }
     pub fn rebind(&mut self,socket:OwnedWriteHalf) {
         self.task.abort();self.queue.reopen();
@@ -237,8 +345,17 @@ impl Writer {
         self.task=spawn_writer(socket,self.queue.clone(),self.completed.clone(),self.udp_completed.clone(),self.failure.clone(),self.deadline,self.session.clone());
     }
     pub fn send(&self, message: Message) -> io::Result<Admission> {
-        if !self.session.enabled() {self.check()?;}
-        self.queue.post(message)
+        self.send_data(message, false)
+    }
+    pub fn take_sample(&self) -> IoSample {
+        let mut window = self.session.window.lock().unwrap_or_else(|p| p.into_inner());
+        let mut sample = self.queue.take_sample();
+        sample.window = window.snapshot();
+        if let Some((at, elapsed)) = window.take_ack_peak() {
+            sample.max_ack_ms = elapsed.as_millis() as u64;
+            sample.max_ack_at = Some(at);
+        }
+        sample
     }
     pub fn check(&self) -> io::Result<()> {
         match self.failure.lock().unwrap_or_else(|p|p.into_inner()).as_ref() {
@@ -256,15 +373,25 @@ impl Writer {
     }
     pub fn udp_count(&self) -> u64 {self.udp_completed.load(Ordering::Relaxed)}
     pub fn send_data(&self, message: Message, udp: bool) -> io::Result<Admission> {
-        if !self.session.enabled() {self.check()?;}
+        if !self.session.enabled() {
+            if let Err(error) = self.check() {
+                if let Message::Data(packet) = &message {
+                    self.queue.state.lock().unwrap_or_else(|p| p.into_inner()).discarded(packet.payload.len());
+                }
+                return Err(error);
+            }
+        }
         self.queue.post_tagged(message, udp)
     }
     pub async fn drain(&self) -> io::Result<()> {
         tokio::time::timeout(Duration::from_millis(250), async {
             loop {
                 self.check()?;
-                let idle = {let state = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());state.writing_since.is_none() && state.frames.is_empty()};
-                if idle {return Ok(());}
+                let idle = {
+                    let state = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.replay_since.is_none() && state.writing_since.is_none() && state.frames.is_empty()
+                };
+                if idle {return self.check();}
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control drain deadline"))?
@@ -273,49 +400,54 @@ impl Writer {
 
 fn spawn_writer(mut socket:OwnedWriteHalf,input:Mailbox,done:Arc<AtomicU64>,udp_done:Arc<AtomicU64>,error:Arc<Mutex<Option<(io::ErrorKind,String)>>>,deadline:Duration,session:Session)->JoinHandle<()> {
     tokio::spawn(async move {
-        let result=async {
-            let replay=session.window.lock().unwrap_or_else(|p|p.into_inner()).pending();
-            for (sequence,body) in replay {
-                let bytes=encode(&Message::SessionFrame {sequence,body})?;
-                tokio::time::timeout(deadline,socket.write_all(&bytes)).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"replay write deadline"))??;
-            }
-            while let Some(message) = input.next(false).await {
-                let result = async {
-                    let (message, udp) = message?;
-                    let data = matches!(message, Message::Data(_));
-                    let bytes = if session.enabled() && netburrow_protocol::replayable(&message) {
-                        let body=encode(&message)?;
-                        let sequence=session.window.lock().unwrap_or_else(|p|p.into_inner()).retain(body.clone()).map_err(|e|io::Error::new(io::ErrorKind::InvalidData,format!("resume buffer exhausted: {e}")))?;
-                        encode(&Message::SessionFrame {sequence,body})?
-                    } else {encode(&message)?};
-                    drop(message);
+        let result = async {
+            let replay_start = Instant::now();
+            let replay = session.window.lock().unwrap_or_else(|p| p.into_inner()).pending();
+            if !replay.is_empty() {
+                input.state.lock().unwrap_or_else(|p| p.into_inner()).replay_since = Some(replay_start);
+                for (sequence, body) in replay {
+                    let inner_bytes = body.len();
+                    input.state.lock().unwrap_or_else(|p| p.into_inner()).writing_since = Some(Instant::now());
+                    let bytes = encode(&Message::SessionFrame { sequence, body })?;
                     tokio::time::timeout(deadline, socket.write_all(&bytes))
                         .await
-                        .map_err(|_| {
-                            io::Error::new(io::ErrorKind::TimedOut, "socket frame write deadline")
-                        })??;
-                    if data {
-                        done.fetch_add(1, Ordering::Relaxed);
-                        if udp {
-                            udp_done.fetch_add(1, Ordering::Relaxed);
-                        }
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replay write deadline"))??;
+                    input.completed(&session, Some(sequence), CompletedFrame::Replay { inner_bytes });
+                }
+                input.finish_writing();
+            }
+            while let Some(message) = input.next(false).await {
+                let (message, udp) = message?;
+                let frame = match &message {
+                    Message::Data(p) => CompletedFrame::Game { bytes: p.payload.len(), udp },
+                    _ => CompletedFrame::Control,
+                };
+                let (bytes, sequence) = if session.enabled() && netburrow_protocol::replayable(&message) {
+                    let body = encode(&message)?;
+                    let sequence = session.window.lock().unwrap_or_else(|p| p.into_inner())
+                        .retain(body.clone())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("resume buffer exhausted: {e}")))?;
+                    (encode(&Message::SessionFrame { sequence, body })?, Some(sequence))
+                } else {
+                    (encode(&message)?, None)
+                };
+                drop(message);
+                tokio::time::timeout(deadline, socket.write_all(&bytes))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "socket frame write deadline"))??;
+                if matches!(frame, CompletedFrame::Game { .. }) {
+                    done.fetch_add(1, Ordering::Relaxed);
+                    if udp {
+                        udp_done.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok::<_, io::Error>(())
                 }
-                .await;
-                if let Err(e) = result {
-                    return Err(e);
-                }
-                input
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .writing_since = None;
+                input.completed(&session, sequence, frame);
             }
             Ok::<_,io::Error>(())
         }.await;
         if let Err(e)=result {
             *error.lock().unwrap_or_else(|p|p.into_inner())=Some((e.kind(),e.to_string()));
+            input.finish_writing();
             if !session.enabled() {input.close(None);}
         }
     })
@@ -376,7 +508,7 @@ fn reader_inner(mut socket:impl AsyncRead+Unpin+Send+'static,queue:Mailbox,ipc:b
                         queue.close(Some(io::Error::other("local message received from Relay")));
                         return;
                     }
-                    queue.observed(matches!(message, Message::Pong(_)));
+                    queue.observed();
                     if let Err(e) = queue.post(message) {
                         queue.close(Some(e));
                         return;

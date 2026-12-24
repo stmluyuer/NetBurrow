@@ -21,20 +21,26 @@ pub(super) fn export(
         Some(snapshot) => netburrow_core::export_lan_report(snapshot)?,
         None => netburrow_core::export_report(settings, snapshot)?,
     };
-    bundle_to(
-        report.parent().unwrap(),
-        &netburrow_core::diagnostics::directory(),
-        &report,
-        &netburrow_core::config_directory().join("crashes"),
-        #[cfg(target_os = "macos")]
-        (settings, snapshot),
-    )
+    let destination = report.parent().unwrap();
+    let logs = netburrow_core::diagnostics::directory();
+    let crashes = netburrow_core::config_directory().join("crashes");
+    if lan.is_some() && !cfg!(target_os = "macos") {
+        bundle_to(destination, &logs, &report, &crashes)
+    } else {
+        archive_logs(destination, &logs, &report, &crashes, Some((settings, snapshot)))
+    }
     .map_err(|error| netburrow_core::text_format!("无法打包日志：{error}", "Cannot create log archive: {error}"))
 }
 
 fn bundle_to(
     destination: &Path, logs: &Path, report: &Path, crashes: &Path,
-    #[cfg(target_os = "macos")] state: (&netburrow_core::Settings, &netburrow_core::Snapshot),
+) -> io::Result<Bundle> {
+    archive_logs(destination, logs, report, crashes, None)
+}
+
+fn archive_logs(
+    destination: &Path, logs: &Path, report: &Path, crashes: &Path,
+    state: Option<(&netburrow_core::Settings, &netburrow_core::Snapshot)>,
 ) -> io::Result<Bundle> {
     #[cfg(not(target_os = "macos"))]
     let crash = select_crash(crashes)?;
@@ -58,48 +64,36 @@ fn bundle_to(
         let mut archive = zip::ZipWriter::new(output);
         add_file(&mut archive, "diagnostics.txt", open_file(report, false)?)?;
         let mut missing_logs = Vec::new();
-        #[cfg(target_os = "macos")]
-        {
-            // 只读本次 App 的有限滚动日志，不读取容器里其他 Windows 会话或任何转储。
-            for name in ["client.log", "client.previous.log", "network.log", "network.previous.log"] {
-                let mut file = match open_file(&logs.join(name), false) {
-                    Ok(file) => file,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        if name == "client.log" { missing_logs.push(name); }
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
+        // Mac 不读取容器内其他 Windows 会话或转储。原版普通日志两平台均按有限尾部脱敏。
+        for name in [
+            "client.log",
+            #[cfg(not(target_os = "macos"))] "injector.log",
+            #[cfg(not(target_os = "macos"))] "hook.log",
+            "client.previous.log",
+            #[cfg(not(target_os = "macos"))] "injector.previous.log",
+            #[cfg(not(target_os = "macos"))] "hook.previous.log",
+            "network.log", "network.previous.log",
+        ] {
+            let mut file = match open_file(&logs.join(name), false) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if matches!(name, "client.log" | "injector.log" | "hook.log") { missing_logs.push(name); }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some((settings, snapshot)) = state {
                 const LIMIT: u64 = 2 * 1024 * 1024;
-                let start = file.metadata()?.len().saturating_sub(LIMIT);
+                let len = file.metadata()?.len();
+                let start = len.saturating_sub(LIMIT);
                 file.seek(io::SeekFrom::Start(start))?;
                 let mut bytes = Vec::new();
-                file.take(LIMIT).read_to_end(&mut bytes)?;
+                file.take(len - start).read_to_end(&mut bytes)?;
                 let text = String::from_utf8_lossy(&bytes);
                 let text = if start == 0 { &text } else { text.split_once('\n').map_or("", |(_, full)| full) };
-                add_text(&mut archive, name, &netburrow_core::redact_mac_log(text, state.0, state.1))?;
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        for name in ["client.log", "injector.log", "hook.log"] {
-            match open_file(&logs.join(name), false) {
-                Ok(file) => add_file(&mut archive, name, file)?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => missing_logs.push(name),
-                Err(error) => {
-                    return Err(io::Error::new(
-                        error.kind(),
-                        netburrow_core::text_format!("无法读取 {name}：{error}", "Cannot read {name}: {error}"),
-                    ));
-                }
-            }
-        }
-        // Rotated files contain the minutes before an incident when export happens later.
-        #[cfg(not(target_os = "macos"))]
-        for name in ["client.previous.log", "injector.previous.log", "hook.previous.log", "network.log", "network.previous.log"] {
-            match open_file(&logs.join(name), false) {
-                Ok(file) => add_file(&mut archive, name, file)?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
-                Err(error) => return Err(error),
+                add_text(&mut archive, name, &snapshot.redact_diagnostic_log(text, settings))?;
+            } else {
+                add_file(&mut archive, name, file)?;
             }
         }
         if !missing_logs.is_empty() {

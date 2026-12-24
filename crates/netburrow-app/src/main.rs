@@ -336,6 +336,8 @@ impl NetBurrowApp {
                 "user stopped networking / application exiting",
             );
             client.stop();
+            // 停止过程中可能记录了取消或最后一次交接，不再沿用按钮点击前的运行态。
+            self.last_snapshot = client.snapshot();
             self.notice = Some(netburrow_core::text!("已断开。再次连接前，请重开正在运行的游戏。", "Disconnected. Restart any running game before reconnecting.").to_owned());
         }
     }
@@ -372,6 +374,7 @@ impl NetBurrowApp {
             snapshot.phase = Phase::Stopped;
             snapshot.detail = netburrow_core::text!("未连接；以下可能包含上次记录", "Disconnected. Data below may be from the previous session.").into();
         }
+        snapshot.pin_diagnostics();
         snapshot
     }
 
@@ -412,9 +415,14 @@ impl NetBurrowApp {
     }
 
     fn status_label(&self) -> (&'static str, Tone) {
-        if self.client.is_some() && (self.last_snapshot.relay_recovering
-            || (self.last_snapshot.ipc_recovering && self.last_snapshot.phase == Phase::Attaching)) {
-            return (netburrow_core::text!("正在恢复连接", "Reconnecting"), Tone::Warn);
+        if self.client.is_some()
+            && let Some((finding, title, _)) = self.last_snapshot.home_notice(Instant::now())
+        {
+            return (title, match finding {
+                netburrow_core::Finding::Info => Tone::Info,
+                netburrow_core::Finding::Activity => Tone::Accent,
+                netburrow_core::Finding::Attention | netburrow_core::Finding::Interrupted => Tone::Warn,
+            });
         }
         match self.current_phase() {
             Phase::Stopped => (netburrow_core::text!("未启用", "Offline"), Tone::Neutral),

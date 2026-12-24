@@ -6,7 +6,7 @@ mod wire;
 mod tests;
 use crate::{
     Settings,
-    diagnostics::record,
+    client::client_log::record,
     process::{GameProcess, ProcessState},
 };
 use std::{

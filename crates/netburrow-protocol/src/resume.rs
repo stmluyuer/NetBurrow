@@ -6,18 +6,38 @@
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
+    time::{Duration, Instant},
 };
 
 const MAX_PENDING_FRAMES: usize = 4096;
 const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Debug)]
+struct Pending {
+    sequence: u64,
+    body: Vec<u8>,
+    written_at: Option<Instant>,
+}
+
+/// 仅含已完整写出且尚未确认的记录；字节沿用重放窗口的内帧口径。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowSnapshot {
+    pub written_frames: u64,
+    pub written_bytes: u64,
+    pub oldest_ms: Option<u64>,
+    pub acknowledged_through: u64,
+}
+
 /// Send replay and receive ordering state for one reliable stream.
 #[derive(Debug, Default)]
 pub struct Window {
-    pending: VecDeque<(u64, Vec<u8>)>,
+    pending: VecDeque<Pending>,
     pending_bytes: usize,
     last_sent: u64,
     received_through: u64,
+    written_frames: usize,
+    written_bytes: usize,
+    ack_peak: Option<(Instant, Duration)>,
 }
 
 impl Window {
@@ -38,10 +58,56 @@ impl Window {
             return Err(capacity("resume window byte capacity exceeded"));
         }
 
-        self.pending.push_back((sequence, body));
+        self.pending.push_back(Pending {
+            sequence,
+            body,
+            written_at: None,
+        });
         self.pending_bytes = pending_bytes;
         self.last_sent = sequence;
         Ok(sequence)
+    }
+
+    /// 仅在整帧写完后打点。读任务可能已经收到确认；重放也不能重置首次写出时间。
+    pub fn mark_written(&mut self, sequence: u64) {
+        let through = self.acknowledged_through();
+        if sequence <= through || sequence > self.last_sent {
+            return;
+        }
+        let frame = &mut self.pending[(sequence - through - 1) as usize];
+        if frame.written_at.is_none() {
+            frame.written_at = Some(Instant::now());
+            self.written_frames += 1;
+            self.written_bytes += frame.body.len();
+        }
+    }
+
+    fn acknowledged_through(&self) -> u64 {
+        self.last_sent - self.pending.len() as u64
+    }
+
+    pub fn snapshot(&self) -> WindowSnapshot {
+        WindowSnapshot {
+            written_frames: self.written_frames as u64,
+            written_bytes: self.written_bytes as u64,
+            // 每个方向仅有一个按序写入者，已写出记录总在窗口前端。
+            oldest_ms: self.pending.front().and_then(|frame| frame.written_at)
+                .map(|at| at.elapsed().as_millis() as u64),
+            acknowledged_through: self.acknowledged_through(),
+        }
+    }
+
+    /// 在两次采样之间已经消退的最长确认等待，以及对应的首次写出时刻。
+    pub fn take_ack_peak(&mut self) -> Option<(Instant, Duration)> {
+        self.ack_peak.take()
+    }
+
+    /// 普通迟到 ACK 可以忽略；恢复若要求从已释放的记录开始，已经无法连续重放。
+    pub fn resume_acknowledge(&mut self, through: u64) -> io::Result<()> {
+        if through < self.acknowledged_through() {
+            return Err(invalid("resume point precedes acknowledged sequence"));
+        }
+        self.acknowledge(through)
     }
 
     /// Applies a cumulative acknowledgement to retained outgoing frames.
@@ -50,20 +116,29 @@ impl Window {
             return Err(invalid("acknowledgement exceeds sent sequence"));
         }
 
-        while self
-            .pending
-            .front()
-            .is_some_and(|(sequence, _)| *sequence <= through)
+        if let Some(at) = self.pending.front()
+            .filter(|frame| frame.sequence <= through)
+            .and_then(|frame| frame.written_at)
         {
-            let (_, body) = self.pending.pop_front().expect("front was checked");
-            self.pending_bytes -= body.len();
+            let age = at.elapsed();
+            if self.ack_peak.is_none_or(|(_, peak)| age > peak) {
+                self.ack_peak = Some((at, age));
+            }
+        }
+        while self.pending.front().is_some_and(|frame| frame.sequence <= through) {
+            let frame = self.pending.pop_front().expect("front was checked");
+            self.pending_bytes -= frame.body.len();
+            if frame.written_at.is_some() {
+                self.written_frames -= 1;
+                self.written_bytes -= frame.body.len();
+            }
         }
         Ok(())
     }
 
     /// Returns a replay snapshot in original send order.
     pub fn pending(&self) -> Vec<(u64, Vec<u8>)> {
-        self.pending.iter().cloned().collect()
+        self.pending.iter().map(|frame| (frame.sequence, frame.body.clone())).collect()
     }
 
     /// Classifies a received sequence without changing receive state.

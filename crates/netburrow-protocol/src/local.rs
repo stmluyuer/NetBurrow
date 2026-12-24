@@ -58,6 +58,7 @@ impl Default for Limits {
 struct Queued {
     message: Message,
     udp: bool,
+    queued_at: Instant,
 }
 impl std::ops::Deref for Queued {
     type Target = Message;
@@ -96,6 +97,12 @@ impl Frames {
     }
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
+    }
+    /// 轮转只移除被选中的包，不改变剩余游戏包的入队顺序。
+    pub fn oldest_packet_at(&self) -> Option<Instant> {
+        self.messages.iter().find_map(|m| {
+            matches!(m.message, Message::Data(_)).then_some(m.queued_at)
+        })
     }
     pub fn new(incoming: bool) -> Self {
         Self {
@@ -276,7 +283,7 @@ impl Frames {
                             && std::mem::discriminant(&self.messages[i].message) == kind
                     })
                 {
-                    self.messages[index] = Queued { message, udp };
+                    self.messages[index] = Queued { message, udp, queued_at: Instant::now() };
                     return Ok(Admission::Queued);
                 }
             }
@@ -284,13 +291,16 @@ impl Frames {
                 return Err("local control queue full");
             }
         }
-        self.messages.push_back(Queued { message, udp });
+        self.messages.push_back(Queued { message, udp, queued_at: Instant::now() });
         Ok(Admission::Queued)
     }
     pub fn pop(&mut self) -> Option<Message> {
         self.pop_tagged().map(|(m, _)| m)
     }
     pub fn pop_tagged(&mut self) -> Option<(Message, bool)> {
+        self.pop_timed().map(|(message, udp, _)| (message, udp))
+    }
+    pub fn pop_timed(&mut self) -> Option<(Message, bool, Instant)> {
         let end = self
             .messages
             .iter()
@@ -308,7 +318,7 @@ impl Frames {
                 )
             })
             .unwrap_or(0);
-        let Queued { message, udp } = self.messages.remove(index)?;
+        let Queued { message, udp, queued_at } = self.messages.remove(index)?;
         if let Message::Data(p) = &message {
             self.last_peer = Some(self.key(p));
             self.packets -= 1;
@@ -316,7 +326,7 @@ impl Frames {
         } else if barrier(&message) {
             self.last_peer = None;
         }
-        Some((message, udp))
+        Some((message, udp, queued_at))
     }
     fn recount(&mut self) {
         self.bytes = 0;
@@ -333,7 +343,13 @@ fn coalescible(message: &Message) -> bool {
     match message {
         Message::IpcHealth(_) | Message::Status(_) | Message::SessionAck(_) => true,
         // Capability negotiation must survive both other negotiations and heartbeats.
-        Message::Ping(value) => !matches!(*value, crate::DIAGNOSTICS_PING | crate::RECOVERY_PING),
+        Message::Ping(value) => !matches!(
+            *value,
+            crate::DIAGNOSTICS_PING
+                | crate::RECOVERY_PING
+                | crate::FAST_RESUME_PING
+                | crate::FAST_RESUME_ENABLE
+        ),
         _ => false,
     }
 }

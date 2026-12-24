@@ -1,4 +1,10 @@
 mod client;
+mod incident;
+pub use incident::*;
+mod io_sample;
+pub(crate) use io_sample::IoSample;
+mod transfer_metrics;
+pub use transfer_metrics::{PacketCount, TransferMetrics};
 pub mod i18n;
 #[cfg(any(windows, target_os = "macos"))]
 mod network_history;

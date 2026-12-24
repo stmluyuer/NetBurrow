@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 const WINDOW: Duration = Duration::from_secs(60);
 const FRESH: Duration = Duration::from_secs(3);
+const SAMPLE_GAP: Duration = Duration::from_secs(2);
 const MAX_MEMBERS: usize = 32;
 
 // 同一个成员槽位重开游戏、恢复连接，前一段累计量都不能当作本段的基数。
@@ -37,6 +38,7 @@ pub struct SessionTrends {
 pub struct TrendPoint {
     pub at: Instant,
     pub relay_ms: Option<u64>,
+    pong_at: Option<Instant>,
     pub sent_per_sec: Option<f32>,
     pub received_per_sec: Option<f32>,
     members: Arc<[MemberPoint]>,
@@ -91,8 +93,36 @@ impl Snapshot {
     }
 
     fn can_sample(&self) -> bool {
-        !self.relay_recovering && !self.ipc_recovering
+        !self.relay_recovering && !self.ipc_recovering && !self.recovery.awaiting_pong()
             && matches!(self.phase, Phase::WaitingForGame | Phase::Attaching | Phase::Ready)
+    }
+
+    /// 首页只给一条当前判断，不把上次恢复时留下的 detail 当成持续的成功提示。
+    pub fn home_notice(&self, now: Instant) -> Option<(Finding, &'static str, &'static str)> {
+        if let Some(notice) = self.recovery_notice(now) { return Some(notice); }
+        if self.phase != Phase::Ready || self.peer_faults > 0 || self.ipc_slow { return None; }
+        let points = self.trend_points(now);
+        if let Some(health) = self.current_hook_health(now)
+            && health.queued_packets > 0 && health.oldest_ms >= 2000
+            && self.game_reads_waiting(now)
+        {
+            return Some((Finding::Attention, text!("游戏暂未取走新数据", "Game packets are pending"),
+                text!("请检查游戏是否暂停或正在加载。", "Check whether the game is paused or loading.")));
+        }
+        let (secs, sent, received) = recent_traffic(points)?;
+        if self.recovery.recently_restored(now) && sent > 0 && received > 0 {
+            return Some((Finding::Activity, text!("已重新观察到双向游戏收发", "Two-way game traffic observed again"),
+                text!("请在游戏中确认画面是否继续。", "Check whether gameplay is advancing.")));
+        }
+        if secs >= 3 && sent == 0 && received == 0
+            && self.peers.iter().any(|p| !p.is_self && p.ready)
+            && self.last_pong_at.is_some_and(|at| now.saturating_duration_since(at) <= FRESH)
+            && self.current_hook_health(now).is_some_and(|h| h.queued_packets == 0)
+        {
+            return Some((Finding::Info, text!("暂无游戏收发", "No recent game traffic"),
+                text!("进入对局后再看。", "Check again in a game.")));
+        }
+        None
     }
 }
 
@@ -103,7 +133,8 @@ impl SessionTrends {
             return Self::default();
         }
         let segment = Segment::current(s);
-        let previous = s.trend_points(now);
+        // 停采时暂不显示旧结论；恢复采样后仍保留同一局缺口前的曲线，不跨缺口算速率。
+        let previous = if s.trends.segment == segment { s.trends.points.as_slice() } else { &[] };
         let from = previous.partition_point(|p| now.saturating_duration_since(p.at) > WINDOW);
         let mut points = previous[from.max(previous.len().saturating_sub(60))..].to_vec();
         let ready = s.phase == Phase::Ready && segment.local.is_some_and(|(_, epoch)| epoch != 0);
@@ -111,8 +142,9 @@ impl SessionTrends {
         let rates = points.last().and_then(|last| {
             let (sent, received) = counters?;
             let (old_sent, old_received) = last.counters?;
-            let seconds = now.checked_duration_since(last.at)?.as_secs_f32();
-            if seconds <= 0.0 { return None; }
+            let delta = now.checked_duration_since(last.at)?;
+            if delta.is_zero() || delta >= SAMPLE_GAP { return None; }
+            let seconds = delta.as_secs_f32();
             Some((sent.checked_sub(old_sent)? as f32 / seconds,
                   received.checked_sub(old_received)? as f32 / seconds))
         });
@@ -146,6 +178,7 @@ impl SessionTrends {
         }).collect();
         points.push(TrendPoint {
             at: now,
+            pong_at: s.last_pong_at,
             relay_ms: s.last_pong_at.filter(|t| now.saturating_duration_since(*t) <= FRESH)
                 .and(s.ping_ms),
             sent_per_sec: rates.map(|(sent, _)| sent),
@@ -199,7 +232,7 @@ pub struct MemberBrief {
 }
 
 impl MemberBrief {
-    fn describe(peer: &PeerInfo, points: &[TrendPoint], attached: bool) -> Self {
+    fn describe(peer: &PeerInfo, points: &[TrendPoint], attached: bool, now: Instant) -> Self {
         let mut result = Self {
             id: peer.client_id, finding: Finding::Info,
             status: text!("等待游戏接入", "Waiting for game"), probe: String::new(), activity: String::new(), history: String::new(),
@@ -231,12 +264,22 @@ impl MemberBrief {
         if let Some(gaps) = member.gaps.filter(|&n| n > 0) {
             result.probe.push_str(&text_format!(" · 窗口缺号 {gaps}", " · {gaps} gaps in window"));
         }
+        if peer.status.is_some() {
+            let age = peer.status_updated.map(|at| now.saturating_duration_since(at));
+            if age.is_none_or(|d| d > Duration::from_secs(10)) {
+                result.probe.push_str(&age.map_or_else(
+                    || text!(" · 成员状态未知", " · Peer status unknown").to_owned(),
+                    |d| text_format!(" · 成员报告为 {} 秒前，当前状态未知", " · Peer report {}s old; current status unknown", d.as_secs()),
+                ));
+            }
+        }
         // 同一次五秒探测会出现在多条采样里。只用探测器的累计值算次数。
         if let Some(total) = member.timeouts {
             let mut start = latest.at;
             let mut count = total;
             let mut peak = member.probe_ms;
             for earlier in rest.iter().rev() {
+                if start.saturating_duration_since(earlier.at) >= SAMPLE_GAP { break; }
                 let Some(sample) = earlier.member(peer) else { break; };
                 let Some(prior) = sample.timeouts.filter(|n| *n <= count) else { break; };
                 start = earlier.at;
@@ -257,7 +300,10 @@ impl MemberBrief {
             // 两次 UI 或采样轮询可能看到同一份游戏报告。只有报告真的向前推进才能说“未读取”。
             let mut baseline = None;
             let mut after = current;
+            let mut next = latest.at;
             for earlier in rest.iter().rev() {
+                if next.saturating_duration_since(earlier.at) >= SAMPLE_GAP { break; }
+                next = earlier.at;
                 if latest.at.saturating_duration_since(earlier.at) > Duration::from_secs(10) { break; }
                 let Some(before) = earlier.member(peer).and_then(|m| m.traffic.as_ref()) else { break; };
                 if before.sent > after.sent || before.received > after.received
@@ -319,8 +365,6 @@ impl MemberBrief {
             (Finding::Attention, text!("本机有丢弃", "Local drops"))
         } else if member.timed_out {
             (Finding::Attention, text!("探测未回应", "Probe timeout"))
-        } else if peer.status.is_some() && peer.status_is_stale() {
-            (Finding::Attention, text!("状态已过期", "Status expired"))
         } else if member.gaps.is_some_and(|n| n > 0) {
             (Finding::Attention, text!("近期有缺号", "Sequence gaps"))
         } else if let Some(direction) = result.direction {
@@ -345,7 +389,7 @@ impl SessionBrief {
         let attached = s.phase == Phase::Ready && !s.ipc_recovering && !s.relay_recovering;
         let mut peers = s.peers.iter().filter(|p| !p.is_self && s.can_sample());
         let members = peers.by_ref().take(MAX_MEMBERS)
-            .map(|p| MemberBrief::describe(p, points, attached)).collect::<Vec<_>>();
+            .map(|p| MemberBrief::describe(p, points, attached, now)).collect::<Vec<_>>();
         let omitted = peers.count();
         let coverage = if let (Some(first), Some(last)) = (points.first(), points.last()) {
             let span = last.at.duration_since(first.at).as_secs();
@@ -394,10 +438,26 @@ fn relay_window(points: &[TrendPoint]) -> String {
         return text_format!("本机到服务器 {max} ms", "Local to Relay: {max} ms");
     }
     let range = max - min;
-    text_format!(
+    let mut description = text_format!(
         "近 {seconds} 秒 · 服务器往返 {min}–{max} ms · 高低差 {range} ms · 峰值距采样末尾 {age} 秒",
         "{seconds}s · Relay RTT {min}–{max} ms · Spread {range} ms · Peak {age}s before last sample"
-    )
+    );
+    // 同一个 Pong 可能连续出现于多个采样点。按实际应答时刻去重，不合并每秒的分位数。
+    let mut last_pong = None;
+    let mut readings = points.iter().filter_map(|p| {
+        let value = p.relay_ms?;
+        if p.pong_at == last_pong { return None; }
+        last_pong = p.pong_at;
+        Some(value)
+    }).collect::<Vec<_>>();
+    let n = readings.len();
+    if n >= 50 {
+        readings.sort_unstable();
+        let rank = |percent: usize| readings[(n * percent).div_ceil(100) - 1];
+        description.push_str(&text_format!(" · 已采到 {n} 次往返，P50/P95/P99：{}/{}/{} ms",
+            " · {n} distinct replies sampled, P50/P95/P99: {}/{}/{} ms", rank(50), rank(95), rank(99)));
+    }
+    description
 }
 
 fn recent_traffic(points: &[TrendPoint]) -> Option<(u64, u64, u64)> {
@@ -405,7 +465,10 @@ fn recent_traffic(points: &[TrendPoint]) -> Option<(u64, u64, u64)> {
     let (sent, received) = last.counters?;
     let mut delta = None;
     let mut after = (sent, received);
+    let mut next = last.at;
     for point in rest.iter().rev() {
+        if next.saturating_duration_since(point.at) >= SAMPLE_GAP { break; }
+        next = point.at;
         let age = last.at.duration_since(point.at);
         if age > Duration::from_secs(10) { break; }
         let Some((a, b)) = point.counters else { break; };
@@ -425,32 +488,26 @@ fn explain(s: &Snapshot, now: Instant, members: &[MemberBrief], recent: Option<(
         return (Info, text!("当前未联机", "Offline"),
             text!("启用原版联机后开始记录。断开后保留的计数属于上次连接。", "Go online to start sampling. Retained totals belong to the previous connection."));
     }
-    if s.relay_recovering {
-        return (Interrupted, text!("正在恢复服务器连接", "Reconnecting to the Relay"),
-            text!("先保留游戏。恢复后确认房间还在、画面仍在推进。", "Keep the game open. After recovery, check the room and gameplay."));
+    if matches!(s.phase, Phase::Failed | Phase::RestartRequired) {
+        return (Interrupted,
+            if s.phase == Phase::RestartRequired { text!("本机游戏接入已中断", "Local game link interrupted") }
+            else { text!("连接已停止", "Connection stopped") },
+            text!("请按「连接检查」中的提示处理。", "Follow the instructions in Checks."));
     }
-    if s.ipc_recovering || s.ipc_slow {
+    if let Some(notice) = s.recovery_notice(now) {
+        return notice;
+    }
+    if s.ipc_slow {
         return (Attention, text!("本机游戏通信不畅", "Local game link is slow"),
             text!("先保留游戏，等待本地通信恢复。若仍卡住，请记录现场。", "Keep the game open while the local link recovers. Capture a freeze if it persists."));
     }
     match s.phase {
-        Phase::Failed | Phase::RestartRequired => return (Interrupted,
-            text!("接入已停止", "Connection stopped"),
-            text!("请先按连接检查中的提示处理，再重新接入。", "Follow the instructions in Checks before reconnecting.")),
         Phase::Connecting => return (Info, text!("正在连接服务器", "Connecting to the Relay"),
             text!("正在等待服务器答复，还不能判断成员或游戏状态。", "Waiting for a reply. Peer and game status are not known yet.")),
         Phase::WaitingForGame | Phase::Attaching => return (Info,
             text!("等待本机游戏接入", "Waiting for your game"),
             text!("请从选定的 Steam 环境启动游戏。接入后才有游戏收发数据。", "Start the game from the selected Steam installation. Traffic appears after attachment.")),
         _ => {}
-    }
-    if s.last_pong_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(5)) {
-        return (Interrupted, text!("服务器心跳未及时回复", "Relay heartbeat overdue"),
-            text!("先确认本机网络和服务器状态；此时无法判断某一位好友的连接。", "Check your network and the Relay first. Peer results may be affected."));
-    }
-    if s.current_hook_health(now).is_some_and(|h| h.interface_changed) {
-        return (Interrupted, text!("游戏接口发生变化", "Game interface changed"),
-            text!("请保存诊断并核对游戏版本，先不要调整网络参数。", "Save diagnostics and check the game version before changing network settings."));
     }
     if s.peer_faults > 0 || members.iter().any(|p| p.finding == Interrupted) {
         return (Interrupted, text!("部分成员的游戏通信已中断", "A peer session was interrupted"),
@@ -467,6 +524,10 @@ fn explain(s: &Snapshot, now: Instant, members: &[MemberBrief], recent: Option<(
     if members.iter().any(|m| m.finding == Attention) {
         return (Attention, text!("部分成员的连接需要核对", "Check individual peer links"),
             text!("查看下方异常，请对应好友也记录现场。探测超时或窗口缺号不能单独证明丢包。", "Check the affected peers below and ask them to capture the incident. Probe timeouts or sequence gaps alone do not prove packet loss."));
+    }
+    if s.recovery.recently_restored(now) && recent.is_some_and(|(_, sent, received)| sent > 0 && received > 0) {
+        return (Activity, text!("已重新观察到双向游戏收发", "Two-way game traffic observed again"),
+            text!("请在游戏中确认画面是否继续。", "Check whether gameplay is advancing."));
     }
     let (quality, reason) = crate::connection_quality(s, now);
     if matches!(quality, crate::Quality::Abnormal | crate::Quality::Unstable) {
