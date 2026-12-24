@@ -447,7 +447,7 @@ mod tests {
             server: "private.example:24872".into(),
             ..Settings::default()
         };
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
             detail: format!(
                 "{} {} {}",
                 settings.group, settings.display_name, settings.server
@@ -471,6 +471,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        snapshot.pin_diagnostics();
+        let (_, captured_at) = snapshot.pinned_time().unwrap();
         let file = export_to(&dir, &dir.join("missing-logs"), &settings, &snapshot).unwrap();
         let report = fs::read_to_string(&file).unwrap();
         for private in [
@@ -489,7 +491,9 @@ mod tests {
         assert!(report.contains("尚无此日志"));
         assert!(report.contains("现场标记：用户观察到对局画面不推进"));
         assert!(report.contains("flow member=7 channel=3 kind=2 sent=90 received=80 consumed=80"));
-        assert!(report.contains("导出时间（Unix 毫秒）"));
+        let timestamp = captured_at.duration_since(UNIX_EPOCH).unwrap().as_millis().to_string();
+        let exported = report.lines().find(|line| line.starts_with("导出时间")).unwrap();
+        assert!(exported.contains("UTC") && exported.contains(&timestamp));
         fs::remove_file(file).unwrap();
         fs::remove_dir(dir).unwrap();
     }
