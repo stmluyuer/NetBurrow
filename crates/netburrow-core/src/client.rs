@@ -38,10 +38,13 @@ impl PeerInfo {
 pub struct Snapshot {
     pub mode: ConnectionMode,
     pub relay_recovering: bool,
+    /// 只在当前会话收到恢复邀请后确认；未收到不代表服务器不支持。
+    pub relay_recovery_negotiated: bool,
     pub ipc_recovering: bool,
     pub relay_recoveries: u64,
     pub ipc_recoveries: u64,
     pub path_diagnostics: crate::PathDiagnostics,
+    pub trends: Arc<crate::SessionTrends>,
     pub phase: Phase,
     pub detail: String,
     pub peers: Vec<PeerInfo>,
@@ -56,10 +59,52 @@ pub struct Snapshot {
     pub disconnects: u64,
     pub heartbeat_timeouts: u64,
     pub hook_health: Option<netburrow_protocol::HookHealth>,
+    pub hook_health_at: Option<std::time::Instant>,
     pub ipc_slow: bool,
     pub process_unknown: bool,
     pub peer_faults: u64,
     pub logs: Vec<String>,
+}
+
+impl Snapshot {
+    fn clear_hook_health(&mut self) {
+        self.hook_health = None;
+        self.hook_health_at = None;
+    }
+
+    fn clear_game(&mut self) {
+        self.clear_hook_health();
+        self.ipc_recovering = false;
+        self.ipc_slow = false;
+        self.process_unknown = false;
+        self.peer_faults = 0;
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn clear_latency(&mut self) {
+        self.ping_ms = None;
+        self.rtt_samples.clear();
+        self.last_pong_at = None;
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn begin_relay_recovery(&mut self) {
+        self.relay_recovering = true;
+        self.disconnects += 1;
+        self.last_disconnect_at = Some(std::time::Instant::now());
+        self.clear_latency();
+        self.path_diagnostics.peers.clear();
+        self.path_diagnostics.omitted = 0;
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn clear_relay(&mut self) {
+        self.clear_latency();
+        self.peers.clear();
+        self.path_diagnostics = Default::default();
+        self.relay_recovering = false;
+        self.relay_recovery_negotiated = false;
+    }
 }
 
 type Shared = Arc<Mutex<Snapshot>>;
@@ -81,11 +126,7 @@ pub(crate) fn probe_relay(settings: &Settings) -> Result<(), String> {
             .enable_all()
             .build()
             .map_err(|error| crate::text_format!("无法启动自检：{error}", "Cannot start checks: {error}"))?;
-        runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(8), runtime::probe(settings))
-                .await
-                .map_err(|_| crate::text!("服务器检查超时，请检查网络、地址和端口。", "Server check timed out. Check your network, address, and port.").to_owned())?
-        })
+        runtime.block_on(runtime::probe(settings))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -105,6 +146,9 @@ fn status(shared: &Shared, phase: Phase, detail: impl Into<String>) {
             if s.logs.len() > 64 {
                 s.logs.remove(0);
             }
+        }
+        if matches!(phase, Phase::WaitingForGame | Phase::RestartRequired) {
+            s.clear_game();
         }
         s.phase = phase;
         s.detail = detail;
@@ -289,34 +333,92 @@ mod runtime {
         crate::text!("组码未授权。请联系管理员，或更换已授权组码后重新连接。", "Group code is not authorized. Contact the administrator or use an authorized code, then reconnect.")
     }
 
-    #[derive(Debug)]
-    struct GroupNotAllowed;
+    // 只把能确定原因的拒绝交给用户处理，不能把一般网络错误当成版本不兼容。
+    #[derive(Clone, Copy, Debug)]
+    enum RelayFailure {
+        GroupNotAllowed,
+        JoinRejected,
+        Protocol,
+        StatusUnsupported,
+        StatusUnconfirmed,
+        StatusRejected,
+    }
 
-    impl std::fmt::Display for GroupNotAllowed {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("Relay group is not allowed")
+    impl RelayFailure {
+        fn from_error(error: &io::Error) -> Option<Self> {
+            error.get_ref()?.downcast_ref::<Self>().copied()
+        }
+
+        // 仅对 Relay 收到的响应分类，不能把本机重放窗口等处的 InvalidData 当作协议不兼容。
+        fn response_error(error: io::Error) -> io::Error {
+            if error.kind() == io::ErrorKind::InvalidData { Self::Protocol.error() } else { error }
+        }
+
+        fn status_rejection(reason: &str) -> Self {
+            match reason {
+                "group is not allowed" => Self::GroupNotAllowed,
+                "message is not accepted from a client" => Self::StatusUnsupported,
+                _ => Self::StatusRejected,
+            }
+        }
+
+        fn error(self) -> io::Error {
+            let kind = match self {
+                Self::GroupNotAllowed | Self::JoinRejected | Self::StatusRejected => io::ErrorKind::PermissionDenied,
+                Self::Protocol => io::ErrorKind::InvalidData,
+                // 两种情况都无法继续接入游戏，但只有明确拒绝才能提示升级。
+                Self::StatusUnsupported | Self::StatusUnconfirmed => io::ErrorKind::Unsupported,
+            };
+            io::Error::new(kind, self)
+        }
+
+        fn hint(self) -> &'static str {
+            match self {
+                Self::GroupNotAllowed => group_not_allowed_hint(),
+                Self::JoinRejected => crate::text!("服务器拒绝加入。请核对服务器地址和端口，或联系管理员。", "The server denied the join request. Check the address and port or contact the administrator."),
+                Self::Protocol => crate::text!("无法识别服务器响应。请核对原版联机端口和双方协议版本。", "Unrecognized server response. Check the Steam mode port and protocol versions on both ends."),
+                Self::StatusUnsupported => crate::text!("服务器不支持成员状态。请联系管理员更新 Relay 后重连。", "This server does not support member status. Ask the administrator to update the Relay, then reconnect."),
+                Self::StatusUnconfirmed => crate::text!("已入组，但未在限时内收到成员状态。请检查网络和服务器后重试。", "Joined the group, but member status did not arrive in time. Check the network and server, then retry."),
+                Self::StatusRejected => crate::text!("已入组，但服务器拒绝了后续请求。请联系管理员查看服务器日志。", "Joined the group, but the server rejected a subsequent request. Ask the administrator to check the server logs."),
+            }
         }
     }
 
-    impl std::error::Error for GroupNotAllowed {}
+    impl std::fmt::Display for RelayFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(match self {
+                Self::GroupNotAllowed => "Relay group is not allowed",
+                Self::JoinRejected => "Relay rejected join",
+                Self::Protocol => "Unexpected Relay response",
+                Self::StatusUnsupported => "Relay does not support member status; update Relay",
+                Self::StatusUnconfirmed => "Relay member status handshake timed out",
+                Self::StatusRejected => "Relay rejected member status",
+            })
+        }
+    }
 
-    fn group_not_allowed(error: &io::Error) -> bool {
-        error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<GroupNotAllowed>())
+    impl std::error::Error for RelayFailure {}
+
+    fn connection_hint(error: &io::Error) -> &'static str {
+        if let Some(failure) = RelayFailure::from_error(error) {
+            return failure.hint();
+        }
+        match error.kind() {
+            io::ErrorKind::TimedOut => crate::text!("连接超时，请检查地址、网络和防火墙。", "Connection timed out. Check the address, network, and firewall."),
+            io::ErrorKind::ConnectionRefused => crate::text!("连接被拒绝，请检查服务和端口。", "Connection refused. Check the server and port."),
+            io::ErrorKind::WouldBlock => crate::text!("服务器已满。", "Server is full."),
+            _ => crate::text!("无法连接，请检查地址、网络和服务器。", "Cannot connect. Check the address, network, and server."),
+        }
     }
 
     pub(super) async fn probe(settings: &Settings) -> Result<(), String> {
         let group = parse_group(&settings.group)?;
-        let mut network = Network::connect(settings.server.trim(), group, Transport::Tcp)
+        // 连接与成员状态共用原自检预算，超时提示取决于是否已经收到 Welcome。
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut network = tokio::time::timeout_at(deadline, Network::connect(settings.server.trim(), group, Transport::Tcp))
             .await
-            .map_err(|error| {
-                connection_hint(&error)
-                    .split(['；', ';'])
-                    .next()
-                    .unwrap_or(crate::text!("服务器连接失败", "Server connection failed"))
-                    .to_owned()
-            })?;
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            .map_err(|error| connection_hint(&error).to_owned())?;
         network
             .send(&Message::Status(MemberStatus {
                 name: String::new(),
@@ -329,49 +431,34 @@ mod runtime {
             .await
             .map_err(|_| crate::text!("无法发送服务器状态检查，请重试。", "Cannot send the server status check. Try again.").to_owned())?;
         let result = loop {
-            match network.events.recv().await {
-                Some(NetworkEvent::Tcp(Message::Statuses(_))) => break Ok(()),
-                Some(NetworkEvent::Tcp(Message::Members(_))) => {}
-                Some(NetworkEvent::Tcp(Message::Ping(value))) => {
+            if Instant::now() >= deadline { break Err(RelayFailure::StatusUnconfirmed.hint().to_owned()); }
+            match tokio::time::timeout_at(deadline, network.events.recv()).await {
+                Err(_) => break Err(RelayFailure::StatusUnconfirmed.hint().to_owned()),
+                Ok(Some(NetworkEvent::Tcp(Message::Statuses(_)))) => break Ok(()),
+                Ok(Some(NetworkEvent::Tcp(Message::Members(_)))) => {}
+                Ok(Some(NetworkEvent::Tcp(Message::Ping(value)))) => {
                     if network.send(&Message::Pong(value)).await.is_err() {
                         break Err(crate::text!("服务器连接中断，请重试。", "Server disconnected. Try again.").into());
                     }
                 }
-                Some(NetworkEvent::Tcp(Message::Error(_))) => {
-                    break Err(
-                        crate::text!("服务器拒绝检查，请使用支持成员状态的 NetBurrow Relay。", "Server rejected the check. Use a NetBurrow Relay that supports member status.").into(),
-                    );
+                Ok(Some(NetworkEvent::Tcp(Message::Error(reason)))) => {
+                    if reason == "status reports are limited to once per second" { continue; }
+                    break Err(RelayFailure::status_rejection(&reason).hint().to_owned());
                 }
-                _ => break Err(crate::text!("握手或协议检查失败，请检查地址和服务器状态。", "Handshake or protocol check failed. Check the address and server status.").into()),
+                Ok(Some(NetworkEvent::Fault(error))) => break Err(connection_hint(&RelayFailure::response_error(error)).to_owned()),
+                Ok(Some(NetworkEvent::Closed) | None) => break Err(crate::text!("服务器连接中断，请重试。", "Server disconnected. Try again.").into()),
+                _ => break Err(RelayFailure::Protocol.hint().to_owned()),
             }
         };
         let _ = network.send(&Message::Leave).await;
-        let _ = network.writer.drain().await;
+        let _ = tokio::time::timeout_at(deadline, network.writer.drain()).await;
         result
-    }
-
-    fn connection_hint(error: &io::Error) -> &'static str {
-        if group_not_allowed(error) {
-            return group_not_allowed_hint();
-        }
-        match error.kind() {
-            io::ErrorKind::TimedOut => crate::text!("连接超时，请检查地址、网络和防火墙；3 秒后重试。", "Connection timed out. Check the address, network, and firewall; retrying in 3 seconds."),
-            io::ErrorKind::ConnectionRefused => {
-                crate::text!("连接被拒绝，请检查服务和端口；3 秒后重试。", "Connection refused. Check the server and port; retrying in 3 seconds.")
-            }
-            io::ErrorKind::WouldBlock => crate::text!("服务器已满；3 秒后重试。", "Server is full; retrying in 3 seconds."),
-            io::ErrorKind::PermissionDenied => {
-                crate::text!("服务器拒绝加入，请核对地址和版本；3 秒后重试。", "Server denied access. Check the address and version; retrying in 3 seconds.")
-            }
-            io::ErrorKind::InvalidData => crate::text!("协议不匹配，请核对端口和版本；3 秒后重试。", "Protocol mismatch. Check the port and version; retrying in 3 seconds."),
-            _ => crate::text!("无法连接，请检查地址、网络和服务器；3 秒后重试。", "Cannot connect. Check the address, network, and server; retrying in 3 seconds."),
-        }
     }
 
     async fn read<R: AsyncRead + Unpin>(socket: &mut R) -> io::Result<Message> {
         let length = socket.read_u32().await? as usize;
         if length == 0 || length > MAX_FRAME {
-            return Err(io::Error::other("invalid message length"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid message length"));
         }
         let mut body = vec![0; length];
         socket.read_exact(&mut body).await?;
@@ -440,7 +527,8 @@ mod runtime {
             write(&mut writer, &Message::Join { group }).await?;
             let hello = timeout(IO_TIMEOUT, read(&mut input))
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "join timeout"))??;
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "join timeout"))?
+                .map_err(RelayFailure::response_error)?;
             let (client_id, token) = match hello {
                 Message::Welcome {
                     client_id,
@@ -450,23 +538,10 @@ mod runtime {
                     return Err(io::Error::new(io::ErrorKind::WouldBlock, "Relay is full"));
                 }
                 Message::Error(reason) if reason == "group is not allowed" => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        GroupNotAllowed,
-                    ));
+                    return Err(RelayFailure::GroupNotAllowed.error());
                 }
-                Message::Error(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "Relay rejected join",
-                    ));
-                }
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Unexpected Relay handshake",
-                    ));
-                }
+                Message::Error(_) => return Err(RelayFailure::JoinRejected.error()),
+                _ => return Err(RelayFailure::Protocol.error()),
             };
             let events = NetworkEvents {
                 tcp: Mailbox::with_budget(true, incoming_budget.clone()),
@@ -606,13 +681,14 @@ mod runtime {
                     let attempt=async {
                         let mut socket=TcpStream::connect(server.trim()).await?;socket.set_nodelay(true)?;
                         write(&mut socket,&Message::Resume{client_id,key,received}).await?;
-                        match read(&mut socket).await? {
+                        match read(&mut socket).await.map_err(RelayFailure::response_error)? {
                             Message::Resumed {client_id:id,received} if id==client_id=>Ok(RelayRecovery::Resumed(socket,received)),
                             Message::Error(reason) if reason==netburrow_protocol::RESUME_REJOIN_ALLOWED=>{
                                 drop(socket);
                                 let replacement=Self::connect_with_budgets(server.trim(),group,Transport::Tcp,incoming_budget.clone(),outgoing_budget.clone()).await?;
                                 Ok(RelayRecovery::Rejoined(Box::new(replacement)))
                             }
+                            Message::Error(reason) if reason=="group is not allowed"=>Err(RelayFailure::GroupNotAllowed.error()),
                             Message::Error(reason) if reason=="session resume pending"=>Err(io::Error::new(io::ErrorKind::WouldBlock,"waiting for old connection to detach")),
                             _=>Err(io::Error::new(io::ErrorKind::PermissionDenied,"Relay rejected original session recovery")),
                         }
@@ -622,6 +698,8 @@ mod runtime {
                     attempts=attempts.saturating_add(1);
                     match result {
                         Ok(Ok(result))=>return Ok(result),
+                        // 明确的未授权、协议不符或重新入组被拒不再重试。一般的恢复拒绝仍按原预算等待。
+                        Ok(Err(error)) if RelayFailure::from_error(&error).is_some()=>return Err(error),
                         result=>{
                             let kind=match result {Ok(Err(e))=>e.kind(),_=>io::ErrorKind::TimedOut};
                             // A rejected attempt is not the end of the recovery budget.
@@ -641,6 +719,8 @@ mod runtime {
             self.writer.session.acknowledge(received)?;
             let(input,output)=socket.into_split();self.events.tcp.reopen();self.writer.rebind(output);
             self.tasks[0]=socket_reader(input,self.events.tcp.clone(),false,self.writer.session.clone(),self.writer.queue.clone());
+            // 原会话恢复后 Relay 会重发 Members。清掉旧探测，保留协商结果和递增编号，避免迟到回复命中新探测。
+            self.diagnostics.members(self.client_id, &[]);
             self.recovering=false;Ok(())
         }
         async fn finish_recovery(&mut self, recovery: RelayRecovery, hook: &mut Option<Hook>) -> io::Result<bool> {
@@ -972,22 +1052,19 @@ mod runtime {
                 Ok(n) => n,
                 Err(error) => {
                     log("WARN", "relay connect", &error.to_string());
-                    if group_not_allowed(&error) {
-                        change(&state, |s| {
-                            s.peers.clear();
-                            s.ping_ms = None;
-                            s.rtt_samples.clear();
-                            s.last_pong_at = None;
-                        });
+                    if let Some(failure) = RelayFailure::from_error(&error) {
+                        change(&state, Snapshot::clear_relay);
+                        let hint = failure.hint();
                         let detail = if seen.is_empty() {
-                            group_not_allowed_hint().to_owned()
+                            hint.to_owned()
                         } else {
-                            crate::text_format!("{} 请重开已运行的游戏。", "{} Restart any running game.", group_not_allowed_hint())
+                            crate::text_format!("{hint} 请重开已运行的游戏。", "{hint} Restart any running game.")
                         };
                         status(&state, Phase::Failed, detail);
                         return;
                     }
-                    status(&state, Phase::Connecting, connection_hint(&error));
+                    let hint = connection_hint(&error);
+                    status(&state, Phase::Connecting, crate::text_format!("{hint} 3 秒后重试。", "{hint} Retrying in 3 seconds."));
                     tokio::select! { _ = stop.changed() => break, _ = tokio::time::sleep(Duration::from_secs(3)) => {} }
                     continue;
                 }
@@ -997,26 +1074,8 @@ mod runtime {
                 "relay",
                 "joined successfully; control TCP connected",
             );
-            change(&state, |s| {
-                s.peers.clear();
-                s.path_diagnostics = Default::default();
-                s.ping_ms = None;
-                s.rtt_samples.clear();
-                s.last_pong_at = None;
-            });
-            status(
-                &state,
-                if seen.is_empty() {
-                    Phase::WaitingForGame
-                } else {
-                    Phase::RestartRequired
-                },
-                if seen.is_empty() {
-                    crate::text!("已连接，请从 Steam 启动游戏", "Connected. Start the game from Steam")
-                } else {
-                    crate::text!("游戏已在运行，请退出后从 Steam 重开", "Game is already running. Exit and restart it from Steam")
-                },
-            );
+            change(&state, |s| { s.clear_relay(); s.clear_game(); });
+            status(&state, Phase::Connecting, crate::text!("已入组，正在等待成员状态…", "Joined the group. Waiting for member status…"));
             let result = connected(
                 &settings,
                 &source,
@@ -1036,34 +1095,20 @@ mod runtime {
             if *stop.borrow() {
                 break;
             }
-            if result.is_err() {
+            if let Err(error) = &result {
                 change(&state, |s| {
                     s.disconnects += 1;
                     s.last_disconnect_at = Some(std::time::Instant::now());
                 });
-            }
-            if result.as_ref().is_err_and(|error| {
-                error.kind() == io::ErrorKind::Unsupported
-                    || (error.kind() == io::ErrorKind::PermissionDenied
-                        && state.lock().unwrap_or_else(|p| p.into_inner()).phase == Phase::Failed)
-            }) {
-                change(&state, |s| {
-                    s.peers.clear();
-                    s.ping_ms = None;
-                });
-                if result
-                    .as_ref()
-                    .is_err_and(|error| error.kind() == io::ErrorKind::Unsupported)
-                {
-                    status(
-                        &state,
-                        Phase::Failed,
-                        crate::text!("服务器不支持成员状态，请更新后重新连接。", "Server does not support member status. Update it, then reconnect."),
-                    );
+                if let Some(failure) = RelayFailure::from_error(error) {
+                    status(&state, Phase::Failed, failure.hint());
+                    return;
                 }
-                return;
-            }
-            if result.is_err() {
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && state.lock().unwrap_or_else(|p| p.into_inner()).phase == Phase::Failed
+                {
+                    return;
+                }
                 status(
                     &state,
                     Phase::Connecting,
@@ -1124,12 +1169,16 @@ mod runtime {
                         let recovery=recovered.map_err(io::Error::other)??;
                         let rejoined=network.finish_recovery(recovery,&mut hook).await?;
                         network.bind_udp().await?;
-                        change(state,|s|{s.relay_recovering=false;s.relay_recoveries+=1;s.ping_ms=None;s.rtt_samples.clear();});
+                        change(state, |s| {
+                            s.relay_recoveries += 1;
+                            s.relay_recovering = false;
+                            s.clear_hook_health();
+                            if rejoined { s.clear_relay(); } else { s.clear_latency(); }
+                        });
+                        // 失联期间无法收到成员状态，不能用恢复耗时判断服务器能力。
+                        if rejoined || !status_supported { status_since = Instant::now(); }
                         if rejoined {
                             peers.clear();status_supported=false;
-                            // A fresh join gets its own handshake budget; keep the ping clock unchanged.
-                            status_since=Instant::now();
-                            change(state,|s|{s.peers.clear();s.path_diagnostics=Default::default();});
                             last_report=Instant::now()-Duration::from_secs(3);
                             log("WARN","relay recovery","Relay allowed fresh join; keeping Hook and rebinding current game; old Relay replay data discarded");
                             status(state,if hook.is_some(){Phase::Attaching}else{Phase::WaitingForGame},crate::text!("已重新连接，正在恢复游戏接入；请确认游戏是否继续推进", "Reconnected. Restoring game connection; check whether gameplay resumes"));
@@ -1150,7 +1199,10 @@ mod runtime {
                                 log("INFO", "members", &format!("online={} game_bound={}", members.len(), members.iter().filter(|p| p.steam_id != 0).count()));
                                 peers = members;
                                 network.diagnostics.members(network.client_id, &peers);
+                                // 路径只标记成员编号，须与包含游戏代次的成员列表同时发布。
+                                let paths = network.diagnostics.snapshot(std::time::Instant::now());
                                 change(state, |s| {
+                                    s.path_diagnostics = paths;
                                     let old = std::mem::take(&mut s.peers);
                                     s.peers = peers.iter().map(|p| {
                                         let previous = old.iter().find(|old| old.client_id == p.client_id && old.game_epoch == p.epoch);
@@ -1163,16 +1215,27 @@ mod runtime {
                                     h.bound = peers.iter().any(|p| p.client_id == network.client_id && p.steam_id == h.steam_id && p.epoch == h.epoch);
                                     if h.bound && !was_bound { network.udp_bound = false; network.bind_udp().await?; }
                                     h.send(&Message::Members(peers.clone())).await?;
-                                    if h.ready && h.bound && !h.acknowledged { h.send(&Message::IpcReady).await?; h.acknowledged = true; status(state, Phase::Ready, crate::text!("游戏已接入，可邀请同组好友", "Game connected. Invite friends in your group")); }
+                                    if h.ready && h.bound && !h.acknowledged { h.send(&Message::IpcReady).await?; h.acknowledged = true; status(state, Phase::Ready, crate::text!("本机游戏已接入。等好友也接入后，再在游戏中邀请。", "Your game is connected. Once your friends are connected too, invite them in-game.")); }
                                     if !h.bound && h.acknowledged { return Err(io::Error::other("Relay unbound current game")); }
                                 }
                             }
                             Some(NetworkEvent::Tcp(Message::Statuses(reports))) => {
+                                if !status_supported && hook.is_none() && pending.is_none() {
+                                    if seen.is_empty() {
+                                        status(state, Phase::WaitingForGame, crate::text!("已连接，请从 Steam 启动游戏", "Connected. Start the game from Steam"));
+                                    } else {
+                                        status(state, Phase::RestartRequired, crate::text!("游戏已在运行，请退出后从 Steam 重开", "Game is already running. Exit and restart it from Steam"));
+                                    }
+                                }
                                 status_supported = true;
                                 change(state, |s| apply_statuses(&mut s.peers, &reports));
                             }
                             Some(NetworkEvent::Tcp(Message::DiagnosticsPeers(members))) => network.diagnostics.capabilities(members),
-                            Some(NetworkEvent::Tcp(Message::RecoveryOffer(key)))=>{network.resume_key=Some(key);log("INFO","relay recovery","original session recovery negotiated");}
+                            Some(NetworkEvent::Tcp(Message::RecoveryOffer(key))) => {
+                                network.resume_key = Some(key);
+                                change(state, |s| s.relay_recovery_negotiated = true);
+                                log("INFO", "relay recovery", "original session recovery negotiated");
+                            }
                             Some(NetworkEvent::Tcp(Message::PeerProbe(probe))) => {
                                 if let Some(reply) = network.diagnostics.probe(probe, std::time::Instant::now()) { network.send(&Message::PeerProbe(reply)).await?; }
                             }
@@ -1222,8 +1285,11 @@ mod runtime {
                             }
                             Some(NetworkEvent::Tcp(Message::Error(reason))) => {
                                 log("ERROR", "relay rejected", relay_reason(&reason));
-                                if !status_supported && reason == "message is not accepted from a client" {
-                                    return Err(io::Error::new(io::ErrorKind::Unsupported, "Relay does not support member status; update Relay"));
+                                if reason == "group is not allowed" {
+                                    return Err(RelayFailure::GroupNotAllowed.error());
+                                }
+                                if !status_supported && (hook.is_none() || reason == "message is not accepted from a client") {
+                                    return Err(RelayFailure::status_rejection(&reason).error());
                                 }
                                 status(state, Phase::Failed, if reason == "steam_id is already bound in this group" {
                                     crate::text!("同组存在重复 Steam 身份。关闭重复实例，重开游戏并重新连接。", "Duplicate Steam identity in this group. Close duplicate instances, restart the game, and reconnect.")
@@ -1234,17 +1300,17 @@ mod runtime {
                             Some(NetworkEvent::Closed) | None => {
                                 crate::diagnostics::network_history(&["relay interrupted reason=closed".into()]);
                                 relay_recovery=Some(network.begin_resume(settings.server.clone(),stop.clone()).await?);
-                                change(state,|s|{s.relay_recovering=true;s.disconnects+=1;s.last_disconnect_at=Some(std::time::Instant::now());});
+                                change(state, Snapshot::begin_relay_recovery);
                                 status(state,Phase::Connecting,crate::text!("连接中断，正在恢复会话；游戏接入暂时保留", "Disconnected. Restoring session; game connection retained for now"));
                             }
                             Some(NetworkEvent::Fault(e))=>{
                                 crate::diagnostics::network_history(&[format!("relay interrupted reason=read_fault kind={:?} os_error={:?}", e.kind(), e.raw_os_error())]);
-                                if !recoverable(&e){return Err(e);}
+                                if !recoverable(&e){return Err(RelayFailure::response_error(e));}
                                 relay_recovery=Some(network.begin_resume(settings.server.clone(),stop.clone()).await?);
-                                change(state,|s|{s.relay_recovering=true;s.disconnects+=1;s.last_disconnect_at=Some(std::time::Instant::now());});
+                                change(state, Snapshot::begin_relay_recovery);
                                 status(state,Phase::Connecting,crate::text!("连接中断，正在恢复会话；游戏接入暂时保留", "Disconnected. Restoring session; game connection retained for now"));
                             }
-                            _ => return Err(io::Error::other("unexpected Relay message")),
+                            _ => return Err(RelayFailure::Protocol.error()),
                         }
                     }
                     incoming = listener.accept() => {
@@ -1271,6 +1337,7 @@ mod runtime {
                                 h.received_base=state.lock().unwrap_or_else(|p|p.into_inner()).received;
                                 h.udp_received_base=state.lock().unwrap_or_else(|p|p.into_inner()).udp_received;
                                 network.send(&Message::Bind { steam_id: h.steam_id, epoch: h.epoch }).await?;
+                                change(state, Snapshot::clear_game);
                                 hook = Some(h);
                             } else {
                                 log("WARN", "ipc hello rejected", "identity/capability verification failed; use the complete client package");
@@ -1288,7 +1355,7 @@ mod runtime {
                             && let Some(h) = hook.as_mut().filter(|h| h.epoch == epoch && h.recovering_since.is_some())
                         {
                             h.finish_resume(socket);
-                            change(state, |s| { s.ipc_recovering = false; s.ipc_recoveries += 1; });
+                            change(state, |s| { s.clear_hook_health(); s.ipc_recovering = false; s.ipc_recoveries += 1; });
                             log("INFO","ipc recovery","original Hook session resumed");
                         }
                     }
@@ -1298,7 +1365,7 @@ mod runtime {
                                 log("INFO", "hook ready", "received adapter readiness; awaiting/confirming Relay binding");
                                 if let Some(h) = hook.as_mut() {
                                     h.ready = true;
-                                    if h.bound && !h.acknowledged { h.send(&Message::IpcReady).await?; h.acknowledged = true; status(state, Phase::Ready, crate::text!("游戏已接入，可邀请同组好友", "Game connected. Invite friends in your group")); }
+                                    if h.bound && !h.acknowledged { h.send(&Message::IpcReady).await?; h.acknowledged = true; status(state, Phase::Ready, crate::text!("本机游戏已接入。等好友也接入后，再在游戏中邀请。", "Your game is connected. Once your friends are connected too, invite them in-game.")); }
                                 }
                             }
                             Some(Ok(Message::Data(packet))) => {
@@ -1310,7 +1377,10 @@ mod runtime {
                             }
                             Some(Ok(Message::IpcHealth(mut health))) => {
                                 health.peers.retain(|h|peers.iter().any(|p|p.steam_id==h.peer && p.epoch==h.epoch));
-                                change(state,|s|s.hook_health=Some(health));
+                                change(state, |s| {
+                                    s.hook_health = Some(health);
+                                    s.hook_health_at = Some(std::time::Instant::now());
+                                });
                             }
                             Some(Ok(Message::IpcPeerFault {peer,epoch})) => {
                                 if peers.iter().any(|p|p.steam_id==peer && p.epoch==epoch) {
@@ -1340,14 +1410,17 @@ mod runtime {
                         }
                     }
                     _ = clock.tick() => {
-                        if !network.recovering {for probe in network.diagnostics.tick(std::time::Instant::now()) { network.send(&Message::PeerProbe(probe)).await?; }}
-                        change(state, |s| s.path_diagnostics = network.diagnostics.snapshot(std::time::Instant::now()));
+                        if !network.recovering {
+                            for probe in network.diagnostics.tick(std::time::Instant::now()) { network.send(&Message::PeerProbe(probe)).await?; }
+                            let paths = network.diagnostics.snapshot(std::time::Instant::now());
+                            change(state, |s| s.path_diagnostics = paths);
+                        }
                         if relay_recovery.is_none() {
                             if let Err(e)=network.writer.check() {
                                 crate::diagnostics::network_history(&[format!("relay interrupted reason=write_fault kind={:?} os_error={:?}", e.kind(), e.raw_os_error())]);
                                 if !recoverable(&e){return Err(e);}
                                 relay_recovery=Some(network.begin_resume(settings.server.clone(),stop.clone()).await?);
-                                change(state,|s|{s.relay_recovering=true;s.disconnects+=1;s.last_disconnect_at=Some(std::time::Instant::now());});
+                                change(state, Snapshot::begin_relay_recovery);
                                 status(state,Phase::Connecting,crate::text!("发送中断，正在恢复会话；游戏接入暂时保留", "Sending interrupted. Restoring session; game connection retained for now"));
                             }
                         }
@@ -1367,7 +1440,7 @@ mod runtime {
                             while let Some((peer,epoch))=h.writer.queue.fault() {h.fail_peer(peer,epoch)?;}
                             change(state,|s| {s.received=h.received_base+h.writer.count();s.udp_received=h.udp_received_base+h.writer.udp_count();s.ipc_recovering=h.recovering_since.is_some();s.ipc_slow=s.ipc_recovering || h.input.age()>=IPC_WARNING || h.writer.slow();s.peer_faults=h.failed.len() as u64;});
                         } else {
-                            change(state,|s| {s.ipc_recovering=false;s.ipc_slow=false;s.hook_health=None;s.process_unknown=false;s.peer_faults=0;});
+                            change(state, Snapshot::clear_game);
                         }
                         change(state,|s|{s.sent=sent_base+network.writer.count()+network.udp_written;s.udp_sent=udp_base+network.udp_written;});
                         if last_report.elapsed() >= Duration::from_secs(3) {
@@ -1388,8 +1461,10 @@ mod runtime {
                             if let Some(h)=health {log("INFO","hook health",&format!("send_calls={} rejected={} read_calls={} consumed={} dropped={} lock_busy={} queued_packets={} queued_bytes={} oldest_ms={} interface_changed={}",h.send_calls,h.send_rejected,h.read_calls,h.consumed,h.dropped,h.lock_busy,h.queued_packets,h.queued_bytes,h.oldest_ms,h.interface_changed));}
                             let peer_lines=super::peer_diagnostic_lines(&state.lock().unwrap_or_else(|p|p.into_inner()));
                             for line in peer_lines {log("INFO","peer health",&line);}
-                            let path_lines = network.diagnostics.snapshot(std::time::Instant::now()).lines();
-                            crate::diagnostics::record_batch("INFO", path_lines.iter().map(|line| ("network diagnostics", line.as_str())));
+                            if !network.recovering {
+                                let path_lines = network.diagnostics.snapshot(std::time::Instant::now()).lines();
+                                crate::diagnostics::record_batch("INFO", path_lines.iter().map(|line| ("network diagnostics", line.as_str())));
+                            }
                             let drops=network.events.tcp.dropped()+network.events.udp.dropped()+network.writer.queue.dropped()+hook.as_ref().map_or(0,|h|h.input.dropped()+h.writer.queue.dropped());
                             log("INFO","local handoff",&format!("unreliable_dropped={drops}"));
                             last_stats = Instant::now();
@@ -1398,7 +1473,7 @@ mod runtime {
                             crate::diagnostics::network_history(&[format!("relay interrupted reason=heartbeat_timeout pong_age_ms={}", network.events.tcp.pong_age().as_millis())]);
                             change(state, |s| s.heartbeat_timeouts += 1);
                             relay_recovery=Some(network.begin_resume(settings.server.clone(),stop.clone()).await?);
-                            change(state,|s|{s.relay_recovering=true;s.disconnects+=1;s.last_disconnect_at=Some(std::time::Instant::now());});
+                            change(state, Snapshot::begin_relay_recovery);
                             status(state,Phase::Connecting,crate::text!("心跳超时，正在恢复会话；游戏接入暂时保留", "Heartbeat timed out. Restoring session; game connection retained for now"));
                         }
                         if last_ping.elapsed() >= Duration::from_secs(1) {
@@ -1408,7 +1483,9 @@ mod runtime {
                         }
                         // Confirm the Relay extension before attaching a game to an old server.
                         if !status_supported {
-                            if status_since.elapsed() > Duration::from_secs(10) { return Err(io::Error::new(io::ErrorKind::Unsupported, "Relay member status handshake timed out")); }
+                            if relay_recovery.is_none() && status_since.elapsed() > Duration::from_secs(10) {
+                                return Err(RelayFailure::StatusUnconfirmed.error());
+                            }
                             continue;
                         }
                         #[cfg(target_os = "macos")]
@@ -1491,7 +1568,7 @@ mod runtime {
         }
         if let Some(task)=relay_recovery {task.abort();}
         if let Some((_, task))=ipc_recovery {task.abort();}
-        change(state,|s| {s.relay_recovering=false; s.ipc_recovering=false;});
+        change(state, |s| { s.clear_game(); s.clear_relay(); });
         disconnect_hook(&mut hook, &mut pending, network).await;
         result
     }

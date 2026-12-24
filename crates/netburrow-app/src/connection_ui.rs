@@ -96,21 +96,18 @@ impl NetBurrowApp {
                 let pending = self.preflight.take().unwrap();
                 let unchanged = pending.settings.same_connection(&self.settings);
                 let start = pending.start_after && unchanged && report.can_start();
-                self.notice = Some(
-                    if !unchanged {
-                        netburrow_core::text!("设置已修改，请重新检查", "Settings changed. Run the check again.")
-                    } else if !report.can_start() {
-                        netburrow_core::text!("检查未通过，请查看结果", "Check failed. Review the results.")
-                    } else {
-                        netburrow_core::text!("检查完成", "Check complete")
-                    }
-                    .into(),
-                );
-                #[cfg(target_os = "macos")]
-                if unchanged && !report.can_start() {
-                    self.notice = report.checks.iter().find(|c| c.level == CheckLevel::Failed).map(|c| c.detail.clone());
+                self.notice = Some(if !unchanged {
+                    netburrow_core::text!("设置已修改，请重新检查", "Settings changed. Run the check again.").into()
+                } else if let Some(check) = report.checks.iter().find(|c| c.level == CheckLevel::Failed) {
+                    // 首页就能看到明确的拒绝或超时原因，不用先展开整份检查结果。
+                    #[cfg(target_os = "macos")]
                     if pending.settings.validate_game().is_err() { self.mac.applied(); }
-                }
+                    check.detail.clone()
+                } else if report.can_start() {
+                    netburrow_core::text!("检查完成", "Check complete").into()
+                } else {
+                    netburrow_core::text!("检查未完成，请重试", "Check interrupted. Try again.").into()
+                });
                 self.preflight_report = Some((pending.settings, report));
                 if start {
                     self.activate_checked();
@@ -134,7 +131,7 @@ impl NetBurrowApp {
         }
         if let Some((settings, report)) = &self.preflight_report {
             if !settings.same_connection(&self.settings) {
-                widgets::banner(ui, Tone::Warn, netburrow_core::text!("设置已修改，请重新检查", "Settings changed. Run the check again."), false);
+                widgets::banner(ui, Tone::Warn, netburrow_core::text!("设置已修改。以下是上次检查结果，请重新检查当前设置。", "Settings changed. The results below are from a previous check. Run a new check."), false);
                 ui.add_space(6.0);
             }
             for check in &report.checks {

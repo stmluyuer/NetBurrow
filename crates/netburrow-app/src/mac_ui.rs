@@ -1,16 +1,23 @@
 //! 同一份 Mac 设置贯穿首页和原版自检。发现只生成候选，不保存、不启动游戏。
 use super::*;
 use netburrow_core::{
-    crossover::{self, Discovery, Environment},
+    crossover::{self, Discovery, Environment, SteamSource},
     text as tr, text_format as trf,
 };
 use std::{fs, io::Read, path::PathBuf, sync::mpsc};
+
+struct ScanResult {
+    found: Discovery,
+    sources: Vec<SteamSource>,
+    prior: Vec<PathBuf>,
+}
 
 #[derive(Default)]
 pub(super) struct MacUi {
     network: Option<tray::NetworkActivity>,
     found: Option<Discovery>,
-    scan: Option<mpsc::Receiver<(Discovery, Vec<PathBuf>)>>,
+    sources: Vec<SteamSource>,
+    scan: Option<mpsc::Receiver<ScanResult>>,
     scan_error: bool,
     // 正在编辑时发现结果仅作用于草稿，不能把之前的选择写回首页。
     editing: bool,
@@ -28,6 +35,15 @@ fn short_name(path: &Path) -> &str {
 fn select(settings: &mut Settings, game: Environment) {
     settings.game_path = game.game.to_string_lossy().into_owned();
     settings.crossover = Some(game);
+}
+
+fn selected(settings: &Settings, env: &Environment) -> bool {
+    settings.crossover.as_ref() == Some(env) && env.game == Path::new(settings.game_path.trim())
+}
+
+fn location(ui: &mut egui::Ui, label: &str, value: impl std::fmt::Display) {
+    let line = RichText::new(format!("{label}  {value}")).small().color(pal().muted);
+    ui.add(egui::Label::new(line).wrap());
 }
 
 fn prior_settings(found: &Discovery) -> Vec<PathBuf> {
@@ -55,10 +71,12 @@ impl MacUi {
         // 取消编辑期间仍在进行的后台选择；下次首页按已应用选择复核。
         self.scan = None;
         self.found = None;
+        self.sources.clear();
         self.scan_error = false;
     }
 
     fn scan(&mut self, ctx: &egui::Context, draft: &Settings, editing: bool) {
+        self.applied();
         let preferred = draft.crossover.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         self.editing = editing;
@@ -66,16 +84,23 @@ impl MacUi {
         self.scan_error = std::thread::Builder::new()
             .name("netburrow-discovery".into())
             .spawn(move || {
-                let found = crossover::discover(preferred.as_ref());
+                let (found, sources) = crossover::discover_with_sources(preferred.as_ref());
                 let prior = prior_settings(&found);
-                let _ = tx.send((found, prior));
+                let _ = tx.send(ScanResult { found, sources, prior });
                 context.request_repaint();
             })
             .is_err();
         self.scan = (!self.scan_error).then_some(rx);
     }
 
-    fn hint(&self, choice: Option<&Environment>) -> &'static str {
+    fn available(&self, settings: &Settings) -> bool {
+        self.found.as_ref().is_some_and(|found| {
+            found.games.iter().any(|env| selected(settings, env))
+        })
+    }
+
+    fn hint(&self, settings: &Settings) -> &'static str {
+        let choice = settings.crossover.as_ref();
         if self.scan_error {
             tr!(
                 "未能检查游戏环境，请重新检测。",
@@ -87,10 +112,19 @@ impl MacUi {
                     "没有找到 CrossOver，请选择已安装的 CrossOver.app。",
                     "CrossOver not found. Select your installed CrossOver.app."
                 )
-            } else if choice.is_some() && !found.games.iter().any(|g| Some(g) == choice) {
+            } else if choice.is_some_and(|env| env.game != Path::new(settings.game_path.trim())) {
                 tr!(
-                    "原位置不可用。请接回游戏磁盘或重新选择。",
-                    "Saved location unavailable. Reconnect the drive or choose again."
+                    "游戏路径与所选环境不一致。请重新选择游戏并应用。",
+                    "The game path does not match the selected environment. Select the game again and apply."
+                )
+            } else if choice.is_some_and(|env| {
+                !env.app.as_os_str().is_empty()
+                    && !env.bottle.as_os_str().is_empty()
+                    && !env.game.as_os_str().is_empty()
+            }) {
+                tr!(
+                    "原来的游戏环境不可用。请接回游戏磁盘或重新选择并应用。",
+                    "The previous setup is unavailable. Reconnect the drive or choose another setup and apply."
                 )
             } else if found.bottles.is_empty() {
                 tr!(
@@ -104,12 +138,44 @@ impl MacUi {
                 )
             } else {
                 tr!(
-                    "请选择平时从 Steam 启动的那份游戏。",
-                    "Choose the installation you normally launch from Steam."
+                    "请选择平时启动游戏的容器和 Windows Steam 安装，再点「应用」。",
+                    "Select the bottle and Windows Steam installation you use, then click Apply."
                 )
             }
         } else {
             tr!("正在检查游戏环境…", "Checking the game environment…")
+        }
+    }
+
+    fn source(&self, env: &Environment) -> Option<&SteamSource> {
+        self.sources.iter().find(|s| s.environment == *env)
+    }
+
+    // 路径只在本机界面展开，不附加到会进入日志或诊断的连接状态中。
+    fn installation_paths(&self, ui: &mut egui::Ui, env: &Environment) {
+        location(ui, "CrossOver", env.app.display());
+        location(ui, tr!("容器", "Bottle"), env.bottle.display());
+        if let Some(source) = self.source(env) {
+            for dir in &source.steam_dirs {
+                location(ui, "Windows Steam", dir.display());
+            }
+            if source.steam_dirs.len() > 1 {
+                ui.small(tr!(
+                    "多份 Steam 共用这个游戏库，请核对实际启动游戏的 Steam 和登录账号。",
+                    "Several Steam installations share this library. Check which one and which account you use."
+                ));
+            }
+            location(ui, tr!("容器内游戏", "Game in bottle"), &source.windows_game);
+        }
+        location(ui, tr!("Mac 游戏文件", "Game on Mac"), env.game.display());
+    }
+
+    fn source_hint(&self, ui: &mut egui::Ui, env: &Environment) {
+        if self.source(env).is_none() {
+            ui.small(tr!(
+                "未匹配到 Steam 游戏库。请确认能从这个容器的 Windows Steam 启动所选文件。",
+                "No matching Steam library found. Check that Windows Steam in this bottle can launch the selected game."
+            ));
         }
     }
 
@@ -130,31 +196,44 @@ impl MacUi {
                     });
                     return;
                 }
-                let selected = draft.crossover.as_ref();
-                let found = self.found.as_ref();
-                let valid =
-                    selected.is_some_and(|env| found.is_some_and(|d| d.games.contains(env)));
+                let valid = self.available(draft);
                 if !valid {
-                    ui.label(self.hint(selected));
+                    ui.label(self.hint(draft));
+                    if let Some(env) = &draft.crossover
+                        && !env.game.as_os_str().is_empty()
+                    {
+                        location(ui, tr!("待核对的游戏", "Game to check"), env.game.display());
+                    }
                 }
-                if let Some(found) = found {
+                if let Some(found) = &self.found {
+                    if valid && found.games.len() > 1 {
+                        ui.small(tr!(
+                            "有多个可用环境。请核对容器和游戏位置，更换后点「应用」。",
+                            "Several setups found. Check the bottle and game location. Click Apply after switching."
+                        ));
+                    }
                     for (n, env) in found.games.iter().enumerate() {
                         ui.push_id(n, |ui| {
-                            let chosen = Some(env) == draft.crossover.as_ref();
+                            let chosen = selected(draft, env);
                             let title =
                                 format!("{}  ·  {}", short_name(&env.bottle), short_name(&env.app));
                             if ui.selectable_label(chosen, title).clicked() {
                                 select(draft, env.clone());
                                 *notice = None;
                             }
-                            ui.small(env.game.display().to_string());
-                            if found.bottles.iter().any(|other| {
-                                other != &env.bottle && short_name(other) == short_name(&env.bottle)
-                            }) {
-                                ui.small(env.bottle.display().to_string());
-                            }
-                            if found.apps.len() > 1 {
-                                ui.small(env.app.display().to_string());
+                            if chosen {
+                                self.installation_paths(ui, env);
+                                self.source_hint(ui, env);
+                            } else {
+                                if found.apps.len() > 1 {
+                                    location(ui, "CrossOver", env.app.display());
+                                }
+                                if found.bottles.iter().any(|other| {
+                                    other != &env.bottle && short_name(other) == short_name(&env.bottle)
+                                }) {
+                                    location(ui, tr!("容器", "Bottle"), env.bottle.display());
+                                }
+                                location(ui, tr!("游戏", "Game"), env.game.display());
                             }
                         });
                     }
@@ -226,6 +305,19 @@ impl MacUi {
                             });
                         }
                         if changed {
+                            // Z: 可让新容器看到旧容器的外置游戏。切换时先清除草稿中的旧文件，
+                            // 再由后台按新容器的库匹配；重复选择同一目录或其别名时保留手选文件。
+                            if let Some(old) = &draft.crossover
+                                && !old.bottle.as_os_str().is_empty()
+                                && old.bottle != manual.bottle
+                                && old.game == manual.game
+                                && !matches!(
+                                    (old.bottle.canonicalize(), manual.bottle.canonicalize()),
+                                    (Ok(a), Ok(b)) if a == b
+                                )
+                            {
+                                manual.game.clear();
+                            }
                             select(draft, manual);
                             *notice = None;
                             self.scan(ui.ctx(), draft, true);
@@ -274,7 +366,7 @@ impl NetBurrowApp {
             self.mac.scan(ctx, &self.settings, false);
         }
         let Some(rx) = &self.mac.scan else { return };
-        let (found, prior) = match rx.try_recv() {
+        let ScanResult { found, sources, prior } = match rx.try_recv() {
             Ok(found) => found,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(_) => {
@@ -309,18 +401,12 @@ impl NetBurrowApp {
             }
         }
         self.mac.prior = prior;
+        self.mac.sources = sources;
         self.mac.found = Some(found);
     }
 
     pub(super) fn mac_ready(&self) -> bool {
-        self.mac.scan.is_none()
-            && !self.mac.scan_error
-            && self
-                .mac
-                .found
-                .as_ref()
-                .zip(self.settings.crossover.as_ref())
-                .is_some_and(|(d, env)| d.games.contains(env))
+        self.mac.available(&self.settings)
     }
 
     pub(super) fn mac_setup_status(&self) -> Option<(&'static str, &'static str)> {
@@ -336,7 +422,7 @@ impl NetBurrowApp {
         if !self.mac_ready() {
             return Some((
                 tr!("需要确认游戏环境", "Check game setup"),
-                self.mac.hint(self.settings.crossover.as_ref()),
+                self.mac.hint(&self.settings),
             ));
         }
         if self.settings.server.trim().is_empty() || self.settings.group.trim().is_empty() {
@@ -348,7 +434,39 @@ impl NetBurrowApp {
                 ),
             ));
         }
-        None
+        if self.settings.allow_late_hook {
+            return None;
+        }
+        Some((
+            tr!("联机未启用", "You're offline"),
+            tr!(
+                "先退出游戏，再启用联机。看到「等待游戏」后，从所选容器里的 Windows Steam 启动游戏。",
+                "Quit the game, then go online. At “Waiting for game”, launch it from Windows Steam in the selected bottle."
+            ),
+        ))
+    }
+
+    pub(super) fn mac_waiting_row(&self, ui: &mut egui::Ui) {
+        if self.last_snapshot.relay_recovering {
+            return;
+        }
+        let Some(env) = self.active_settings.as_ref().and_then(|s| s.crossover.as_ref()) else {
+            return;
+        };
+        ui.add_space(6.0);
+        ui.label(trf!(
+            "本次使用「{}」容器里的 Windows Steam。",
+            "Use Windows Steam in the “{}” bottle for this session.",
+            short_name(&env.bottle)
+        ));
+        ui.collapsing(tr!("核对本次安装位置", "Check this session’s installation"), |ui| {
+            self.mac.installation_paths(ui, env);
+            self.mac.source_hint(ui, env);
+        });
+        ui.small(tr!(
+            "等你和朋友的游戏都接入后，再在游戏内邀请或加入。",
+            "Once your game and your friends’ games are attached, invite or join in the game."
+        ));
     }
 
     pub(super) fn mac_environment_row(&mut self, ui: &mut egui::Ui) {
@@ -360,10 +478,15 @@ impl NetBurrowApp {
         let ready = self.mac_ready();
         if ready {
             let env = self.settings.crossover.as_ref().unwrap();
-            ui.label(
-                egui::RichText::new(format!("CrossOver  ·  {}", short_name(&env.bottle))).small(),
-            )
-            .on_hover_text(env.game.display().to_string());
+            ui.collapsing(
+                trf!(
+                    "CrossOver 容器：{}  ·  核对安装位置",
+                    "CrossOver bottle: {}  ·  Check installation",
+                    short_name(&env.bottle)
+                ),
+                |ui| self.mac.installation_paths(ui, env),
+            );
+            self.mac.source_hint(ui, env);
         } else if widgets::button(
             ui,
             widgets::Kind::Primary,

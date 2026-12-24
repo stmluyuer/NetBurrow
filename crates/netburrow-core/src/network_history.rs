@@ -23,6 +23,8 @@ impl Monitor {
                 let now = Instant::now();
                 // Copy under the lock; OS queries and disk writes do not hold the shared state lock.
                 let snapshot = state.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let trends = Arc::new(crate::SessionTrends::next(&snapshot, now));
+                state.lock().unwrap_or_else(|p| p.into_inner()).trends = trends;
                 let mut lines = sample(&snapshot, now, now.duration_since(start), now.duration_since(previous));
                 let current = adapter_states();
                 if current != interfaces || now.duration_since(last_interfaces) >= Duration::from_secs(30) {

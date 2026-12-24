@@ -129,20 +129,20 @@ impl LanError {
         match self {
             Self::Network => crate::text!("连不上 LAN 服务器，请检查网络或联系管理员", "Cannot reach the LAN server. Check your network or contact the administrator."),
             Self::Certificate => crate::text!("无法确认服务器身份，请向管理员索取新邀请", "Cannot verify the server identity. Ask the administrator for a new invitation."),
-            Self::Unauthorized => crate::text!("组码未被授权，请向管理员申请或粘贴新邀请", "The group code is unauthorized. Ask the administrator or paste a new invitation."),
-            Self::Version => crate::text!("服务器未开启 LAN 扩展模式或版本不兼容", "LAN mode is unavailable on this server or the version is incompatible."),
+            Self::Unauthorized => crate::text!("服务器未授权这个 LAN 组，请核对服务器和授权码，或向管理员索取新邀请", "The server denied access to this LAN group. Check the server and access code, or ask the administrator for a new invitation."),
+            Self::Version => crate::text!("此入口与当前 LAN 协议不兼容，请向管理员核对 LAN 通道端口和支持的版本", "This endpoint is incompatible with the LAN protocol. Ask the administrator to confirm the LAN tunnel port and supported version."),
             Self::GroupFull => crate::text!("联机组已满（最多 4 人，含恢复中的成员）", "The group is full (up to four members, including those recovering)."),
             Self::ResumeUnavailable => crate::text!("原会话已失效，需要重新入组", "The previous session has expired. Rejoin the group."),
             Self::GuestPortUnavailable => crate::text!("本地端口不可用，请更换端口后重新启用", "No local port is available. Choose a different port before enabling again."),
             Self::GuestPortHeld => crate::text!("请先在游戏中关闭房间，再恢复客机端口", "Close the room in the game before reclaiming the guest port."),
             Self::DatagramUnavailable => crate::text!("当前网络路径无法传送 LAN 游戏数据，请检查网络", "The current network path cannot carry LAN game datagrams. Check your network."),
-            Self::RoomTaken => crate::text!("组内已有房主", "The group already has a host."),
+            Self::RoomTaken => crate::text!("该组暂不能开房，请核对是否已有房主或其他客户端占用此组", "This group cannot open a room now. Check whether a host or another client is already using it."),
             Self::Stale => crate::text!("房间或连接已变化，请重试", "The room or connection changed. Try again."),
             Self::Capacity => crate::text!("当前网络或本机资源无法准备游戏通道", "The current network or local resources cannot prepare the game route."),
             Self::Protocol => crate::text!("LAN 服务器响应无效", "The LAN server returned an invalid response."),
-            Self::PublicUnavailable => crate::text!("服务器未启用公网直连入口", "Public forwarding is disabled on this server."),
-            Self::PublicBusy => crate::text!("公网端口已被其他房间使用", "Another room is using the public port."),
-            Self::DirectRequestFailed => crate::text!("无法开启公网转发，请检查网络并确认服务器已升级到支持直连的版本", "Could not start public forwarding. Check your connection and confirm the server has been upgraded to support it."),
+            Self::PublicUnavailable => crate::text!("服务器未启用公网直连入口，请联系管理员开启后再申请", "Public forwarding is disabled on this server. Ask the administrator to enable it before trying again."),
+            Self::PublicBusy => crate::text!("公网端口正由其他房间使用，请等该房间停止转发后再申请", "Another room is using the public port. Request it again after that room stops forwarding."),
+            Self::DirectRequestFailed => crate::text!("未收到有效的公网转发确认，原因尚不确定。请检查网络后重试；若反复失败，请管理员确认该入口是否支持直连。", "Public forwarding was not confirmed. The cause is unknown. Check your connection and retry. If this persists, ask the administrator whether this endpoint supports direct forwarding."),
         }
     }
 }
@@ -182,6 +182,9 @@ pub struct LanSnapshot {
     pub compatibility_port_observed: bool,
     pub host_port_candidates: Vec<u16>,
     pub observation: Observation,
+    /// 仅房主当前就绪的映射。序号只用于本次运行的本机显示，不是成员编号。
+    pub sources: Vec<(u64, Observation)>,
+    pub historical: bool,
     pub room_has_bidirectional: bool,
     pub recovered: bool,
     pub recovery_attempt: u8,
@@ -215,6 +218,8 @@ impl Default for LanSnapshot {
             compatibility_port_observed: false,
             host_port_candidates: Vec::new(),
             observation: Observation::default(),
+            sources: Vec::new(),
+            historical: false,
             room_has_bidirectional: false,
             recovered: false,
             recovery_attempt: 0,
@@ -224,6 +229,119 @@ impl Default for LanSnapshot {
             stats: LanStats::default(),
             logs: Vec::new(),
         }
+    }
+}
+
+impl LanSnapshot {
+    /// 界面和报告都从同一份发布快照生成。首行是结论，后接建议和匿名路径。
+    pub fn source_summary(&self) -> Vec<String> {
+        use crate::{text as tr, text_format as trf};
+
+        if self.session == 0 {
+            return vec![tr!("暂无 LAN 运行记录", "No LAN session recorded").into()];
+        }
+        let mut lines = match self.phase {
+            LanPhase::Stopped | LanPhase::Stopping => vec![
+                tr!("转发已停止或正在停止，暂无实时数据。", "Forwarding has stopped or is stopping. No live traffic data.").into(),
+            ],
+            LanPhase::Connecting => vec![
+                tr!("正在连接 LAN 服务器，尚不能观察游戏数据。", "Connecting to the LAN server. Game traffic is not visible yet.").into(),
+            ],
+            LanPhase::Recovering => vec![
+                tr!("通道中断，正在尝试恢复。恢复后将重新观察各条路径。", "The tunnel was interrupted. Waiting for recovery before observing traffic again.").into(),
+            ],
+            LanPhase::Failed if self.error == Some(LanError::Network) && self.recovery_remaining.is_some() => vec![
+                tr!("自动恢复已暂停。请检查网络，在恢复窗口内点击「继续恢复」。", "Automatic recovery paused. Check your connection and select Resume forwarding before the recovery window closes.").into(),
+            ],
+            LanPhase::Failed => vec![
+                self.error.map_or(tr!("LAN 连接已结束。", "The LAN connection ended."), LanError::message).into(),
+            ],
+            LanPhase::Connected => self.connected_source_summary(),
+        };
+        if self.historical {
+            lines[0] = trf!("上次运行快照（非实时）· {}", "Previous session snapshot (not live) · {}", lines[0]);
+        }
+        lines
+    }
+
+    fn connected_source_summary(&self) -> Vec<String> {
+        use crate::{text as tr, text_format as trf};
+
+        if self.room.is_some_and(|room| room.state == RoomState::Suspended) {
+            return vec![tr!("房间已暂停，请等待房主恢复连接。", "The room is suspended. Wait for the host to reconnect.").into()];
+        }
+        if self.role != LanRole::Host {
+            if let Some(error) = self.error {
+                return vec![error.message().into()];
+            }
+            if !self.direct && self.role == LanRole::Guest {
+                let facts = self.observation;
+                let status = if facts.unreachable {
+                    tr!("房主报告游戏端口不可达，请房主核对开房端口。", "The host reported an unreachable game port. Ask them to check the hosting port.")
+                } else if !self.route_ready {
+                    tr!("客机通道未就绪，请等待房主和本机通道就绪。", "Guest route not ready. Wait for both the host and local routes.")
+                } else {
+                    match (facts.sent, facts.received) {
+                        (true, true) => tr!("客机侧最近 3 秒有双向数据，请在游戏中确认是否加入。", "Guest: two-way traffic in the last 3 seconds. Check in the game whether you joined."),
+                        (true, false) => tr!("客机侧最近 3 秒仅有发出数据，请房主核对开房端口。", "Guest: only outgoing traffic in the last 3 seconds. Ask the host to check the hosting port."),
+                        (false, true) => tr!("客机侧最近 3 秒仅有传回数据，请确认本机游戏连接。", "Guest: only incoming traffic in the last 3 seconds. Check your game connection."),
+                        (false, false) => tr!("客机侧最近 3 秒无数据，请核对游戏连接的本地端口。", "Guest: no traffic in the last 3 seconds. Check the local port used by the game."),
+                    }
+                };
+                return vec![status.into()];
+            }
+            return vec![if self.direct || self.role == LanRole::PreparingHost {
+                tr!("房主转发尚未就绪，请等待开房确认。", "Host forwarding is not ready. Wait for room confirmation.")
+            } else {
+                tr!("尚无可用房间，请等待房主开房。", "No room is available yet. Wait for the host to open one.")
+            }.into()];
+        }
+
+        if self.direct && self.public_endpoint.is_none() && self.sources.is_empty() {
+            return vec![self.error.map_or(
+                tr!("尚未确认公网入口，请等待服务器返回转发地址。", "The public endpoint is not confirmed. Wait for the server to return the forwarding address."),
+                LanError::message,
+            ).into()];
+        }
+
+        let total = self.sources.len();
+        let both = self.sources.iter().filter(|(_, facts)| facts.sent && facts.received).count();
+        let headline = if total == 0 {
+            tr!("房主侧暂无就绪来源", "Host: no sources ready").into()
+        } else {
+            trf!("房主侧最近 3 秒：{total} 个就绪来源中，{both} 个有双向数据", "Host, last 3 seconds: two-way traffic on {both} of {total} ready sources")
+        };
+        let advice = if self.observation.unreachable {
+            tr!("本机游戏端口曾不可达，请核对游戏是否开房、开房端口是否与转发目标一致。", "The local game port was unreachable. Confirm the room is open and the game's port matches the forwarding target.")
+        } else if let Some(error) = self.error {
+            error.message()
+        } else if total == 0 && self.direct {
+            tr!("请先在游戏中开房，再让朋友按当前公网地址和端口尝试加入。", "Open a room in the game, then ask friends to join using the current public address and port.")
+        } else if total == 0 {
+            tr!("请确认游戏已开房，并等待客机通道就绪。", "Confirm the game room is open and wait for guest routes to become ready.")
+        } else if both == total {
+            tr!("来源不等于玩家。握手或拒绝也可能产生回包，请在游戏内确认谁已加入。", "Sources are not players. Handshakes and rejections can also produce replies. Check who joined in the game.")
+        } else if both == 0 && self.sources.iter().any(|(_, facts)| facts.sent) {
+            tr!("请核对本机开房端口，确认游戏仍在等待加入。", "Check the local hosting port and confirm that the game still accepts new players.")
+        } else {
+            tr!("请让未加入的朋友逐个重试，对照来源变化。来源不代表玩家，回包不能确认入局。", "Ask friends who could not join to retry one at a time and watch for changes. Sources are not players, and replies do not confirm entry.")
+        };
+        let mut lines = vec![headline, advice.into()];
+        for (number, facts) in &self.sources {
+            let direction = match (facts.sent, facts.received) {
+                (true, true) => tr!("双向 · 已向本机转发，也有回包", "Two-way · forwarded to the local game and saw replies"),
+                (true, false) => tr!("仅向本机转发 · 未见回包", "Forwarded to the local game only · no replies seen"),
+                (false, true) => tr!("仅见本机回包", "Only local game replies seen"),
+                (false, false) => tr!("无近期数据", "No recent traffic"),
+            };
+            let warning = if facts.unreachable {
+                tr!(" · 本机游戏端口曾不可达", " · Local game port was unreachable")
+            } else {
+                ""
+            };
+            lines.push(trf!("来源 {number}　{direction}{warning}", "Source {number} · {direction}{warning}"));
+        }
+        lines
     }
 }
 
@@ -923,6 +1041,7 @@ mod runtime {
     }
 
     struct HostMapping {
+        number: u64,
         route: RouteState,
         socket: UdpSocket,
     }
@@ -962,6 +1081,7 @@ mod runtime {
         replacement: Option<Replacement>,
         last_replacement_attempt: Option<Instant>,
         host: [Option<HostMapping>; wire::MAX_GUESTS],
+        next_source: u64,
         retired: Vec<Retired>,
         command: Option<RoomCommand>,
         announced_local_ready: Option<(RoomId, bool)>,
@@ -987,6 +1107,7 @@ mod runtime {
                 replacement: None,
                 last_replacement_attempt: None,
                 host: std::array::from_fn(|_| None),
+                next_source: 0,
                 retired: Vec::new(),
                 command: None,
                 announced_local_ready: None,
@@ -1360,7 +1481,13 @@ mod runtime {
             }
             match host_socket(port) {
                 Ok(socket) => {
-                    self.host[index] = Some(HostMapping { route: RouteState::new(route), socket });
+                    // 同一映射恢复时沿用序号；换房或换源会新建映射，不复用已退休的槽位编号。
+                    self.next_source += 1;
+                    self.host[index] = Some(HostMapping {
+                        number: self.next_source,
+                        route: RouteState::new(route),
+                        socket,
+                    });
                     if self.view.error == Some(LanError::Capacity) {
                         self.clear_error();
                     }
@@ -1531,16 +1658,19 @@ mod runtime {
             let mut observation = Observation::default();
             let mut routes = Vec::new();
             let mut bidirectional = false;
+            self.view.sources.clear();
             if self.view.phase == LanPhase::Connected {
                 if self.own_open_room().is_some() {
                     let mut waiting_for_reply = false;
                     for mapping in self.host.iter().flatten().filter(|mapping| mapping.route.ready) {
                         let facts = mapping.route.traffic.observation(now);
                         routes.push(mapping.route.route);
+                        self.view.sources.push((mapping.number, facts));
                         bidirectional |= facts.sent && facts.received;
                         waiting_for_reply |= facts.sent && !facts.received;
                         observation.unreachable |= facts.unreachable;
                     }
+                    self.view.sources.sort_unstable_by_key(|(number, _)| *number);
                     observation.sent = bidirectional || waiting_for_reply;
                     observation.received = bidirectional;
                     self.view.room_has_bidirectional |= bidirectional;

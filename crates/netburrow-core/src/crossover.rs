@@ -27,6 +27,13 @@ pub struct Discovery {
     pub games: Vec<Environment>,
 }
 
+/// 仅供本机核对安装位置，不属于设置或连接状态。多份 Steam 可能指向同一外置库。
+pub struct SteamSource {
+    pub environment: Environment,
+    pub steam_dirs: Vec<PathBuf>,
+    pub windows_game: String,
+}
+
 impl Environment {
     fn check_bottle(&self) -> Result<(), String> {
         if !is_app(&self.app) {
@@ -306,30 +313,49 @@ fn vdf_pairs(path: &Path) -> impl Iterator<Item = (String, String)> {
 }
 
 fn installed_games(bottle: &Path, drives: &DriveMap) -> Vec<(PathBuf, String)> {
-    let mut libraries: Vec<(PathBuf, String)> = Vec::new();
+    steam_games(bottle, drives)
+        .into_iter()
+        .map(|game| (game.file, game.windows_path))
+        .collect()
+}
+
+struct SteamGame {
+    file: PathBuf,
+    windows_path: String,
+    steam_dirs: Vec<PathBuf>,
+}
+
+fn steam_games(bottle: &Path, drives: &DriveMap) -> Vec<SteamGame> {
+    let mut libraries: Vec<(PathBuf, String, Vec<PathBuf>)> = Vec::new();
     for steam in steam_paths(bottle, drives) {
+        // 保留最先登记的盘符，与接入时的路径选择一致；共享库只读一次。
+        let mut register = |root: PathBuf, dos: String| {
+            if let Some((_, _, owners)) = libraries
+                .iter_mut()
+                .find(|(path, _, _)| same_location(path, &root))
+            {
+                add_unique(owners, steam.clone());
+            } else {
+                libraries.push((root, dos, vec![steam.clone()]));
+            }
+        };
         for file in ["steamapps/libraryfolders.vdf", "config/libraryfolders.vdf"] {
             for (key, value) in vdf_pairs(&steam.join(file)) {
                 // 新版的 path 字段和旧版的编号库条目。
                 if (key.eq_ignore_ascii_case("path") || key.parse::<u32>().is_ok())
                     && let Some(root) = drives.to_mac(&value)
                     && root.join("steamapps").is_dir()
-                    && !libraries.iter().any(|(path, _)| same_location(path, &root))
                 {
-                    libraries.push((root, value.replace('/', "\\")));
+                    register(root, value.replace('/', "\\"));
                 }
             }
         }
-        if !libraries
-            .iter()
-            .any(|(path, _)| same_location(path, &steam))
-            && let Some(dos) = drives.to_windows(&steam)
-        {
-            libraries.push((steam, dos));
+        if let Some(dos) = drives.to_windows(&steam) {
+            register(steam.clone(), dos);
         }
     }
-    let mut games: Vec<(PathBuf, String)> = Vec::new();
-    for (root, dos) in libraries {
+    let mut games: Vec<SteamGame> = Vec::new();
+    for (root, dos, steam_dirs) in libraries {
         let apps = root.join("steamapps");
         let name = vdf_pairs(&apps.join("appmanifest_250900.acf"))
             .find(|(key, value)| {
@@ -342,14 +368,22 @@ fn installed_games(bottle: &Path, drives: &DriveMap) -> Vec<(PathBuf, String)> {
             .map(|(_, value)| value)
             .unwrap_or_else(|| "The Binding of Isaac Rebirth".to_owned());
         let game = apps.join("common").join(&name).join(ISAAC);
-        if game.is_file() && !games.iter().any(|(path, _)| same_location(path, &game)) {
-            games.push((
-                game,
-                format!(
+        if !game.is_file() {
+            continue;
+        }
+        if let Some(other) = games.iter_mut().find(|g| same_location(&g.file, &game)) {
+            for dir in steam_dirs {
+                add_unique(&mut other.steam_dirs, dir);
+            }
+        } else {
+            games.push(SteamGame {
+                file: game,
+                windows_path: format!(
                     r"{}\steamapps\common\{name}\{ISAAC}",
                     dos.trim_end_matches('\\')
                 ),
-            ));
+                steam_dirs,
+            });
         }
     }
     games
@@ -405,6 +439,11 @@ fn bottle_roots(app: &Path, home: &Path, setting: Option<&str>) -> Vec<PathBuf> 
 /// 建议在后台调用；只扫描应用目录、容器目录的一层以及 Steam 明确登记的库。
 /// 手动选过的非标准位置与自动候选一并校验。路径失效时保留其他候选供用户修复。
 pub fn discover(preferred: Option<&Environment>) -> Discovery {
+    discover_with_sources(preferred).0
+}
+
+/// 在同一次后台发现中返回与每份游戏匹配的 Steam 目录。手选位置可能没有匹配项。
+pub fn discover_with_sources(preferred: Option<&Environment>) -> (Discovery, Vec<SteamSource>) {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
@@ -421,8 +460,9 @@ fn discover_at(
     home: Option<&Path>,
     setting: Option<&str>,
     system_apps: &Path,
-) -> Discovery {
+) -> (Discovery, Vec<SteamSource>) {
     let mut found = Discovery::default();
+    let mut sources = Vec::new();
     let mut app_dirs = vec![system_apps.to_owned()];
     if let Some(home) = home {
         app_dirs.push(home.join("Applications"));
@@ -470,22 +510,11 @@ fn discover_at(
         }
         for bottle in bottles {
             add_unique(&mut found.bottles, bottle.clone());
-            let mut games: Vec<_> = installed_games(&bottle, &DriveMap::read(&bottle))
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect();
-            if let Some(env) = preferred
-                && same_location(&env.app, app)
-                && same_location(&env.bottle, &bottle)
-                && env.game.is_file()
-            {
-                add_unique(&mut games, env.game.clone());
-            }
-            for game in games {
+            for game in steam_games(&bottle, &DriveMap::read(&bottle)) {
                 let mut candidate = Environment {
                     app: app.clone(),
                     bottle: bottle.clone(),
-                    game,
+                    game: game.file,
                 };
                 // Finder 可能返回软链接所指的真实路径，Steam 则保存逻辑库路径。
                 // 保持上次选择的写法，避免同一安装再次被当作失效或多份游戏。
@@ -497,8 +526,22 @@ fn discover_at(
                     candidate.clone_from(saved);
                 }
                 if candidate.validate().is_ok() {
+                    sources.push(SteamSource {
+                        environment: candidate.clone(),
+                        steam_dirs: game.steam_dirs,
+                        windows_game: game.windows_path,
+                    });
                     found.games.push(candidate);
                 }
+            }
+            // 手选文件即便可经盘符访问，也不能当作 Steam 库已匹配。
+            if let Some(saved) = preferred
+                && same_location(&saved.app, app)
+                && same_location(&saved.bottle, &bottle)
+                && !found.games.contains(saved)
+                && saved.validate().is_ok()
+            {
+                found.games.push(saved.clone());
             }
         }
     }
@@ -506,7 +549,7 @@ fn discover_at(
     found
         .games
         .sort_by(|a, b| (&a.app, &a.bottle, &a.game).cmp(&(&b.app, &b.bottle, &b.game)));
-    found
+    (found, sources)
 }
 
 #[cfg(test)]
@@ -561,7 +604,7 @@ mod tests {
                 &pe,
             );
         }
-        let scan = |preferred| discover_at(preferred, Some(&home.0), None, &apps);
+        let scan = |preferred| discover_at(preferred, Some(&home.0), None, &apps).0;
         let choices = scan(None).games;
         assert_eq!(choices.len(), 2);
         let mut selected = choices[0].clone();

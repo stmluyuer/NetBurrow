@@ -74,6 +74,7 @@ impl NetBurrowApp {
             return client.snapshot();
         }
         let mut snapshot = self.lan.snapshot.clone();
+        snapshot.historical = snapshot.session != 0;
         snapshot.logs.push(if snapshot.session == 0 {
             tr!("暂无 LAN 运行记录", "No LAN session recorded")
         } else {
@@ -179,6 +180,9 @@ impl NetBurrowApp {
     pub(super) fn stop_lan(&mut self) {
         if let Some(client) = &self.lan.client {
             if !self.lan.stopping {
+                // 停止后保留最后一份有效观察，不把它当成新房间或当前游戏的状态。
+                self.lan.snapshot = client.snapshot();
+                self.lan.snapshot.historical = true;
                 self.lan.stopping = true;
                 client.request_stop();
             }
@@ -194,6 +198,7 @@ impl NetBurrowApp {
     }
 
     fn finish_lan_stop(&mut self) {
+        self.lan.snapshot.historical = true;
         self.lan.stopping = false;
         self.lan.failed = false;
         self.notifications.reset_lan();
@@ -231,6 +236,7 @@ impl NetBurrowApp {
                 self.finish_lan_stop();
             } else {
                 self.lan.failed = true;
+                self.lan.snapshot.historical = true;
                 self.notifications.reset_lan();
             }
         }
@@ -266,7 +272,11 @@ impl NetBurrowApp {
         let passed = report.can_start();
         self.lan.check = Some(report);
         if !passed || !start_after {
-            self.notice = Some(if passed { tr!("检查完成", "Check complete") } else { tr!("检查未通过，请查看结果", "Check failed. Review the results.") }.into());
+            self.notice = Some(if passed {
+                tr!("本机检查通过。开启转发时才会确认服务器身份、授权和公网入口。", "Local checks passed. Server identity, access and the public endpoint are checked when you start forwarding.")
+            } else {
+                tr!("检查未通过，请查看结果", "Check failed. Review the results.")
+            }.into());
             return;
         }
         if !self.save_lan_draft(self.lan.settings.clone()) {
@@ -585,10 +595,6 @@ enum LanHome {
     Stopping,
 }
 
-fn bidirectional(snapshot: &LanSnapshot) -> bool {
-    snapshot.observation.sent && snapshot.observation.received
-}
-
 pub(super) fn lan_host_recovering(snapshot: &LanSnapshot) -> bool {
     snapshot.room.is_some_and(|room| {
         room.state == RoomState::Suspended || snapshot.members.iter().any(|member| member.id == room.host && member.recovering)
@@ -634,11 +640,9 @@ impl NetBurrowApp {
             Opening => (tr!("正在申请公网端口", "Requesting a public port"), String::new(), Tone::Info, art::Art::Waiting),
             Ready => {
                 let port = snapshot.host_port.unwrap_or(snapshot.preferred_port);
-                let detail = trf!("在游戏的「局域网联机」菜单用端口 {port} 开房。", "Host a room on port {port} from the game's LAN Multiplayer menu.");
+                let detail = trf!("请在游戏的「局域网联机」菜单确认已用端口 {port} 开房。", "Check LAN Multiplayer in the game to confirm you opened a room on port {port}.");
                 #[cfg(target_os = "macos")]
-                let detail = if bidirectional(snapshot) {
-                    tr!("最近 3 秒观察到双向数据。是否已加入请以游戏画面为准。", "Two-way traffic in the last 3 seconds. Check the game to confirm players joined.").into()
-                } else if snapshot.game_port_observed {
+                let detail = if snapshot.game_port_observed {
                     trf!("检测到游戏占用端口 {port}，请在游戏内确认已开房。", "Game bound to port {port}. Confirm your room is open in the game.")
                 } else if snapshot.compatibility_port_observed {
                     trf!("兼容环境占用了端口 {port}。请在游戏内确认开房端口。", "The compatibility environment is using port {port}. Check the room port in the game.")
@@ -671,7 +675,7 @@ impl NetBurrowApp {
                 }
             }
             Some(LanError::Certificate) => tr!("无法确认服务器身份，请向管理员索取新的房主授权", "Cannot verify the server identity. Ask your administrator for new host access.").into(),
-            Some(LanError::Unauthorized) => tr!("房主授权无效，请联系管理员", "Host access was denied. Contact your administrator.").into(),
+            Some(LanError::Unauthorized) => tr!("服务器拒绝了房主授权。请核对服务器和授权码，或向管理员索取新的房主授权。", "The server denied host access. Check the server and access code, or ask the administrator for new host access.").into(),
             Some(LanError::ResumeUnavailable) => tr!("原转发已失效，请重新开启转发", "The previous session expired. Start forwarding again.").into(),
             Some(error) => error.message().into(),
             None => tr!("连接已结束，请重新开启转发", "The connection ended. Start forwarding again.").into(),
@@ -712,11 +716,18 @@ impl NetBurrowApp {
                     });
                     ui.small(tr!("把公网 IP 和端口发给朋友，朋友在游戏里加入，无需运行 NetBurrow。", "Send the public IP and port to your friends. They can join in the game without running NetBurrow."));
                 }
-                let observation = self.lan.snapshot.observation;
-                if observation.unreachable {
-                    ui.colored_label(Tone::Warn.fg(), tr!("本机游戏端口不可达，请核对游戏端口。", "The local game port is unreachable. Check the game's port."));
-                } else if observation.sent && !observation.received {
-                    ui.small(tr!("收到公网数据，尚未观察到游戏回包。", "Public traffic arrived. No game reply has been observed yet."));
+                let summary = self.lan.snapshot.source_summary();
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(&summary[0]);
+                    if lan_button(ui, widgets::Kind::Ghost, tr!("按来源查看", "View sources")).clicked() {
+                        self.view.page = Page::Diagnostics;
+                        self.view.diagnostic_tab = DiagnosticTab::Checks;
+                    }
+                });
+                if self.lan.snapshot.observation.unreachable {
+                    ui.colored_label(Tone::Warn.fg(), tr!("本机游戏端口曾不可达，请核对开房端口。", "The local game port was unreachable. Check the hosting port."));
+                } else if self.lan.snapshot.observation.sent && !self.lan.snapshot.observation.received {
+                    ui.small(tr!("已向本机转发，最近 3 秒未见同一路径的双向数据。", "Forwarded to the local game, but no source showed two-way traffic in the last 3 seconds."));
                 }
                 if let Some(error) = self.lan.snapshot.error {
                     ui.colored_label(Tone::Warn.fg(), error.message());
@@ -879,11 +890,13 @@ impl NetBurrowApp {
             );
             let snapshot = &self.lan.snapshot;
             let active = self.lan_busy() && !self.lan.stopping;
-            let public_ready = active && snapshot.phase == LanPhase::Connected && snapshot.public_endpoint.is_some();
-            widgets::check_row(ui, if public_ready { widgets::Check::Pass } else { widgets::Check::Info },
-                tr!("公网入口", "Public endpoint"),
-                if public_ready { tr!("已就绪", "Ready") } else { tr!("未就绪", "Unavailable") },
-            );
+            if snapshot.direct || !active {
+                let public_ready = active && snapshot.phase == LanPhase::Connected && snapshot.public_endpoint.is_some();
+                widgets::check_row(ui, if public_ready { widgets::Check::Pass } else { widgets::Check::Info },
+                    tr!("公网入口", "Public endpoint"),
+                    if public_ready { tr!("已就绪", "Ready") } else { tr!("未就绪", "Not ready") },
+                );
+            }
             let game_port = if active { snapshot.host_port } else { None };
             let observed = game_port.is_some() && snapshot.game_port_observed;
             let game_port_detail = if let Some(port) = game_port {
@@ -892,18 +905,26 @@ impl NetBurrowApp {
                 else { trf!("尚未观察到游戏占用 {port}", "No game use observed on port {port}") }
             } else { tr!("当前没有房主目标端口", "No local host target port").into() };
             widgets::check_row(ui, if observed { widgets::Check::Pass } else { widgets::Check::Info }, tr!("游戏端口占用观察", "Game port observation"), &game_port_detail);
-            let two_way = active && snapshot.phase == LanPhase::Connected && bidirectional(snapshot);
-            widgets::check_row(ui, if two_way { widgets::Check::Pass } else { widgets::Check::Info },
-                tr!("游戏数据", "Game traffic"),
-                if two_way { tr!("最近 3 秒观察到双向数据", "Two-way traffic observed within the past three seconds") }
-                else { tr!("未观察到双向数据", "No two-way traffic observed") },
-            );
             if let Some(report) = &self.lan.check {
                 for check in report.checks.iter().filter(|check| check.level == CheckLevel::Failed) {
                     widgets::check_row(ui, widgets::Check::Fail, check.name, &check.detail);
                 }
             }
         });
+        if self.lan.snapshot.session != 0 {
+            widgets::section(ui, tr!("游戏数据", "Game traffic"), |ui| {
+                let summary = self.lan.snapshot.source_summary();
+                ui.add(egui::Label::new(RichText::new(&summary[0]).font(bold(14.0))).wrap());
+                if let Some(advice) = summary.get(1) {
+                    ui.add(egui::Label::new(RichText::new(advice).size(13.0).color(pal().muted)).wrap());
+                }
+                for source in summary.iter().skip(2) {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add(egui::Label::new(source.as_str()).wrap());
+                }
+            });
+        }
         widgets::section(ui, tr!("连接统计", "Statistics"), |ui| {
             let snapshot = &self.lan.snapshot;
             if snapshot.session == 0 {
@@ -926,7 +947,9 @@ impl NetBurrowApp {
                 _ if snapshot.recovered => tr!("通道已恢复", "Connection restored").into(),
                 _ => tr!("未在恢复", "No recovery in progress").into(),
             };
-            ui.small(recovery);
+            if !snapshot.historical {
+                ui.small(recovery);
+            }
             widgets::metrics(ui, &[
                 (art::Item::Coin, tr!("转发发送 · 接收", "Forwarded sent · received"), trf!("{} · {} 包", "{} · {} packets", stats.sent, stats.received)),
                 (art::Item::Key, tr!("恢复成功 · 尝试", "Recoveries · attempts"), format!("{} · {}", stats.recoveries, stats.recovery_attempts)),

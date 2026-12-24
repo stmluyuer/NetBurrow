@@ -135,6 +135,13 @@ def main():
         windows = args.windows_dir.resolve()
     else:
         sys.exit("Use Windows x64, or macOS with --windows-dir pointing to same-source i686 release files.")
+    # Distinguish multiple trial packages built on the same Git base, including local edits.
+    base = "local"
+    if (ROOT / ".git").exists() and shutil.which("git"):
+        base = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"],
+                                       cwd=ROOT, encoding="ascii").strip()
+    env["NETBURROW_BUILD_ID"] = f"{base}+{os.urandom(4).hex()}"
+    print("Build:", env["NETBURROW_BUILD_ID"], flush=True)
     env["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
     env["NETBURROW_WINDOWS_SET"] = PACK["windows_stamp"](windows)
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)

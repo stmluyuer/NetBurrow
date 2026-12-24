@@ -2,6 +2,14 @@ mod client;
 pub mod i18n;
 #[cfg(any(windows, target_os = "macos"))]
 mod network_history;
+mod session_trends;
+pub use session_trends::{Finding, MemberBrief, MemberPoint, SessionBrief, SessionTrends, TrendPoint};
+
+/// 打包入口同时标记源码基线和本次构建。同一提交的未提交改动不能只靠版本号辨别。
+pub const BUILD_ID: &str = match option_env!("NETBURROW_BUILD_ID") {
+    Some(id) => id,
+    None => "dev",
+};
 mod path_diagnostics;
 pub use path_diagnostics::{PathDiagnostics, PathPeer, SequenceReport};
 #[cfg(any(windows, target_os = "macos"))]
@@ -20,7 +28,7 @@ pub mod lan;
 pub mod lan_settings;
 
 pub use client::{Client, PeerInfo, Phase, Snapshot};
-pub use diagnostics_report::{export_freeze_report, export_lan_report, export_report};
+pub use diagnostics_report::{export_freeze_report, export_lan_freeze_report, export_lan_report, export_report};
 #[cfg(target_os = "macos")]
 pub use diagnostics_report::redact_mac_log;
 pub use preflight::{preflight, preflight_lan, steam_hook_lan_error, Check, CheckLevel, PreflightReport};

@@ -1,6 +1,26 @@
 use super::*;
 
+fn generated_group_notice() -> &'static str {
+    netburrow_core::text!(
+        "组码仅在本机生成。请复制给服务器管理员，获授权后再发给好友。",
+        "Code generated locally. Copy it to the server admin for approval before sharing it with friends."
+    )
+}
+
 impl NetBurrowApp {
+    fn edit_group_code(&mut self, group: String) {
+        self.settings.group = group;
+        // 编辑或粘贴后，不能把本机生成的提示当作新输入的授权状态。
+        if self.notice.as_deref() == Some(generated_group_notice()) {
+            self.notice = None;
+        }
+    }
+
+    pub(super) fn copy_group_code(&mut self, ui: &egui::Ui) {
+        ui.ctx().copy_text(self.settings.group.clone());
+        self.notice = Some(netburrow_core::text!("组码已复制", "Group code copied").into());
+    }
+
     pub(super) fn select_recent(&mut self, recent: &netburrow_core::RecentConnection) {
         if !self.connection_editable() {
             return;
@@ -32,25 +52,76 @@ impl NetBurrowApp {
             }
         }
     }
+    pub(super) fn group_check(&self) -> Option<&netburrow_core::PreflightReport> {
+        self.preflight_report
+            .as_ref()
+            .filter(|(checked, _)| checked.same_connection(&self.settings))
+            .map(|(_, report)| report)
+    }
+
+    fn group_status(&self) -> &'static str {
+        if self.preflight.as_ref().is_some_and(|pending| pending.settings.same_connection(&self.settings)) {
+            return netburrow_core::text!("检查中…", "Checking…");
+        }
+        // 预检成功后会退组。只有正式连接的当前名单包含本机，才能说现在还在组内。
+        if self.active_settings.as_ref().is_some_and(|active| active.same_connection(&self.settings))
+            && self.client.as_ref().is_some_and(|client| !client.is_finished())
+            && !self.last_snapshot.relay_recovering
+            && self.last_snapshot.peers.iter().any(|peer| peer.is_self)
+        {
+            return netburrow_core::text!("当前已入组", "In group");
+        }
+        if let Some(report) = self.group_check() {
+            return if report.can_start() {
+                netburrow_core::text!("曾通过入组检查", "Previously passed join check")
+            } else {
+                // 本机环境或网络也可能阻止检查，具体原因由检查结果说明。
+                netburrow_core::text!("检查未通过", "Check failed")
+            };
+        }
+        if self.settings.group.trim().is_empty() {
+            netburrow_core::text!("新组码需管理员授权", "New codes need admin approval")
+        } else {
+            netburrow_core::text!("授权尚未确认", "Authorization unconfirmed")
+        }
+    }
+
     pub(super) fn group_header(&mut self, ui: &mut egui::Ui) {
         let enabled = self.connection_editable();
         ui.horizontal(|ui| {
             ui.label(RichText::new(netburrow_core::text!("联机组", "Group")).font(bold(18.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
+                let lan = self.lan_selected();
+                let action = if lan {
+                    netburrow_core::text!("+ 创建联机组", "+ New group")
+                } else {
+                    netburrow_core::text!("生成组码", "Generate code")
+                };
+                let generate = ui
                     .add_enabled_ui(enabled, |ui| {
-                        widgets::button(ui, widgets::Kind::Ghost, None, netburrow_core::text!("+ 创建联机组", "+ New group"), Vec2::new(0.0, 30.0))
+                        widgets::button(ui, widgets::Kind::Ghost, None, action, Vec2::new(0.0, 30.0))
                     })
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                if !lan {
+                    ui.add(egui::Label::new(RichText::new(self.group_status()).size(12.0).color(pal().muted)).truncate());
+                }
+                let generate = if lan {
+                    generate
+                } else {
+                    generate.on_hover_text(netburrow_core::text!(
+                        "仅在本机生成，新组码需服务器管理员授权。",
+                        "Generates a local code. New codes need approval from the server admin."
+                    ))
+                };
+                if generate.clicked() {
                     match netburrow_core::new_group() {
                         Ok(group) => {
-                            if self.lan_selected() {
+                            if lan {
                                 self.set_lan_group(group);
                             } else {
                                 self.settings.group = group;
-                                self.notice = None;
+                                self.view.history_open = false;
+                                self.notice = Some(generated_group_notice().into());
                             }
                         }
                         Err(error) => self.notice = Some(error),
@@ -96,7 +167,7 @@ impl NetBurrowApp {
                             response.surrender_focus();
                             self.view.history_open = false;
                         } else {
-                            self.settings.group = input;
+                            self.edit_group_code(input);
                             self.view.history_filter = self.settings.group.clone();
                             self.view.history_open = true;
                         }
@@ -113,7 +184,7 @@ impl NetBurrowApp {
                             match clipboard::read_text() {
                                 Ok(group) => {
                                     if !self.try_lan_invite(&group) {
-                                        self.settings.group = group;
+                                        self.edit_group_code(group);
                                     }
                                     self.view.history_open = false;
                                 }
@@ -121,9 +192,14 @@ impl NetBurrowApp {
                             }
                         }
                     });
-                    if widgets::icon_button(ui, icons::Action::Copy, netburrow_core::text!("复制组码", "Copy group code")).clicked() {
-                        ui.ctx().copy_text(self.settings.group.clone());
-                        self.notice = Some(netburrow_core::text!("组码已复制", "Group code copied").into());
+                    if ui
+                        .add_enabled_ui(!self.settings.group.trim().is_empty(), |ui| {
+                            widgets::icon_button(ui, icons::Action::Copy, netburrow_core::text!("复制完整组码", "Copy full group code"))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.copy_group_code(ui);
                     }
                 });
             });

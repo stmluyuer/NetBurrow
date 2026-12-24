@@ -12,19 +12,38 @@ const LOG_TAIL: u64 = 128 * 1024;
 
 /// A user-observed stall, not an automatic assertion that the game is deadlocked.
 pub fn export_freeze_report(settings: &Settings, snapshot: &Snapshot) -> Result<PathBuf, String> {
+    write_freeze_report(build_report(&crate::diagnostics::directory(), settings, snapshot))
+}
+
+pub fn export_lan_freeze_report(snapshot: &crate::lan::LanSnapshot) -> Result<PathBuf, String> {
+    write_freeze_report(build_lan_report(snapshot))
+}
+
+fn write_freeze_report(mut report: String) -> Result<PathBuf, String> {
     crate::diagnostics::record(
         "INFO",
         "freeze marker",
         "user reported gameplay not advancing; capturing diagnostics",
     );
-    let mut snapshot = snapshot.clone();
-    snapshot
-        .logs
-        .push(crate::text!(
-            "现场标记：用户观察到对局画面不推进；此标记不代表已确认死锁或断网。",
-            "Freeze marker: the user observed gameplay not advancing; this does not confirm a deadlock or network outage."
-        ).into());
-    export_report(settings, &snapshot)
+    report.insert_str(0, crate::text!(
+        "现场标记：玩家观察到对局画面不推进。尚不能据此确认死锁或断网。\n",
+        "Freeze marker: gameplay was not advancing according to the player. This does not confirm a deadlock or an outage.\n"
+    ));
+    write_report(&crate::config_directory().join("diagnostics"), &report)
+        .map_err(|error| crate::text_format!("无法导出诊断：{error}", "Cannot export diagnostics: {error}"))
+}
+
+fn report_header(mode: &str) -> String {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let sec = stamp.as_secs();
+    let time = format!("{:02}:{:02}:{:02}.{:03} UTC", (sec / 3600) % 24, (sec / 60) % 60,
+        sec % 60, stamp.subsec_millis());
+    crate::text_format!(
+        "NetBurrow 诊断信息\n版本：{} · 构建：{}\n平台：{} / {}\n模式：{mode}\n导出时间：{time}（Unix 毫秒：{}）\n\n",
+        "NetBurrow diagnostics\nVersion: {} · Build: {}\nPlatform: {} / {}\nMode: {mode}\nExport time: {time} (Unix milliseconds: {})\n\n",
+        env!("CARGO_PKG_VERSION"), crate::BUILD_ID, std::env::consts::OS, std::env::consts::ARCH,
+        stamp.as_millis()
+    )
 }
 
 pub fn export_report(settings: &Settings, snapshot: &Snapshot) -> Result<PathBuf, String> {
@@ -45,13 +64,11 @@ pub fn export_lan_report(snapshot: &crate::lan::LanSnapshot) -> Result<PathBuf, 
 
 fn build_lan_report(snapshot: &crate::lan::LanSnapshot) -> String {
     use std::fmt::Write as _;
-    let mut report = crate::text_format!(
-        "NetBurrow 诊断信息\n版本：{}\n平台：{} / {}\n模式：LAN\n",
-        "NetBurrow diagnostics\nVersion: {}\nPlatform: {} / {}\nMode: LAN\n",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    );
+    let mut report = report_header("LAN");
+    for line in snapshot.source_summary() {
+        let _ = writeln!(report, "{line}");
+    }
+    report.push_str(crate::text!("\n--- 详细记录 ---\n", "\n--- Details ---\n"));
     let _ = writeln!(
         report,
         "phase={:?} role={:?} room={:?} member={:?} connection={:?} error={:?}\npreferred_port={} guest_port={:?} host_port={:?} guest_listening={} route_ready={} game_port_observed={}\nrecovered={} recovery_attempt={} recovery_remaining_ms={:?} rtt_ms={:?}\nobservation={:?}\nroutes={:?}\nstats={:?}",
@@ -134,14 +151,51 @@ pub fn redact_mac_log(text: &str, settings: &Settings, snapshot: &Snapshot) -> S
     redact(text, &log_secrets(settings, snapshot))
 }
 
+fn write_session_brief(out: &mut String, snapshot: &Snapshot) {
+    use std::fmt::Write as _;
+    let brief = crate::SessionBrief::from_snapshot(snapshot, std::time::Instant::now());
+    let _ = writeln!(out, "{}\n{}\n{}", brief.title, brief.action, brief.coverage);
+    for line in [&brief.relay, &brief.traffic, &brief.recovery] {
+        if !line.is_empty() {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    if snapshot.phase != crate::Phase::Stopped {
+        out.push_str(if snapshot.relay_recovery_negotiated {
+            crate::text!("本次服务器会话已协商恢复能力。\n", "Relay session recovery was negotiated.\n")
+        } else {
+            crate::text!("本次服务器会话的恢复能力尚未确认。\n", "Relay session recovery is unconfirmed.\n")
+        });
+    }
+    if !brief.members.is_empty() {
+        out.push_str(crate::text!(
+            "\n逐成员观察 · 仅使用本次临时编号。探测经 TCP，不表示游戏同步，也不能用来计算 UDP 丢包率。\n",
+            "\nPeer observations · Temporary IDs only. TCP probes do not measure game sync or UDP packet loss.\n"
+        ));
+        for member in brief.members {
+            let _ = writeln!(out, "#{} · {}", member.id, member.status);
+            for line in [&member.probe, &member.history, &member.activity] {
+                if !line.is_empty() {
+                    let _ = writeln!(out, "  {line}");
+                }
+            }
+        }
+        if brief.omitted > 0 {
+            out.push_str(&crate::text_format!(
+                "另有 {} 位成员未列入本摘要。\n", "{} more peers not shown in this summary.\n", brief.omitted
+            ));
+        }
+    }
+    out.push_str(crate::text!("\n--- 详细记录 ---\n", "\n--- Details ---\n"));
+}
+
 fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot) -> String {
     let secrets = log_secrets(settings, snapshot);
-    let mut result = crate::text_format!(
-        "NetBurrow 诊断信息\n版本：{}\n平台：{} / {}\n状态：{:?}\n成员数：{}\n发送：{}\n接收：{}\nUDP 发送：{}\nUDP 接收：{}\n延迟毫秒：{:?}\n\n仅包含状态与最近日志；未导出配置文件、组码、成员身份或数据包内容。\n疑似凭据、长标识符及包含本机路径的日志行会脱敏或省略。\n每份日志最多取末尾 128 KiB。文件仅保存在本机，不会自动上传。\n\n状态详情：{}\n\n最近状态\n",
-        "NetBurrow diagnostics\nVersion: {}\nPlatform: {} / {}\nState: {:?}\nMembers: {}\nSent: {}\nReceived: {}\nUDP sent: {}\nUDP received: {}\nLatency (ms): {:?}\n\nContains status and recent logs only; configuration files, group codes, member identities and packet contents are not exported.\nPossible credentials, long identifiers and log lines containing local paths are redacted or omitted.\nIncludes at most the last 128 KiB of each log. Files stay on this computer and are not uploaded automatically.\n\nStatus details: {}\n\nRecent status\n",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
+    let mut result = report_header(crate::text!("原版", "Original"));
+    write_session_brief(&mut result, snapshot);
+    result.push_str(&crate::text_format!(
+        "状态：{:?}\n成员数：{}\n发送：{}\n接收：{}\nUDP 发送：{}\nUDP 接收：{}\n延迟毫秒：{:?}\n\n仅包含状态与最近日志；未导出配置文件、组码、成员身份或数据包内容。\n疑似凭据、长标识符及包含本机路径的日志行会脱敏或省略。\n每份日志最多取末尾 128 KiB。文件仅保存在本机，不会自动上传。\n\n状态详情：{}\n\n最近状态\n",
+        "State: {:?}\nMembers: {}\nSent: {}\nReceived: {}\nUDP sent: {}\nUDP received: {}\nLatency (ms): {:?}\n\nContains status and recent logs only; configuration files, group codes, member identities and packet contents are not exported.\nPossible credentials, long identifiers and log lines containing local paths are redacted or omitted.\nIncludes at most the last 128 KiB of each log. Files stay on this computer and are not uploaded automatically.\n\nStatus details: {}\n\nRecent status\n",
         snapshot.phase,
         snapshot.peers.len(),
         snapshot.sent,
@@ -150,14 +204,6 @@ fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot) -> String
         snapshot.udp_received,
         snapshot.ping_ms,
         redact(&snapshot.detail, &secrets),
-    );
-    result.push_str(&crate::text_format!(
-        "导出时间（Unix 毫秒）：{}\n",
-        "Export time (Unix milliseconds): {}\n",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
     ));
     result.push_str(crate::text!(
         "诊断说明：连接在线及持续收发不代表对局正在推进。Hook 的 game diagnostics 每约 10 秒记录累计统计；member 是 Relay 临时编号，kind 0/1 为不可靠发送、2/3 为可靠发送，sent 表示 Hook 接受入队，不表示对端收到；received 包含被拒绝的入站包；consumed 表示从 Hook 队列取走，缓冲区截断另见 read_truncated。age_ms 表示距最近一次该事件的毫秒数，never 表示尚未发生。poll 只统计取得 Hook 锁后的查询；锁竞争、原生路径调用见 game api。省略计数非零时，细分统计不完整。\n",

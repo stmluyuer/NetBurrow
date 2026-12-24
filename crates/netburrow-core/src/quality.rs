@@ -36,7 +36,7 @@ pub fn connection_quality(snapshot: &Snapshot, now: Instant) -> (Quality, &'stat
     if snapshot.process_unknown {
         return (Quality::Unstable, crate::text!("暂时无法检查游戏状态，连接保持", "Game status unavailable; connection retained"));
     }
-    if let Some(h) = &snapshot.hook_health {
+    if let Some(h) = snapshot.current_hook_health(now) {
         if h.interface_changed {
             return (Quality::Abnormal, crate::text!("游戏接口发生变化，请查看诊断", "Game interface changed. Check Diagnostics"));
         }
@@ -75,5 +75,13 @@ pub fn connection_quality(snapshot: &Snapshot, now: Instant) -> (Quality, &'stat
     {
         return (Quality::Unstable, crate::text!("最近 60 秒内发生过断线", "Disconnected within the last 60 seconds"));
     }
-    (Quality::Normal, crate::text!("心跳与延迟正常", "Heartbeat and latency are normal"))
+    if snapshot.phase == Phase::Ready && snapshot.path_diagnostics.relay_supported
+        && snapshot.path_diagnostics.peers.iter().any(|path| {
+            path.supported && path.probe_timed_out && snapshot.peers.iter().any(|peer|
+                !peer.is_self && peer.ready && peer.client_id == path.member)
+        })
+    {
+        return (Quality::Unstable, crate::text!("有成员探测超时，请查看联机质量", "A peer probe timed out. See Quality"));
+    }
+    (Quality::Normal, crate::text!("本机到服务器的心跳与延迟正常", "Local Relay heartbeat and latency are normal"))
 }

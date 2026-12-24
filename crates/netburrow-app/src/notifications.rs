@@ -98,8 +98,8 @@ impl Notifications {
         }
         let notice = if phase == Phase::Ready {
             Notification {
-                title: netburrow_core::text!("NetBurrow 已就绪", "NetBurrow is ready"),
-                body: netburrow_core::text!("可在游戏中邀请同组朋友。", "Invite friends in your group from the game."),
+                title: netburrow_core::text!("NetBurrow · 本机游戏已接入", "NetBurrow · Your game is attached"),
+                body: netburrow_core::text!("在同组成员中确认好友也已接入，再到游戏里邀请。", "Check that your friends are attached in Group members, then invite them in the game."),
                 warning: false,
             }
         } else if phase == Phase::Failed {

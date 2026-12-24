@@ -13,6 +13,7 @@ mod layout;
 mod lan_ui;
 mod preferences_ui;
 mod pages;
+mod quality_ui;
 mod recent_ui;
 mod file_picker;
 mod preview;
@@ -376,13 +377,12 @@ impl NetBurrowApp {
 
     fn export_diagnostics_at(&mut self, freeze: bool) {
         let report = if self.lan_selected() {
-            let mut snapshot = self.lan_diagnostic_snapshot();
+            let snapshot = self.lan_diagnostic_snapshot();
             if freeze {
-                let marker = netburrow_core::text!("现场标记：用户观察到对局画面不推进。", "Freeze marker: the user observed gameplay not advancing.");
-                netburrow_core::diagnostics::record("INFO", "lan freeze", marker);
-                snapshot.logs.push(marker.into());
+                netburrow_core::export_lan_freeze_report(&snapshot)
+            } else {
+                netburrow_core::export_lan_report(&snapshot)
             }
-            netburrow_core::export_lan_report(&snapshot)
         } else {
             let snapshot = self.diagnostic_snapshot();
             if freeze {
@@ -394,7 +394,7 @@ impl NetBurrowApp {
         match report {
             Ok(path) => {
                 self.notice = Some(if freeze {
-                    netburrow_core::text!("现场已记录，可分享诊断文件以便排查", "Freeze recorded. Share the diagnostics file with support.")
+                    netburrow_core::text!("现场已记录，文件开头有当时的观察结果和建议。", "Freeze recorded. See the start of the report for observations and next steps.")
                 } else {
                     netburrow_core::text!("诊断已导出", "Diagnostics exported")
                 }.into());
@@ -421,8 +421,7 @@ impl NetBurrowApp {
             Phase::Connecting => (netburrow_core::text!("连接中", "Connecting"), Tone::Warn),
             Phase::WaitingForGame => (netburrow_core::text!("等待游戏", "Waiting for game"), Tone::Info),
             Phase::Attaching => (netburrow_core::text!("接入中", "Attaching"), Tone::Warn),
-            Phase::Ready if cfg!(target_os = "macos") => (netburrow_core::text!("游戏已接入", "Game attached"), Tone::Accent),
-            Phase::Ready => (netburrow_core::text!("已就绪", "Ready"), Tone::Accent),
+            Phase::Ready => (netburrow_core::text!("本机已接入", "Game attached"), Tone::Accent),
             Phase::RestartRequired => (netburrow_core::text!("需重开游戏", "Restart game"), Tone::Warn),
             Phase::Failed => (netburrow_core::text!("连接失败", "Connection failed"), Tone::Danger),
         }
@@ -564,7 +563,7 @@ fn member_phase(phase: u8) -> (&'static str, Tone) {
         0 => (netburrow_core::text!("连接中", "Connecting"), Tone::Neutral),
         1 => (netburrow_core::text!("等待游戏", "Waiting for game"), Tone::Info),
         2 => (netburrow_core::text!("接入中", "Attaching"), Tone::Warn),
-        3 => (netburrow_core::text!("已就绪", "Ready"), Tone::Accent),
+        3 => (netburrow_core::text!("已接入", "Attached"), Tone::Accent),
         4 => (netburrow_core::text!("需重开", "Restart needed"), Tone::Warn),
         5 => (netburrow_core::text!("连接失败", "Connection failed"), Tone::Danger),
         _ => (netburrow_core::text!("未连接", "Disconnected"), Tone::Neutral),

@@ -97,7 +97,10 @@ pub fn preflight(settings: &Settings) -> PreflightReport {
         Ok(()) => report.add(
             crate::text!("服务器", "Server"),
             CheckLevel::Passed,
-            crate::text!("TCP 连接与成员状态正常；UDP 在连接后确认。", "TCP connection and member status are available. UDP is checked after connecting."),
+            match settings.transport {
+                crate::Transport::Tcp => crate::text!("已通过 TCP 入组并收到成员状态。", "Joined via TCP and received member status."),
+                crate::Transport::Udp => crate::text!("已通过 TCP 入组并收到成员状态。UDP 在正式连接后确认。", "Joined via TCP and received member status. UDP is checked after connecting."),
+            },
         ),
         Err(error) => report.add(crate::text!("服务器", "Server"), CheckLevel::Failed, error),
     }

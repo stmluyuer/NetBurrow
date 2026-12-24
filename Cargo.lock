@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "netburrow-app"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "block2 0.6.2",
  "ed25519-dalek",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "netburrow-core"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "base64",
  "bytes",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "netburrow-hook"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "netburrow-protocol",
  "windows-sys 0.61.2",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "netburrow-injector"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "netburrow-protocol",
  "windows-sys 0.61.2",
@@ -1764,14 +1764,14 @@ dependencies = [
 
 [[package]]
 name = "netburrow-protocol"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.3.4",
 ]
 
 [[package]]
 name = "netburrow-relay"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "base64",
  "getrandom 0.3.4",

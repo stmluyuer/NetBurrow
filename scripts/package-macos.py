@@ -8,6 +8,7 @@ Neither ad-hoc route provides a Developer ID signature or notarization.
 import argparse
 import hashlib
 import json
+import os
 import plistlib
 import re
 import shutil
@@ -259,7 +260,13 @@ def main():
                     "filename": target.name, "size": size, "sha256": digest}
             feed.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
                             encoding="utf-8", newline="\n")
+        # Keep the build identity outside the signed bundle and the release manifest.
+        build = os.environ.get("NETBURROW_BUILD_ID", "unrecorded")
+        receipt = result.with_suffix(".build.txt")
+        receipt.write_text(f"{target.name}\nBuild: {build}\nBytes: {size}\nSHA256: {digest}\n",
+                           encoding="utf-8", newline="\n")
         result.replace(target)
+        receipt.replace(target.with_suffix(".build.txt"))
         if options.release_notes:
             manifest = feed.replace(options.dist / feed.name)
             print(f"Unsigned manifest: {manifest} (sign these exact bytes with sign-update)")

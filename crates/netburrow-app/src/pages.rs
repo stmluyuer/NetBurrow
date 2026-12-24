@@ -18,6 +18,7 @@ pub(super) enum SettingsTab {
 pub(super) enum DiagnosticTab {
     #[default]
     Checks,
+    Quality,
     Logs,
 }
 
@@ -197,10 +198,17 @@ impl NetBurrowApp {
                         (SettingsTab::About, netburrow_core::text!("关于", "About")),
                     ]);
                 } else {
-                    widgets::segmented(ui, &mut self.view.diagnostic_tab, &[
-                        (DiagnosticTab::Checks, netburrow_core::text!("连接检查", "Checks")),
-                        (DiagnosticTab::Logs, netburrow_core::text!("运行日志", "Logs")),
-                    ]);
+                    let checks = (DiagnosticTab::Checks, netburrow_core::text!("连接检查", "Checks"));
+                    let logs = (DiagnosticTab::Logs, netburrow_core::text!("运行日志", "Logs"));
+                    if self.lan_selected() {
+                        if self.view.diagnostic_tab == DiagnosticTab::Quality {
+                            self.view.diagnostic_tab = DiagnosticTab::Checks;
+                        }
+                        widgets::segmented(ui, &mut self.view.diagnostic_tab, &[checks, logs]);
+                    } else {
+                        let quality = (DiagnosticTab::Quality, netburrow_core::text!("联机质量", "Quality"));
+                        widgets::segmented(ui, &mut self.view.diagnostic_tab, &[checks, quality, logs]);
+                    }
                 }
             });
         egui::Panel::bottom("page-actions")
@@ -319,17 +327,16 @@ impl NetBurrowApp {
                     self.log_content(ui);
                 } else {
                     egui::ScrollArea::vertical()
-                        .id_salt((
-                            "page-content",
-                            self.view.page as u8,
-                            self.view.settings_tab as u8,
-                        ))
+                        .id_salt(("page-content", tab))
                         .show(ui, |ui| match self.view.page {
                             Page::Settings => match self.view.settings_tab {
                                 SettingsTab::Game => self.game_settings_ui(ui),
                                 SettingsTab::General => self.preferences_content(ui),
                                 SettingsTab::About => self.about_content(ui),
                             },
+                            Page::Diagnostics if self.view.diagnostic_tab == DiagnosticTab::Quality => {
+                                self.quality_content(ui)
+                            }
                             Page::Diagnostics => self.check_content(ui),
                             Page::Home => {}
                         });
@@ -556,14 +563,15 @@ impl NetBurrowApp {
                 ui.add_space(4.0);
             }
             self.preflight_ui(ui);
-            let ready = self.current_phase() == Phase::Ready;
+            let ready = self.current_phase() == Phase::Ready
+                && !self.last_snapshot.relay_recovering && !self.last_snapshot.ipc_recovering;
             widgets::check_row(
                 ui,
                 if ready { widgets::Check::Pass } else { widgets::Check::Info },
                 if ready {
-                    netburrow_core::text!("实际游戏接入：已就绪", "Game attachment: ready")
+                    netburrow_core::text!("本机游戏已接入", "Local game attached")
                 } else {
-                    netburrow_core::text!("实际游戏接入：尚未验证", "Game attachment: not verified")
+                    netburrow_core::text!("本机游戏接入尚未确认", "Local game attachment unconfirmed")
                 },
                 "",
             );
@@ -573,8 +581,11 @@ impl NetBurrowApp {
                 ui.label(RichText::new(netburrow_core::text!("以下可能包含上次运行记录", "May include data from the previous session")).size(12.0).color(pal().muted));
                 ui.add_space(4.0);
             }
-            let (quality, reason) =
-                netburrow_core::connection_quality(&self.last_snapshot, Instant::now());
+            let (quality, reason) = if self.client.is_none() {
+                (netburrow_core::Quality::Pending, netburrow_core::text!("启用后开始测量", "Measurement starts when you go online"))
+            } else {
+                netburrow_core::connection_quality(&self.last_snapshot, Instant::now())
+            };
             let (label, tone) = match quality {
                 netburrow_core::Quality::Pending => (netburrow_core::text!("待测", "Pending"), Tone::Neutral),
                 netburrow_core::Quality::Normal => (netburrow_core::text!("正常", "Normal"), Tone::Accent),
@@ -586,6 +597,19 @@ impl NetBurrowApp {
                 widgets::status_chip(ui, label, tone);
             });
             ui.add(egui::Label::new(RichText::new(reason).size(12.0).color(pal().muted)).wrap());
+            if self.client.is_some() {
+                ui.small(if self.last_snapshot.relay_recovery_negotiated {
+                    netburrow_core::text!("服务器会话恢复：已协商", "Relay session recovery: negotiated")
+                } else {
+                    netburrow_core::text!("服务器会话恢复：尚未确认", "Relay session recovery: unconfirmed")
+                });
+                if widgets::button(ui, widgets::Kind::Ghost, None,
+                    netburrow_core::text!("查看联机质量与逐成员收发 →", "View quality and peer traffic →"),
+                    Vec2::new(0.0, 30.0)).clicked()
+                {
+                    self.view.diagnostic_tab = DiagnosticTab::Quality;
+                }
+            }
             ui.add_space(8.0);
             let snapshot = &self.last_snapshot;
             widgets::metrics(ui, &[
@@ -604,13 +628,13 @@ impl NetBurrowApp {
             ui.collapsing(netburrow_core::text!("成员链路诊断", "Member connection diagnostics"), |ui| {
                 let diagnostics = &self.last_snapshot.path_diagnostics;
                 if !diagnostics.relay_supported {
-                    ui.small(netburrow_core::text!("服务器尚未确认诊断支持，旧版服务器不支持此功能。", "Server diagnostics support is unconfirmed. Older servers do not support this feature."));
+                    ui.small(netburrow_core::text!("尚未确认服务器支持成员探测。没有探测结果不影响基本联机。", "Peer probing has not been confirmed by the server. Basic play does not require probes."));
                 }
                 ui.small(netburrow_core::text!("探测经 TCP 到达成员客户端；成功不代表游戏画面正常更新。", "Probes reach members over TCP. Success does not confirm that the game is advancing."));
                 for p in &diagnostics.peers {
                     let peer = self.last_snapshot.peers.iter().find(|peer| peer.client_id == p.member);
                     let name = peer.and_then(|peer| peer.status.as_ref()).filter(|s| !s.name.is_empty()).map(|s| s.name.clone()).unwrap_or_else(|| netburrow_core::text_format!("成员 {}", "Member {}", p.member));
-                    let path = if !p.supported { netburrow_core::text!("不支持诊断", "Diagnostics unsupported").to_owned() }
+                    let path = if !p.supported { netburrow_core::text!("未协商成员探测", "Peer probing not negotiated").to_owned() }
                         else if p.probe_timed_out { netburrow_core::text!("探测超时", "Probe timed out").to_owned() }
                         else if let Some(rtt) = p.rtt_ms { netburrow_core::text_format!("往返 {rtt} ms · {} ms 前成功", "Round trip {rtt} ms · Last success {} ms ago", p.success_age_ms.unwrap_or_default()) }
                         else { netburrow_core::text!("等待回复", "Awaiting reply").to_owned() };
@@ -694,10 +718,12 @@ impl NetBurrowApp {
     }
     fn about_content(&mut self, ui: &mut egui::Ui) {
         let version = format!(
-            "{WINDOW_TITLE} {} · {}",
+            "{WINDOW_TITLE} {} · {} / {}",
             env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
             std::env::consts::ARCH
         );
+        let build = netburrow_core::text_format!("构建 {}", "Build {}", netburrow_core::BUILD_ID);
         widgets::card(Tone::Neutral).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -706,6 +732,7 @@ impl NetBurrowApp {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("NetBurrow").font(bold(22.0)));
                     ui.label(RichText::new(&version).size(13.0).color(pal().muted));
+                    ui.label(RichText::new(&build).size(12.0).color(pal().muted));
                     ui.label(
                         RichText::new(netburrow_core::text!("以撒的结合：忏悔+ 联机工具", "Multiplayer for The Binding of Isaac: Repentance+"))
                             .size(12.0)
@@ -715,7 +742,7 @@ impl NetBurrowApp {
             });
             ui.add_space(6.0);
             if widgets::button(ui, widgets::Kind::Secondary, Some(icons::Action::Copy), netburrow_core::text!("复制版本信息", "Copy version info"), Vec2::new(0.0, 30.0)).clicked() {
-                ui.ctx().copy_text(version.clone());
+                ui.ctx().copy_text(format!("{version}\n{build}"));
                 self.notice = Some(netburrow_core::text!("版本信息已复制", "Version info copied").into());
             }
         });

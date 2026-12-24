@@ -261,13 +261,27 @@ if ($Version -ne $currentVersion) {
 if (-not $SkipBuild) {
     # Refresh workspace package versions in Cargo.lock without updating dependencies.
     Invoke-Cargo metadata --format-version 1 | Out-Null
-    Invoke-Cargo build --release --locked --target-dir $targetRoot --target x86_64-pc-windows-msvc -p netburrow-app --bin NetBurrow @clientBuildArgs
+    # 同一源码基线下也可能多次试打包。不要把尚未提交的工作树冒充成纯提交版本。
+    $base = 'local'
+    if ((Test-Path -LiteralPath (Join-Path $repoRoot '.git')) -and (Get-Command git.exe -ErrorAction SilentlyContinue)) {
+        $base = git.exe rev-parse --short=8 HEAD
+        if ($LASTEXITCODE -ne 0) { throw '无法读取当前构建基线。' }
+    }
+    $buildId = $base + '+' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $previousBuildId = $env:NETBURROW_BUILD_ID
+    try {
+        $env:NETBURROW_BUILD_ID = $buildId
+        Invoke-Cargo build --release --locked --target-dir $targetRoot --target x86_64-pc-windows-msvc -p netburrow-app --bin NetBurrow @clientBuildArgs
+    } finally {
+        $env:NETBURROW_BUILD_ID = $previousBuildId
+    }
     Invoke-Cargo build --release --locked --target-dir $targetRoot --target i686-pc-windows-msvc -p netburrow-injector -p netburrow-hook
     $hashes = @($appBinary, $injectorBinary, $hookDll | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash })
-    @{ version = $Version; hashes = $hashes; velopack = $vpkVersion; publicKeyHash = $publicKeyHash } | ConvertTo-Json | Set-Content -LiteralPath $buildRecord -Encoding UTF8
+    @{ version = $Version; buildId = $buildId; hashes = $hashes; velopack = $vpkVersion; publicKeyHash = $publicKeyHash } | ConvertTo-Json | Set-Content -LiteralPath $buildRecord -Encoding UTF8
 } else {
     if (-not (Test-Path -LiteralPath $buildRecord)) { throw '请先正常打包一次，再使用 -SkipBuild。' }
     $record = Get-Content -LiteralPath $buildRecord -Raw -Encoding UTF8 | ConvertFrom-Json
+    $buildId = $record.buildId
     $hashes = @($appBinary, $injectorBinary, $hookDll | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash })
     if ($record.version -ne $Version -or ($record.hashes -join ',') -ne ($hashes -join ',') -or
         $record.velopack -ne $vpkVersion -or $record.publicKeyHash -ne $publicKeyHash) {
@@ -318,7 +332,15 @@ if ($null -ne $releaseManifestJson) {
 }
 # Keep the download name understood by clients released before in-app updates.
 Copy-Item -LiteralPath $portablePackages[0].FullName -Destination $appZip -Force
+# 试用分发只需搭配同名记录，不改变 ZIP 或正式更新清单的内容。
+$zipFile = Get-Item -LiteralPath $appZip
+$digest = (Get-FileHash -LiteralPath $appZip -Algorithm SHA256).Hash.ToLowerInvariant()
+if (-not $buildId) { $buildId = 'unrecorded' }
+$receipt = "$($zipFile.Name)`nBuild: $buildId`nBytes: $($zipFile.Length)`nSHA256: $digest`n"
+[IO.File]::WriteAllText([IO.Path]::ChangeExtension($appZip, '.build.txt'), $receipt, [Text.UTF8Encoding]::new($false))
 Write-Output "已生成：$appZip"
+Write-Output "Build: $buildId"
+Write-Output "SHA256 $digest"
 if ($ClientOnly) {
     Write-UpdateManifest
     return
