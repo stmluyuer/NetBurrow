@@ -903,10 +903,14 @@ impl State {
 async fn detach(client_id: u64, generation: u64, state: &Arc<Mutex<State>>) {
     let mut locked = state.lock().await;
     let Some(client) = locked.clients.get_mut(&client_id) else { return };
-    if client.generation != generation || client.detached_until.is_some() {
+    if client.generation != generation {
         return;
     }
     if client.recovery_enabled.load(Ordering::Acquire) && !client.resume_failed.load(Ordering::Acquire) {
+        // 重复清理不能延长恢复期限；已经失去恢复资格的会话仍须移除。
+        if client.detached_until.is_some() {
+            return;
+        }
         client.detached_until = Some(Instant::now() + netburrow_protocol::RECOVERY_TIMEOUT);
         client.udp_address = None;
         locked.stats.event("WARN", "session_detached", move || {
