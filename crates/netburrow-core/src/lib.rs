@@ -1,4 +1,24 @@
 mod client;
+pub mod pairs;
+#[cfg(any(windows, target_os = "macos"))]
+mod mesh;
+#[cfg(any(windows, target_os = "macos"))]
+mod online;
+#[cfg(any(windows, target_os = "macos"))]
+mod direct;
+#[cfg(any(windows, target_os = "macos"))]
+mod local_room;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod p2p_settings;
+#[cfg(any(windows, target_os = "macos"))]
+pub use p2p_settings::{TrustedServer, LocalInvitation};
+#[cfg(any(windows, target_os = "macos"))]
+pub use direct::{Interface, interfaces, local_eligible};
+#[cfg(any(windows, target_os = "macos"))]
+pub use client::{StartRequest, Room, Cancellation};
+#[cfg(any(windows, target_os = "macos"))]
+pub use preflight::preflight_request;
+pub use client::{MemberRoute, RouteKind};
 mod incident;
 pub use incident::*;
 mod io_sample;

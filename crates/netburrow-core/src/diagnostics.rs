@@ -119,19 +119,8 @@ fn append(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
         .write_all(bytes)
 }
 fn clean(text: &str) -> String {
-    let mut text = text.replace(['\r', '\n', '\t'], " ");
-    #[cfg(target_os = "macos")]
-    {
-        // 日志包包含滚动日志，不能仅在生成诊断摘要时过滤。
-        text = crate::diagnostics_report::redact(&text, &[]);
-    }
-    // Defense in depth: callers must never pass tokens, packet payloads or settings structs.
-    while let Some(start) = text.find("NB1-") {
-        let end = text[start..]
-            .find(char::is_whitespace)
-            .map_or(text.len(), |n| start + n);
-        text.replace_range(start..end, "[group-redacted]");
-    }
+    // 先在落盘前过滤，再由报告入口按本次配置过滤旧日志中的额外敏感值。
+    let mut text = redact(&text.replace(['\r', '\n', '\t'], " "), &[], true);
     #[cfg(target_os = "macos")]
     let variables = ["HOME"];
     #[cfg(not(target_os = "macos"))]
@@ -145,6 +134,91 @@ fn clean(text: &str) -> String {
     }
     text.chars().take(2048).collect()
 }
+
+// Hook 和注入器直接编入本文件，不能引用桌面端的设置、报告或语言模块。
+pub(crate) fn redact(text: &str, secrets: &[String], english: bool) -> String {
+    let label = |zh: &'static str, en: &'static str| if english { en } else { zh };
+    text.lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if [
+                "token",
+                "password",
+                "secret",
+                "nonce",
+                "authorization",
+                "cookie",
+                "credential",
+                "nbl1:",
+                "nbt1:",
+                "nbp1:",
+                "candidate:",
+                "a=ice-",
+                "a=fingerprint:",
+                "stun:",
+                "tls://",
+                "private key",
+            ]
+            .iter()
+            .any(|key| lower.contains(key))
+            {
+                return label("[疑似凭据的日志行已省略]", "[Log line with possible credentials omitted]").to_owned();
+            }
+            // 旧日志可能仍包含网络库的地址。只检查形似地址的字段，保留普通延迟和计数。
+            if line.split(|c: char| !c.is_ascii_hexdigit() && !matches!(c, '.' | ':' | '[' | ']'))
+                .filter(|part| part.matches('.').count() >= 3 || part.matches(':').count() >= 2)
+                .any(|part| part.parse::<std::net::SocketAddr>().is_ok()
+                    || part.trim_matches(['[', ']', '.']).parse::<std::net::IpAddr>().is_ok())
+            {
+                return label("[含网络地址的日志行已省略]", "[Log line with network address omitted]").to_owned();
+            }
+            let local_path = lower.starts_with('/') || lower.contains("/users/")
+                || lower.contains("/volumes/") || lower.contains("/private/")
+                || lower.contains("/applications/") || lower.contains("/library/")
+                || lower.contains("/tmp/") || lower.contains("/var/")
+                || lower.contains("/home/") || lower.contains("/drive_c/");
+            if local_path || line.as_bytes().windows(3).any(|part| {
+                part[0].is_ascii_alphabetic() && part[1] == b':' && matches!(part[2], b'\\' | b'/')
+            }) || line.contains("\\\\")
+            {
+                return label("[包含本机路径的日志行已省略]", "[Log line containing a local path omitted]").to_owned();
+            }
+            let mut line = line.to_owned();
+            for secret in secrets {
+                line = line.replace(secret, label("[已隐藏]", "[Redacted]"));
+            }
+            while let Some(start) = line.to_ascii_uppercase().find("NB1-") {
+                let end = line[start..]
+                    .find(char::is_whitespace)
+                    .map_or(line.len(), |end| start + end);
+                line.replace_range(start..end, label("[组码已隐藏]", "[Group code redacted]"));
+            }
+            // Covers raw group keys, nonces/tokens and decimal Steam IDs even from older logs.
+            let mut output = String::new();
+            let mut run = String::new();
+            let flush = |run: &mut String, output: &mut String| {
+                if run.len() >= 32 || (run.len() >= 15 && run.bytes().all(|b| b.is_ascii_digit())) {
+                    output.push_str(label("[标识符已隐藏]", "[Identifier redacted]"));
+                } else {
+                    output.push_str(run);
+                }
+                run.clear();
+            };
+            for character in line.chars() {
+                if character.is_ascii_hexdigit() {
+                    run.push(character);
+                } else {
+                    flush(&mut run, &mut output);
+                    output.push(character);
+                }
+            }
+            flush(&mut run, &mut output);
+            output
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// 事件发生时取本地时间，避免队列积压或跨时区切换改变现场时间。
 pub(crate) struct Stamp {
     #[cfg(windows)]

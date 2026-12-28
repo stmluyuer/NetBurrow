@@ -72,6 +72,11 @@ impl NetBurrowApp {
             ui.add_space(8.0);
             return;
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.room_switch_ui(ui);
+            ui.add_space(10.0);
+        }
         self.status_card(ui);
         // 首页可能直接显示上次检查的拒绝原因。换组或换服务器后，旧结果只留在诊断页。
         if let (Some(message), Some((checked, report))) = (&self.notice, &self.preflight_report)
@@ -82,14 +87,25 @@ impl NetBurrowApp {
             self.notice = None;
         }
         self.notice_ui(ui);
-        ui.add_space(20.0);
-        self.group_header(ui);
+        #[cfg(any(windows, target_os = "macos"))]
+        self.room_notice(ui);
+        ui.add_space(14.0);
+        #[cfg(any(windows, target_os = "macos"))]
+        let show_group = !self.local_only() && self.p2p.entry_selected();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let show_group = true;
+        if show_group { self.group_header(ui); }
         ui.add_space(6.0);
         widgets::card(Tone::Neutral)
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                self.group_field(ui);
+                #[cfg(any(windows, target_os = "macos"))]
+                self.original_settings(ui);
+                if show_group {
+                    ui.add_space(4.0);
+                    self.group_field(ui);
+                }
                 ui.add_space(4.0);
                 self.profile_rows(ui);
             });
@@ -147,7 +163,9 @@ impl NetBurrowApp {
             }
         };
         let detail: String = if checking {
-            if self.preflight.as_ref().is_some_and(|pending| pending.start_after) {
+            if self.local_only() {
+                netburrow_core::text!("正在检查网卡与游戏，不联系中继", "Checking the adapter and game without a relay")
+            } else if self.preflight.as_ref().is_some_and(|pending| pending.start_after) {
                 netburrow_core::text!("检查通过后自动启用联机", "Goes online once the check passes")
             } else {
                 netburrow_core::text!("正在检查服务器与游戏设置", "Checking server and game settings")
@@ -156,7 +174,9 @@ impl NetBurrowApp {
         } else if let Some((_, _, action)) = notice {
             action.to_owned()
         } else if phase == Phase::Stopped {
-            if self.settings.allow_late_hook {
+            if self.local_only() {
+                netburrow_core::text!("选好网卡后建房或加入，确认彼此就绪后在原版大厅邀请", "Select an adapter and create or join a room. Check readiness, then invite in the original lobby.")
+            } else if self.settings.allow_late_hook {
                 netburrow_core::text!("启用后，在游戏主菜单接入", "Go online, then attach from the game main menu")
             } else {
                 netburrow_core::text!("启用后，从 Steam 启动游戏", "Go online, then launch the game from Steam")
@@ -224,7 +244,7 @@ impl NetBurrowApp {
                             .wrap(),
                         );
                     }
-                    if phase == Phase::Ready && !checking && !waiting {
+                    if phase == Phase::Ready && !checking && !waiting && !self.local_only() && !self.trusted_online() {
                         let (quality, reason) =
                             netburrow_core::connection_quality(&self.last_snapshot, Instant::now());
                         let (label, quality_tone) = match quality {
@@ -251,7 +271,9 @@ impl NetBurrowApp {
                     }
                 });
             });
-            if phase == Phase::Ready && !waiting && self.last_snapshot.rtt_samples.len() >= 2 {
+            if phase == Phase::Ready && !waiting && !self.last_snapshot.local_only
+                && !self.last_snapshot.trusted && self.last_snapshot.rtt_samples.len() >= 2
+            {
                 let samples: Vec<u64> = self.last_snapshot.rtt_samples.iter().copied().collect();
                 widgets::sparkline(ui, &samples, Vec2::new(ui.available_width(), 24.0), ink.gamma_multiply(0.6));
             }
@@ -283,7 +305,10 @@ impl NetBurrowApp {
             } else if active {
                 netburrow_core::text!("断开", "Disconnect")
             } else {
-                netburrow_core::text!("启用联机", "Go online")
+                #[cfg(any(windows, target_os = "macos"))]
+                { self.room_action() }
+                #[cfg(not(any(windows, target_os = "macos")))]
+                { netburrow_core::text!("启用联机", "Go online") }
             };
             if ui.add_enabled_ui(active || checking || !self.lan_prompt_open(), |ui| {
                 widgets::button(
@@ -297,6 +322,9 @@ impl NetBurrowApp {
             .clicked()
             {
                 if active || checking {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    self.request_disconnect();
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     self.stop();
                 } else {
                     self.start();
@@ -321,7 +349,7 @@ impl NetBurrowApp {
                     {
                         self.view.page = Page::Diagnostics;
                     }
-                    if active {
+                    if active && Client::steam_hooked_game_running() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 RichText::new(netburrow_core::text!("断开后需重开游戏", "Restart the game after disconnecting"))
@@ -343,7 +371,7 @@ impl NetBurrowApp {
     fn members_ui(&mut self, ui: &mut egui::Ui) {
         let online = self.client.as_ref().is_some_and(|client| !client.is_finished());
         let recovering = online && self.last_snapshot.relay_recovering;
-        let show_members = (online && !recovering) || self.smoke_test.is_some();
+        let show_members = (online && (!recovering || self.last_snapshot.trusted)) || self.smoke_test.is_some();
         let count = if show_members { self.last_snapshot.peers.len() } else { 0 };
         let help_id = egui::Id::new("original-member-help");
         let mut help_open = ui.ctx().data(|data| data.get_temp::<bool>(help_id)).unwrap_or_default();
@@ -370,7 +398,7 @@ impl NetBurrowApp {
             ui.ctx().data_mut(|data| data.insert_temp(help_id, help_open));
         }
         if help_open {
-            let help = widgets::card(Tone::Neutral).show(ui, member_help);
+            let help = widgets::card(Tone::Neutral).show(ui, |ui| member_help(ui, self.local_only()));
             if toggled {
                 help.response.scroll_to_me(Some(egui::Align::Center));
             }
@@ -387,7 +415,9 @@ impl NetBurrowApp {
                     art::show(ui, art::Art::EmptyMembers, Vec2::new(120.0, 76.0), pal().subtle);
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(if recovering {
+                        RichText::new(if self.local_only() {
+                            netburrow_core::text!("本机只显示自己能确认的路径，不代表其他成员彼此互通", "Only paths visible to this device are shown, not connectivity between other peers")
+                        } else if recovering {
                             netburrow_core::text!("正在恢复连接，暂时无法核对成员", "Reconnecting. Member list unavailable.")
                         } else if online {
                             netburrow_core::text!("等待服务器发来成员名单", "Waiting for the member list from the server")
@@ -398,11 +428,19 @@ impl NetBurrowApp {
                         .color(pal().muted),
                     );
                     ui.label(
-                        RichText::new(netburrow_core::text!("和好友使用同一服务器和已获授权的完整组码", "Use the same server and full, authorized group code as your friends"))
+                        RichText::new(if self.local_only() {
+                            netburrow_core::text!("若缺少成员，请核对网卡并索取新邀请。", "Missing a member? Check the adapter and get a fresh invitation.")
+                        } else {
+                            netburrow_core::text!("和好友使用同一服务器和已获授权的完整组码", "Use the same server and full, authorized group code as your friends")
+                        })
                             .size(12.0)
                             .color(pal().subtle),
                     );
-                    if !self.settings.group.trim().is_empty() {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    let may_copy = !self.local_only() && self.p2p.entry_selected();
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    let may_copy = true;
+                    if may_copy && !self.settings.group.trim().is_empty() {
                         ui.add_space(6.0);
                         if widgets::button(
                             ui,
@@ -428,13 +466,16 @@ impl NetBurrowApp {
                     if index > 0 {
                         ui.separator();
                     }
-                    member_row(ui, peer);
+                    member_row(ui, peer, &self.last_snapshot);
+                    if !peer.is_self { quality_ui::route_line(ui, &self.last_snapshot, peer, false); }
                 }
             });
     }
 
     fn profile_rows(&mut self, ui: &mut egui::Ui) {
         for is_server in [true, false] {
+            #[cfg(any(windows, target_os = "macos"))]
+            if is_server && !self.p2p.has_legacy_server() { continue; }
             ui.separator();
             ui.horizontal(|ui| {
                 ui.set_min_height(38.0);
@@ -488,7 +529,8 @@ impl NetBurrowApp {
                                 if is_server {
                                     editor
                                 } else {
-                                    editor.char_limit(24)
+                                    // 保留超长标志，不把误粘的组码/邀请截成能被发送的昵称。
+                                    editor.char_limit(25)
                                 },
                             );
                             if (response.has_focus() || response.lost_focus())
@@ -567,15 +609,17 @@ impl NetBurrowApp {
     }
 }
 
-fn member_help(ui: &mut egui::Ui) -> bool {
+fn member_help(ui: &mut egui::Ui, local: bool) -> bool {
     ui.set_width(ui.available_width());
     for (heading, detail) in [
         (
             netburrow_core::text!("名单里没有这位朋友", "Not on the list"),
-            netburrow_core::text!(
+            if local {
+                netburrow_core::text!("每位朋友都要使用支持本地邀请的版本。核对网卡、网络范围和邀请有效期。两人不通时，其他成员不会代转。", "Everyone needs a version with local invitations. Check adapters, network scope and expiry. Other members cannot relay missing paths.")
+            } else { netburrow_core::text!(
                 "请对方启用原版联机，核对服务器地址、端口和完整组码。若提示组码未授权，联系该服务器的管理员。",
                 "Ask them to go online in Original multiplayer. Compare the server address, port and full group code. If the code is rejected as unauthorized, contact the server admin."
-            ),
+            ) },
         ),
         (
             netburrow_core::text!("已入组，游戏还没接入", "Listed, but not attached"),
@@ -605,7 +649,7 @@ fn member_help(ui: &mut egui::Ui) -> bool {
     ).clicked()
 }
 
-fn member_row(ui: &mut egui::Ui, peer: &netburrow_core::PeerInfo) {
+fn member_row(ui: &mut egui::Ui, peer: &netburrow_core::PeerInfo, snapshot: &Snapshot) {
     let report = peer.status.as_ref();
     let name = report
         .filter(|r| !r.name.is_empty())
@@ -625,14 +669,28 @@ fn member_row(ui: &mut egui::Ui, peer: &netburrow_core::PeerInfo) {
         // 成员名单只反映服务器登记的身份，不能据此推断对方正在等游戏。
         (netburrow_core::text!("等待状态", "Pending"), Tone::Neutral)
     };
-    let ping = if stale {
+    let ping = if stale || snapshot.relay_recovering {
         "—".to_owned()
     } else {
         report
             .and_then(|r| r.ping_ms)
             .map_or_else(|| "—".into(), |ms| format!("{ms} ms"))
     };
-    let transport = if stale {
+    let transport = if snapshot.local_only || snapshot.trusted {
+        if snapshot.ipc_recovering {
+            netburrow_core::text!("本机游戏通信恢复中", "Restoring game link")
+        } else if snapshot.relay_recovering && !peer.is_self
+            && !snapshot.routes.iter().any(|r| r.client_id == peer.client_id && snapshot.direct_available(r))
+        {
+            netburrow_core::text!("通信中断", "Path interrupted")
+        } else if peer.ready {
+            netburrow_core::text!("游戏通路已就绪", "Game path ready")
+        } else if peer.is_self {
+            netburrow_core::text!("工具已入组", "Tool in room")
+        } else {
+            netburrow_core::text!("游戏通路未就绪", "Game path not ready")
+        }
+    } else if stale {
         "—"
     } else {
         match report.map(|r| r.transport) {
@@ -654,8 +712,10 @@ fn member_row(ui: &mut egui::Ui, peer: &netburrow_core::PeerInfo) {
                 ui.set_width(width);
                 ui.add(egui::Label::new(RichText::new(display).size(14.0)).truncate())
                     .on_hover_text(netburrow_core::text_format!("{name}\n连接编号 #{}", "{name}\nConnection #{}", peer.client_id));
-                ui.label(RichText::new(transport).size(11.5).color(pal().muted))
-                    .on_hover_text(netburrow_core::text!("不可靠消息使用 UDP，可靠消息使用 TCP", "UDP for unreliable messages; TCP for reliable messages"));
+                let transport_label = ui.label(RichText::new(transport).size(11.5).color(pal().muted));
+                if !snapshot.trusted && !snapshot.local_only {
+                    transport_label.on_hover_text(netburrow_core::text!("不可靠消息使用 UDP，可靠消息使用 TCP", "UDP for unreliable messages; TCP for reliable messages"));
+                }
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -667,8 +727,10 @@ fn member_row(ui: &mut egui::Ui, peer: &netburrow_core::PeerInfo) {
                 );
                 chip.on_hover_text(hint);
             }
-            ui.label(RichText::new(ping).size(13.0).color(pal().muted))
-                .on_hover_text(netburrow_core::text!("成员到服务器的往返延迟，不代表玩家间延迟", "Round-trip latency from this member to the server, not between players"));
+            if !snapshot.local_only {
+                ui.label(RichText::new(ping).size(13.0).color(pal().muted))
+                    .on_hover_text(netburrow_core::text!("成员到服务器的往返延迟，不代表玩家间延迟", "Round-trip latency from this member to the server, not between players"));
+            }
             // Illustrated themes colour-code the member state with a pill.
             let pill = match tone {
                 Tone::Accent => Some(art::Item::PillGreen),

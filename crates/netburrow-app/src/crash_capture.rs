@@ -24,6 +24,7 @@ pub(super) enum State {
     #[default]
     Disabled,
     Preparing,
+    Deferred,
     Waiting,
     Attaching,
     Monitoring,
@@ -50,11 +51,12 @@ impl Status {
         match self.state {
             State::Disabled => text!("连接后开始监视", "Monitoring starts when connected"),
             State::Preparing => text!("正在准备监视，首次使用可能需要下载", "Preparing monitoring; first use may require a download"),
+            State::Deferred => text!("仅局域网已推迟首次下载 ProcDump，本次不监视闪退，联机不受影响。", "Local only deferred the first ProcDump download. Crash monitoring is off for this session; multiplayer is unaffected."),
             State::Waiting => text!("等待游戏启动", "Waiting for the game"),
             State::Attaching => text!("正在接入游戏…", "Attaching to the game…"),
             State::Monitoring => text!("正在监视游戏", "Monitoring the game"),
             State::Captured => text!("崩溃记录已保存", "Crash capture saved"),
-            State::Failed => text!("监视失败，请查看详情后重试", "Monitoring failed. Check the details and retry"),
+            State::Failed => text!("监视失败，请检查磁盘空间、监视组件和游戏访问权限后重试。", "Monitoring failed. Check disk space, recorder availability and game access before retrying."),
             State::Stopping => text!("正在停止监视…", "Stopping monitoring…"),
             State::Stopped => text!("监视已停止", "Monitoring stopped"),
         }
@@ -80,11 +82,21 @@ struct Running {
 pub(super) struct Capture {
     running: Option<Running>,
     attempted: Option<String>,
+    local_only: bool,
     pub status: Status,
     pub latest_capture: Option<PathBuf>,
 }
 
 impl Capture {
+    pub fn sync_for_room(&mut self, wanted: Option<&str>, local_only: bool) -> Option<PathBuf> {
+        // 同一游戏位置也可能换房。等待先前任务安全退出后，按新房间的下载权限重新启动。
+        if self.local_only != local_only {
+            self.stop();
+            self.local_only = local_only;
+        }
+        self.sync(wanted)
+    }
+
     /// Returns a newly completed capture once, so the UI can enqueue its ZIP.
     pub fn sync(&mut self, wanted: Option<&str>) -> Option<PathBuf> {
         let mut captured = None;
@@ -137,13 +149,14 @@ impl Capture {
         let worker_stop = stop.clone();
         let (sender, updates) = mpsc::channel();
         let path = game_path.clone();
+        let no_download = self.local_only;
         match thread::Builder::new()
             .name("crash-capture".into())
             .spawn(move || {
-                if let Err(error) = launch(&path, worker_stop, sender.clone()) {
+                if launch(&path, worker_stop, sender.clone(), no_download).is_err() {
                     let _ = sender.send(Status::message(
                         State::Failed,
-                        netburrow_core::text_format!("无法自动记录：{error}", "Cannot record crashes: {error}"),
+                        netburrow_core::text!("无法自动记录，请检查监视组件和写入权限。", "Cannot record crashes. Check the recorder and write permissions."),
                     ));
                 }
             }) {
@@ -157,8 +170,8 @@ impl Capture {
                     worker,
                 });
             }
-            Err(error) => {
-                self.status = Status::message(State::Failed, netburrow_core::text_format!("无法启动监视：{error}", "Cannot start monitoring: {error}"))
+            Err(_) => {
+                self.status = Status::message(State::Failed, netburrow_core::text!("无法启动监视任务，请重试。", "Cannot start monitoring. Try again."))
             }
         }
     }
@@ -190,7 +203,7 @@ impl Drop for Capture {
 }
 
 #[cfg(windows)]
-fn launch(game_path: &str, stop: Arc<AtomicBool>, updates: Sender<Status>) -> io::Result<()> {
+fn launch(game_path: &str, stop: Arc<AtomicBool>, updates: Sender<Status>, no_download: bool) -> io::Result<()> {
     let executable = std::env::current_exe()?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -200,12 +213,17 @@ fn launch(game_path: &str, stop: Arc<AtomicBool>, updates: Sender<Status>) -> io
     fs::create_dir_all(&root)?;
     let control = root.join(format!("{}-{stamp}", std::process::id()));
     fs::create_dir(&control)?;
-    let child = spawn_worker(game_path, &control, executable.parent().unwrap())?;
+    let child = spawn_managed(game_path, &control, executable.parent().unwrap(), no_download)?;
     supervise(child, &control, stop, updates)
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn spawn_worker(game_path: &str, control: &Path, package_directory: &Path) -> io::Result<Child> {
+    spawn_managed(game_path, control, package_directory, false)
+}
+
+#[cfg(windows)]
+fn spawn_managed(game_path: &str, control: &Path, package_directory: &Path, no_download: bool) -> io::Result<Child> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::{
         Foundation::FILETIME,
@@ -235,7 +253,6 @@ fn spawn_worker(game_path: &str, control: &Path, package_directory: &Path) -> io
     }
     let parent_created =
         (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    let log = fs::File::create(control.join("worker.log"))?;
     let system = std::env::var_os("SystemRoot")
         .ok_or_else(|| io::Error::other(netburrow_core::text!("找不到 Windows 系统目录", "Windows system folder not found")))?;
     let powershell = PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe");
@@ -259,15 +276,18 @@ fn spawn_worker(game_path: &str, control: &Path, package_directory: &Path) -> io
         .arg(std::process::id().to_string())
         .arg("-ParentCreated")
         .arg(parent_created.to_string())
+        .args(no_download.then_some("-NoDownload"))
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
+        // 状态、停止和退出确认使用独立控制文件。PowerShell 输出可能含路径或异常原文，
+        // 不另存到监视目录；脚本单独采集的 ProcDump 证据不受影响。
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(0x08000000)
         .spawn()
 }
 
 #[cfg(not(windows))]
-fn launch(_: &str, _: Arc<AtomicBool>, _: Sender<Status>) -> io::Result<()> {
+fn launch(_: &str, _: Arc<AtomicBool>, _: Sender<Status>, _: bool) -> io::Result<()> {
     Err(io::Error::other(netburrow_core::text!("自动记录仅支持 Windows", "Crash recording requires Windows")))
 }
 
@@ -292,10 +312,10 @@ fn supervise(
         if stop.load(Ordering::Acquire) && !cancelled {
             match fs::write(control.join("stop"), b"") {
                 Ok(()) => cancelled = true,
-                Err(error) => {
+                Err(_) => {
                     let _ = updates.send(Status::message(
                         State::Failed,
-                        netburrow_core::text_format!("无法请求停止监视：{error}", "Cannot request monitoring to stop: {error}"),
+                        netburrow_core::text!("无法请求停止监视，请检查写入权限。", "Cannot request monitoring to stop. Check write permissions."),
                     ));
                 }
             }
@@ -317,14 +337,13 @@ fn supervise(
                     let _ = updates.send(status);
                 }
             }
+            let deferred = exit.success() && previous.as_ref().is_some_and(|s| s.state == State::Deferred);
             if !exit.success() && !previous.as_ref().is_some_and(|s| s.state == State::Failed) {
                 let _ = updates.send(Status::message(
                     State::Failed,
-                    netburrow_core::text_format!("监视已结束（{exit}），日志：{}", "Monitor exited ({exit}). Log: {}",
-                        control.join("worker.log").display()
-                    ),
+                    netburrow_core::text!("监视异常结束，请检查监视组件后重试。", "Monitoring stopped unexpectedly. Check the recorder and retry."),
                 ));
-            } else if !cancelled && !previous.as_ref().is_some_and(|s| s.state == State::Failed) {
+            } else if !cancelled && !deferred && !previous.as_ref().is_some_and(|s| s.state == State::Failed) {
                 let _ = updates.send(Status::message(
                     State::Failed,
                     netburrow_core::text!("监视中断，请重新监视", "Monitoring interrupted. Restart monitoring"),
@@ -332,7 +351,7 @@ fn supervise(
             }
             // Keep error details for diagnosis; successful cancellation needs
             // no persistent control files. Never recursively delete a path.
-            if exit.success() && cancelled {
+            if exit.success() && (cancelled || deferred) {
                 for name in [
                     "status.json",
                     "status.tmp",

@@ -21,8 +21,14 @@ sha2.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+async-trait = "=0.1.92"
+webrtc.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_WindowsProgramming"] }
 
 [dev-dependencies]
 netburrow-relay = { path = "../netburrow-relay" }

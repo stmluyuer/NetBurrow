@@ -10,6 +10,14 @@ use crate::{Settings, Snapshot};
 
 const LOG_TAIL: u64 = 128 * 1024;
 
+fn export_error(error: io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => crate::text!("无法保存诊断，请检查目录写入权限。", "Cannot save diagnostics. Check folder permissions."),
+        io::ErrorKind::StorageFull => crate::text!("无法保存诊断，请释放磁盘空间后重试。", "Cannot save diagnostics. Free up disk space and retry."),
+        _ => crate::text!("无法保存诊断，请检查本机存储是否可用后重试。", "Cannot save diagnostics. Check local storage and retry."),
+    }.into()
+}
+
 /// A user-observed stall, not an automatic assertion that the game is deadlocked.
 pub fn export_freeze_report(settings: &Settings, snapshot: &Snapshot) -> Result<PathBuf, String> {
     write_freeze_report(build_report(&crate::diagnostics::directory(), settings, snapshot, true))
@@ -30,7 +38,7 @@ fn write_freeze_report(mut report: String) -> Result<PathBuf, String> {
         "Freeze marker: gameplay was not advancing according to the player. This does not confirm a deadlock or an outage.\n"
     ));
     write_report(&crate::config_directory().join("diagnostics"), &report)
-        .map_err(|error| crate::text_format!("无法导出诊断：{error}", "Cannot export diagnostics: {error}"))
+        .map_err(export_error)
 }
 
 fn report_header(mode: &str, at: SystemTime) -> String {
@@ -54,12 +62,12 @@ pub fn export_report(settings: &Settings, snapshot: &Snapshot) -> Result<PathBuf
         settings,
         snapshot,
     )
-    .map_err(|error| crate::text_format!("无法导出诊断：{error}", "Cannot export diagnostics: {error}"))
+    .map_err(export_error)
 }
 
 pub fn export_lan_report(snapshot: &crate::lan::LanSnapshot) -> Result<PathBuf, String> {
     write_report(&crate::config_directory().join("diagnostics"), &build_lan_report(snapshot))
-        .map_err(|error| crate::text_format!("无法导出诊断：{error}", "Cannot export diagnostics: {error}"))
+        .map_err(export_error)
 }
 
 fn build_lan_report(snapshot: &crate::lan::LanSnapshot) -> String {
@@ -158,7 +166,7 @@ impl Snapshot {
     }
 }
 
-fn write_session_brief(out: &mut String, snapshot: &Snapshot, now: Instant, stamp: SystemTime, manual: bool) {
+fn write_session_brief(out: &mut String, snapshot: &Snapshot, now: Instant, stamp: SystemTime, manual: bool, secrets: &[String]) {
     use std::fmt::Write as _;
     let brief = crate::SessionBrief::from_snapshot(snapshot, now);
     let incident = snapshot.incident_brief(now);
@@ -172,14 +180,21 @@ fn write_session_brief(out: &mut String, snapshot: &Snapshot, now: Instant, stam
         if !brief.traffic.is_empty() { let _ = writeln!(out, "{}", brief.traffic); }
     }
     let _ = writeln!(out, "{} · {}\n", brief.title, brief.action);
-    out.push_str(&report_header(crate::text!("原版", "Original"), stamp));
+    let mode = if snapshot.local_only {
+        crate::text!("原版 · 仅局域网", "Original · Local only")
+    } else if snapshot.trusted && snapshot.smart {
+        crate::text!("原版 · 可信入口 · 智能直连", "Original · Trusted TLS · Smart direct")
+    } else if snapshot.trusted {
+        crate::text!("原版 · 可信入口 · 仅用中继", "Original · Trusted TLS · Relay only")
+    } else { crate::text!("原版 · 原有中继", "Original · Legacy relay") };
+    out.push_str(&report_header(mode, stamp));
     let _ = writeln!(out, "{}", brief.coverage);
     for line in [&brief.relay, &brief.traffic, &brief.recovery] {
         if !line.is_empty() {
             let _ = writeln!(out, "{line}");
         }
     }
-    if snapshot.phase != crate::Phase::Stopped {
+    if snapshot.phase != crate::Phase::Stopped && !snapshot.local_only {
         out.push_str(if snapshot.relay_recovery_negotiated {
             crate::text!("本次服务器会话已协商恢复能力。\n", "Relay session recovery was negotiated.\n")
         } else {
@@ -191,11 +206,34 @@ fn write_session_brief(out: &mut String, snapshot: &Snapshot, now: Instant, stam
             crate::text!("快速交接：尚未确认，仍按普通流程恢复。\n", "Fast handoff: unconfirmed; standard recovery applies.\n")
         });
     }
-    if !brief.members.is_empty() {
+    if snapshot.trusted || snapshot.local_only {
         out.push_str(crate::text!(
-            "\n逐成员观察 · 仅使用本次临时编号。探测经 TCP，不表示游戏同步，也不能用来计算 UDP 丢包率。\n",
-            "\nPeer observations · Temporary IDs only. TCP probes do not measure game sync or UDP packet loss.\n"
+            "\n逐对记录 · 仅限本机相关路径。候选不等于实际选路，发送选路不等于已经发送。同路探测往返不代表单向时延。停止后仅为上次记录。\n",
+            "\nPair observations · Paths involving this device only. A candidate is not a selected path; selection does not prove use. Same-path RTT is not one-way latency. Entries after stopping are historical.\n"
         ));
+        for route in &snapshot.routes {
+            let _ = writeln!(out, "#{} · {} · ready={} direct_allowed={}", route.client_id, route.kind.label(), route.ready, route.allowed);
+            if !route.note.is_empty() { let _ = writeln!(out, "  {}", redact(&route.note, secrets)); }
+            if let Some(p) = snapshot.pairs.iter().find(|p| p.member == route.client_id) {
+                let age = now.saturating_duration_since(p.sampled).as_secs_f32();
+                let _ = writeln!(out, "  {} · sample_age={age:.1}s", p.summary());
+                let _ = writeln!(out, "  {}", p.diagnostic());
+            }
+        }
+        out.push_str(crate::text!(
+            "区间写入与逐对通道写入不同：直连按成功交给系统 UDP 的载荷计，含 ICE/STUN、DTLS、SCTP 和重传，不含本地介绍；中继按经 TLS 刷入系统 TCP 的游戏、回执与探测应用帧计，含协议头，不含 TLS/TCP/IP、握手、信令和服务器心跳。不能直接按字节数判优，也不能证明已离开网卡。\n",
+            "Interval writes differ from pair channel writes: direct counts payload accepted by OS UDP including ICE/STUN, DTLS, SCTP and retries, excluding local introductions. Relay counts TLS-flushed (to OS TCP) game, acknowledgement and probe application frames with protocol headers, excluding TLS/TCP/IP, handshakes, signaling and server heartbeats. Byte counts alone do not rank paths or prove transmission by the adapter.\n"
+        ));
+    }
+    if !brief.members.is_empty() {
+        if snapshot.trusted || snapshot.local_only {
+            out.push_str(crate::text!("\n本机游戏收发与读取 · 临时编号\n", "\nLocal game traffic and reads · Temporary IDs\n"));
+        } else {
+            out.push_str(crate::text!(
+                "\n逐成员观察 · 仅使用本次临时编号。探测经 TCP，不表示游戏同步，也不能用来计算 UDP 丢包率。\n",
+                "\nPeer observations · Temporary IDs only. TCP probes do not measure game sync or UDP packet loss.\n"
+            ));
+        }
         for member in brief.members {
             let _ = writeln!(out, "#{} · {}", member.id, member.status);
             for line in [&member.probe, &member.history, &member.activity] {
@@ -222,22 +260,35 @@ fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot, manual: b
     let (now, stamp) = snapshot.pinned_time().expect("diagnostic snapshot pinned");
     let secrets = log_secrets(settings, snapshot);
     let mut result = String::new();
-    write_session_brief(&mut result, snapshot, now, stamp, manual);
-    result.push_str(&crate::text_format!(
-        "状态：{:?}\n成员数：{}\n发送：{}\n接收：{}\nUDP 发送：{}\nUDP 接收：{}\n延迟毫秒：{:?}\n\n仅包含状态与最近日志；未导出配置文件、组码、成员身份或数据包内容。\n疑似凭据、长标识符及包含本机路径的日志行会脱敏或省略。\n每份日志最多取末尾 128 KiB。文件仅保存在本机，不会自动上传。\n\n状态详情：{}\n\n最近状态\n",
-        "State: {:?}\nMembers: {}\nSent: {}\nReceived: {}\nUDP sent: {}\nUDP received: {}\nLatency (ms): {:?}\n\nContains status and recent logs only; configuration files, group codes, member identities and packet contents are not exported.\nPossible credentials, long identifiers and log lines containing local paths are redacted or omitted.\nIncludes at most the last 128 KiB of each log. Files stay on this computer and are not uploaded automatically.\n\nStatus details: {}\n\nRecent status\n",
-        snapshot.phase,
-        snapshot.peers.len(),
-        snapshot.sent,
-        snapshot.received,
-        snapshot.udp_sent,
-        snapshot.udp_received,
-        snapshot.ping_ms,
-        redact(&snapshot.detail, &secrets),
-    ));
+    write_session_brief(&mut result, snapshot, now, stamp, manual, &secrets);
+    if snapshot.local_only || snapshot.trusted {
+        result.push_str(&crate::text_format!(
+            "状态：{:?} · 本机看到 {} 位工具成员 · 逻辑发送入队 / 本机游戏通信写入 {} / {}\n状态详情：{}\n仅导出本机匿名汇总和近期日志，不包含邀请、组码、网卡地址或协商原文。每份日志最多取末尾 128 KiB。\n",
+            "State: {:?} · {} tool members visible locally · Logical packets queued out / written to game IPC {} / {}\nStatus details: {}\nAnonymous local summaries and recent logs only. No invitations, group codes, adapter addresses or raw signaling. Up to 128 KiB per log.\n",
+            snapshot.phase, snapshot.peers.len(), snapshot.sent, snapshot.received,
+            redact(&snapshot.detail, &secrets),
+        ));
+        if let Some(note) = &snapshot.room_notice {
+            result.push_str(&redact(note, &secrets));
+            result.push('\n');
+        }
+    } else {
+        result.push_str(&crate::text_format!(
+            "状态：{:?}\n成员数：{}\n发送：{}\n接收：{}\nUDP 发送：{}\nUDP 接收：{}\n延迟毫秒：{:?}\n\n仅包含状态与最近日志；未导出配置文件、组码、成员身份或数据包内容。\n疑似凭据、长标识符及包含本机路径的日志行会脱敏或省略。\n每份日志最多取末尾 128 KiB。文件仅保存在本机，不会自动上传。\n\n状态详情：{}\n\n最近状态\n",
+            "State: {:?}\nMembers: {}\nSent: {}\nReceived: {}\nUDP sent: {}\nUDP received: {}\nLatency (ms): {:?}\n\nContains status and recent logs only; configuration files, group codes, member identities and packet contents are not exported.\nPossible credentials, long identifiers and log lines containing local paths are redacted or omitted.\nIncludes at most the last 128 KiB of each log. Files stay on this computer and are not uploaded automatically.\n\nStatus details: {}\n\nRecent status\n",
+            snapshot.phase,
+            snapshot.peers.len(),
+            snapshot.sent,
+            snapshot.received,
+            snapshot.udp_sent,
+            snapshot.udp_received,
+            snapshot.ping_ms,
+            redact(&snapshot.detail, &secrets),
+        ));
+    }
     result.push_str(crate::text!(
-        "诊断说明：连接在线及持续收发不代表对局正在推进。Hook 的 game diagnostics 每约 10 秒记录累计统计；member 是 Relay 临时编号，kind 0/1 为不可靠发送、2/3 为可靠发送，sent 表示 Hook 接受入队，不表示对端收到；received 包含被拒绝的入站包；consumed 表示从 Hook 队列取走，缓冲区截断另见 read_truncated。age_ms 表示距最近一次该事件的毫秒数，never 表示尚未发生。poll 只统计取得 Hook 锁后的查询；锁竞争、原生路径调用见 game api。省略计数非零时，细分统计不完整。\n",
-        "Diagnostic notes: an active connection and ongoing traffic do not prove that gameplay is advancing. Hook game diagnostics record cumulative counters about every 10 seconds. member is a temporary Relay identifier; kind 0/1 means unreliable traffic and 2/3 means reliable traffic. sent means accepted into the Hook queue, not received by the peer; received includes rejected inbound packets; consumed means removed from the Hook queue. See read_truncated for buffer truncation. age_ms is the time since the last event in milliseconds; never means it has not occurred. poll counts queries made after acquiring the Hook lock; see game api for lock contention and native-path calls. Nonzero omitted counters mean detailed statistics are incomplete.\n"
+        "诊断说明：连接在线及持续收发不代表对局正在推进。Hook 的 game diagnostics 每约 10 秒记录累计统计；member 是临时成员编号，kind 0/1 为不可靠发送、2/3 为可靠发送，sent 表示 Hook 接受入队，不表示对端收到；received 包含被拒绝的入站包；consumed 表示从 Hook 队列取走，缓冲区截断另见 read_truncated。age_ms 表示距最近一次该事件的毫秒数，never 表示尚未发生。poll 只统计取得 Hook 锁后的查询；锁竞争、原生路径调用见 game api。省略计数非零时，细分统计不完整。\n",
+        "Diagnostic notes: an active connection and ongoing traffic do not prove that gameplay is advancing. Hook game diagnostics record cumulative counters about every 10 seconds. member is a temporary peer identifier; kind 0/1 means unreliable traffic and 2/3 means reliable traffic. sent means accepted into the Hook queue, not received by the peer; received includes rejected inbound packets; consumed means removed from the Hook queue. See read_truncated for buffer truncation. age_ms is the time since the last event in milliseconds; never means it has not occurred. poll counts queries made after acquiring the Hook lock; see game api for lock contention and native-path calls. Nonzero omitted counters mean detailed statistics are incomplete.\n"
     ));
     result.push_str(&crate::text_format!(
         "本地接入：ipc_slow={} process_unknown={} peer_faults={}\n",
@@ -256,17 +307,19 @@ fn build_report(logs: &Path, settings: &Settings, snapshot: &Snapshot, manual: b
             h.send_calls, h.send_rejected, h.read_calls, h.consumed, h.dropped, h.lock_busy, h.queued_packets, h.queued_bytes, h.oldest_ms, h.interface_changed
         ));
     }
-    result.push_str(crate::text!(
-        "\n分成员通信（member 为本次 Relay 临时编号；Hook 接收不代表游戏已读取，discarded 为入站会话清理/失败包数）\n",
-        "\nPer-member traffic (member is a temporary identifier for this Relay session; Hook reception does not mean the game has read the packet; discarded counts packets cleared from or rejected by inbound sessions)\n"
-    ));
-    result.push_str(crate::text!(
-        "\n端到端诊断：TCP 探测经过本机客户端 → Relay → 队友客户端 → Relay → 本机，不经过游戏 Hook，也不代表 UDP 路径或游戏逻辑正常。未协商支持时不发送扩展数据。序号在本机客户端收到 Hook 数据后、网络发送入队前分配，接收统计位于对端客户端入站队列出队后、交给 Hook 前；assigned 不代表发送完成。每个目标的可靠/不可靠数据分别编号，可靠类型 2/3 共用序号。gaps_detected 为累计观察到的跳号，乱序补到后不回减；missing_window 仅统计最近 256 个序号仍缺失的数量，too_old 无法精确区分迟到与重复。没有后续数据时不能仅凭序号发现末尾缺包。stream_changes 表示当前会话中流编号变化；成员/游戏实例或 Relay 连接变化后重置统计。最多跟踪 32 位已绑定成员，超出部分见 omitted。\n",
-        "\nEnd-to-end diagnostics: TCP probes travel from this client through the Relay to the peer client and back via the Relay. They bypass the game Hook and do not verify the UDP path or game logic. Extension data is sent only after support is negotiated. Sequence numbers are assigned after this client receives Hook data and before network enqueue; receive counters are updated after dequeue at the peer client and before delivery to its Hook. assigned does not mean transmission completed. Reliable and unreliable traffic have separate sequences for each destination; reliable kinds 2/3 share one sequence. gaps_detected counts observed sequence jumps and does not decrease when late packets arrive; missing_window counts missing numbers in the latest 256-number window; too_old cannot precisely distinguish late packets from duplicates. Without later packets, sequence numbers alone cannot reveal missing tail packets. stream_changes counts stream identifier changes in the current session. Counters reset when the member, game instance or Relay connection changes. At most 32 bound members are tracked; see omitted for additional members.\n"
-    ));
-    for line in snapshot.path_diagnostics.lines() {
-        result.push_str(&line);
-        result.push('\n');
+    if !snapshot.local_only && !snapshot.trusted {
+        result.push_str(crate::text!(
+            "\n分成员通信（member 为本次 Relay 临时编号；Hook 接收不代表游戏已读取，discarded 为入站会话清理/失败包数）\n",
+            "\nPer-member traffic (member is a temporary identifier for this Relay session; Hook reception does not mean the game has read the packet; discarded counts packets cleared from or rejected by inbound sessions)\n"
+        ));
+        result.push_str(crate::text!(
+            "\n端到端诊断：TCP 探测经过本机客户端 → Relay → 队友客户端 → Relay → 本机，不经过游戏 Hook，也不代表 UDP 路径或游戏逻辑正常。未协商支持时不发送扩展数据。序号在本机客户端收到 Hook 数据后、网络发送入队前分配，接收统计位于对端客户端入站队列出队后、交给 Hook 前；assigned 不代表发送完成。每个目标的可靠/不可靠数据分别编号，可靠类型 2/3 共用序号。gaps_detected 为累计观察到的跳号，乱序补到后不回减；missing_window 仅统计最近 256 个序号仍缺失的数量，too_old 无法精确区分迟到与重复。没有后续数据时不能仅凭序号发现末尾缺包。stream_changes 表示当前会话中流编号变化；成员/游戏实例或 Relay 连接变化后重置统计。最多跟踪 32 位已绑定成员，超出部分见 omitted。\n",
+            "\nEnd-to-end diagnostics: TCP probes travel from this client through the Relay to the peer client and back via the Relay. They bypass the game Hook and do not verify the UDP path or game logic. Extension data is sent only after support is negotiated. Sequence numbers are assigned after this client receives Hook data and before network enqueue; receive counters are updated after dequeue at the peer client and before delivery to its Hook. assigned does not mean transmission completed. Reliable and unreliable traffic have separate sequences for each destination; reliable kinds 2/3 share one sequence. gaps_detected counts observed sequence jumps and does not decrease when late packets arrive; missing_window counts missing numbers in the latest 256-number window; too_old cannot precisely distinguish late packets from duplicates. Without later packets, sequence numbers alone cannot reveal missing tail packets. stream_changes counts stream identifier changes in the current session. Counters reset when the member, game instance or Relay connection changes. At most 32 bound members are tracked; see omitted for additional members.\n"
+        ));
+        for line in snapshot.path_diagnostics.lines() {
+            result.push_str(&line);
+            result.push('\n');
+        }
     }
     for line in crate::client::peer_diagnostic_lines(snapshot) {
         result.push_str(&line);
@@ -339,71 +392,8 @@ fn read_tail(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes[start..]).into_owned())
 }
 
-pub(crate) fn redact(text: &str, secrets: &[String]) -> String {
-    text.lines()
-        .map(|line| {
-            let lower = line.to_ascii_lowercase();
-            if [
-                "token",
-                "password",
-                "secret",
-                "nonce",
-                "authorization",
-                "cookie",
-                "credential",
-                "nbl1:",
-                "private key",
-            ]
-            .iter()
-            .any(|key| lower.contains(key))
-            {
-                return crate::text!("[疑似凭据的日志行已省略]", "[Log line with possible credentials omitted]").to_owned();
-            }
-            let local_path = lower.starts_with('/') || lower.contains("/users/")
-                || lower.contains("/volumes/") || lower.contains("/private/")
-                || lower.contains("/applications/") || lower.contains("/library/")
-                || lower.contains("/tmp/") || lower.contains("/var/")
-                || lower.contains("/home/") || lower.contains("/drive_c/");
-            if local_path || line.as_bytes().windows(3).any(|part| {
-                part[0].is_ascii_alphabetic() && part[1] == b':' && matches!(part[2], b'\\' | b'/')
-            }) || line.contains("\\\\")
-            {
-                return crate::text!("[包含本机路径的日志行已省略]", "[Log line containing a local path omitted]").to_owned();
-            }
-            let mut line = line.to_owned();
-            for secret in secrets {
-                line = line.replace(secret, crate::text!("[已隐藏]", "[Redacted]"));
-            }
-            while let Some(start) = line.to_ascii_uppercase().find("NB1-") {
-                let end = line[start..]
-                    .find(char::is_whitespace)
-                    .map_or(line.len(), |end| start + end);
-                line.replace_range(start..end, crate::text!("[组码已隐藏]", "[Group code redacted]"));
-            }
-            // Covers raw group keys, nonces/tokens and decimal Steam IDs even from older logs.
-            let mut output = String::new();
-            let mut run = String::new();
-            let flush = |run: &mut String, output: &mut String| {
-                if run.len() >= 32 || (run.len() >= 15 && run.bytes().all(|b| b.is_ascii_digit())) {
-                    output.push_str(crate::text!("[标识符已隐藏]", "[Identifier redacted]"));
-                } else {
-                    output.push_str(run);
-                }
-                run.clear();
-            };
-            for character in line.chars() {
-                if character.is_ascii_hexdigit() {
-                    run.push(character);
-                } else {
-                    flush(&mut run, &mut output);
-                    output.push(character);
-                }
-            }
-            flush(&mut run, &mut output);
-            output
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+fn redact(text: &str, secrets: &[String]) -> String {
+    crate::diagnostics::redact(text, secrets, crate::i18n::language() == crate::i18n::Language::En)
 }
 
 #[cfg(test)]

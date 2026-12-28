@@ -100,6 +100,7 @@ impl NetBurrowApp {
             && self.preflight.is_none()
             && !self.lan_busy()
             && !self.lan_prompt_open()
+            && !self.stop_in_frame && !self.stop_requested.load(Ordering::Acquire)
             && !self.quit_requested.load(Ordering::Acquire)
             && self.update_check.activity != update_check::Activity::Preparing
     }
@@ -136,7 +137,7 @@ impl NetBurrowApp {
         let Some(draft) = self.view.game_draft.as_ref() else {
             return true;
         };
-        let result = if self.smoke_test.is_some() || (cfg!(target_os = "macos") && self.requires_explicit_save) {
+        let result = if self.smoke_test.is_some() || self.requires_explicit_save {
             draft.validate_game()
         } else {
             netburrow_core::save_game_settings(draft)
@@ -152,7 +153,11 @@ impl NetBurrowApp {
                 self.settings.transport = draft.transport;
                 self.settings.allow_late_hook = draft.allow_late_hook;
                 self.view.game_draft = Some(self.settings.clone());
-                self.notice = Some(netburrow_core::text!("设置已应用", "Settings applied").into());
+                self.notice = Some(if self.requires_explicit_save {
+                    netburrow_core::text!("游戏设置仅本次生效，未覆盖损坏的设置文件。", "Game settings applied for this session only. The damaged file was not overwritten.")
+                } else {
+                    netburrow_core::text!("设置已应用", "Settings applied")
+                }.into());
                 true
             }
             Err(error) => {
@@ -369,7 +374,7 @@ impl NetBurrowApp {
                 self.diagnostic_bundle_automatic = false;
                 self.notice = Some(netburrow_core::text!("正在导出日志包…", "Exporting log bundle…").into());
             }
-            Err(error) => self.notice = Some(netburrow_core::text_format!("无法导出日志包：{error}", "Could not export log bundle: {error}")),
+            Err(_) => self.notice = Some(netburrow_core::text!("无法启动打包任务，请稍后重试或单独导出诊断文本。", "Cannot start archiving. Retry later or export the diagnostic text separately.").into()),
         }
     }
 
@@ -426,7 +431,10 @@ impl NetBurrowApp {
             self.active_settings.as_ref().map(|settings| settings.game_path.as_str())
         } else { None };
         #[cfg(not(target_os = "macos"))]
-        let captured = self.crash_capture.sync(wanted).is_some();
+        let captured = {
+            let local_only = self.local_only();
+            self.crash_capture.sync_for_room(wanted, local_only).is_some()
+        };
         #[cfg(target_os = "macos")]
         let captured = self.mac.detect_exit(wanted.is_some());
         if captured {
@@ -469,8 +477,12 @@ impl NetBurrowApp {
             if !(self.settings.auto_crash_capture || self.crash_capture.is_running()) {
                 ui.label(RichText::new(netburrow_core::text!("启用联机后自动开始记录", "Starts when you go online")).size(12.0).color(pal().muted));
             } else {
-                ui.small(self.crash_capture.status.display_message())
-                    .on_hover_text(&self.crash_capture.status.message);
+                // 监视脚本的 message 可能含进程、文件路径和原始命令，界面只解释状态码。
+                if self.local_only() && self.crash_capture.status.state == crash_capture::State::Preparing {
+                    ui.small(netburrow_core::text!("正在检查本机已缓存的 ProcDump，不会下载。", "Checking for cached ProcDump. No download will be started."));
+                } else {
+                    ui.small(self.crash_capture.status.display_message());
+                }
                 if self.settings.auto_crash_capture && self.crash_capture.status.state == crash_capture::State::Failed
                     && ui.button(netburrow_core::text!("重试", "Retry")).clicked()
                 { self.crash_capture.retry(); }
@@ -483,7 +495,7 @@ impl NetBurrowApp {
             ui.add_space(6.0);
             widgets::card(Tone::Warn).show(ui, |ui| {
                 ui.label(netburrow_core::text!("连接期间自动监视游戏，闪退后生成排查 ZIP。仅保存在本机，不自动上传。", "Monitor the game while connected and create a ZIP after a crash. Files stay on this PC and are not uploaded automatically."));
-                ui.small(netburrow_core::text!("首次使用会下载并校验微软 ProcDump。采集可能短暂停顿游戏；转储可能占用数 GB，并含个人信息。导出日志包时会包含最近一次完整记录。", "First use downloads and verifies Microsoft ProcDump. Capture may briefly pause the game. Dumps may use several GB and contain personal information. Log bundles include the latest complete capture."));
+                ui.small(netburrow_core::text!("在线组队首次使用时会下载并校验微软 ProcDump。仅局域网只用现有副本。采集可能短暂停顿游戏；转储可能占用数 GB，并含个人信息。导出日志包时会包含最近一次完整记录。", "Online sessions download and verify Microsoft ProcDump on first use. Local only uses an existing copy. Capture may briefly pause the game. Dumps may use several GB and contain personal information. Log bundles include the latest complete capture."));
                 ui.hyperlink_to(netburrow_core::text!("微软 Sysinternals 许可", "Microsoft Sysinternals license"), "https://learn.microsoft.com/en-us/sysinternals/license-terms");
                 ui.horizontal(|ui| {
                     if ui.button(netburrow_core::text!("同意许可并开启", "Accept license and enable")).clicked() { self.set_crash_capture(true, true); }
@@ -501,8 +513,8 @@ impl NetBurrowApp {
         if select {
             command.arg(if cfg!(target_os = "macos") { "-R" } else { "/select," });
         }
-        if let Err(error) = command.arg(path).spawn() {
-            self.notice = Some(netburrow_core::text_format!("无法打开文件夹：{error}", "Could not open folder: {error}"));
+        if command.arg(path).spawn().is_err() {
+            self.notice = Some(netburrow_core::text!("无法打开文件夹，请检查文件管理器和本机访问权限。", "Cannot open the folder. Check your file manager and access permissions.").into());
         }
     }
     /// Open the embedded license texts in the system text viewer.
@@ -528,7 +540,7 @@ impl NetBurrowApp {
         let path = netburrow_core::diagnostics::directory();
         match std::fs::create_dir_all(&path) {
             Ok(()) => self.open_folder(&path, false),
-            Err(error) => self.notice = Some(error.to_string()),
+            Err(_) => self.notice = Some(netburrow_core::text!("无法创建日志目录，请检查磁盘空间与写入权限。", "Cannot create the log folder. Check disk space and write permissions.").into()),
         }
     }
     fn check_content(&mut self, ui: &mut egui::Ui) {
@@ -567,8 +579,8 @@ impl NetBurrowApp {
                 ui.add_space(4.0);
             }
             self.preflight_ui(ui);
-            let ready = self.current_phase() == Phase::Ready
-                && !self.last_snapshot.relay_recovering && !self.last_snapshot.ipc_recovering;
+            let ready = self.current_phase() == Phase::Ready && !self.last_snapshot.ipc_recovering
+                && (self.last_snapshot.trusted || !self.last_snapshot.relay_recovering);
             widgets::check_row(
                 ui,
                 if ready { widgets::Check::Pass } else { widgets::Check::Info },
@@ -584,6 +596,34 @@ impl NetBurrowApp {
             if self.client.is_none() {
                 ui.label(RichText::new(netburrow_core::text!("以下可能包含上次运行记录", "May include data from the previous session")).size(12.0).color(pal().muted));
                 ui.add_space(4.0);
+            }
+            let s = &self.last_snapshot;
+            if s.trusted || s.local_only {
+                ui.label(if s.local_only {
+                    netburrow_core::text!("仅局域网 · 无公网中继", "Local only · No public relay")
+                } else if s.smart {
+                    netburrow_core::text!("可信入口 · 智能直连", "Trusted TLS · Smart direct")
+                } else {
+                    netburrow_core::text!("可信入口 · 仅用中继", "Trusted TLS · Relay only")
+                });
+                widgets::metrics(ui, &[
+                    (art::Item::Coin, netburrow_core::text!("发送入队 / 游戏通信写入", "Queued out / IPC writes"), format!("{} / {}", s.sent, s.received)),
+                    (art::Item::HalfHeart, netburrow_core::text!("本机接入恢复", "Game link recoveries"), s.ipc_recoveries.to_string()),
+                ]);
+                if self.client.is_some() {
+                    for peer in s.peers.iter().filter(|p| !p.is_self) {
+                        ui.separator();
+                        ui.label(netburrow_core::text_format!("成员 #{}", "Peer #{}", peer.client_id));
+                        quality_ui::route_line(ui, s, peer, false);
+                    }
+                    if widgets::button(ui, widgets::Kind::Ghost, None,
+                        netburrow_core::text!("查看路径、重传与游戏取包 →", "Paths, retries and game reads →"),
+                        Vec2::new(0.0, 30.0)).clicked()
+                    {
+                        self.view.diagnostic_tab = DiagnosticTab::Quality;
+                    }
+                }
+                return;
             }
             let (quality, reason) = if self.client.is_none() {
                 (netburrow_core::Quality::Pending, netburrow_core::text!("启用后开始测量", "Measurement starts when you go online"))
@@ -687,8 +727,8 @@ impl NetBurrowApp {
             );
             widgets::toggle(ui, &mut self.view.log_follow, netburrow_core::text!("自动滚动", "Auto-scroll"));
         });
-        if let Some(error) = netburrow_core::diagnostics::last_error() {
-            ui.colored_label(Tone::Danger.fg(), netburrow_core::text_format!("无法写入日志：{error}", "Cannot write logs: {error}"));
+        if netburrow_core::diagnostics::last_error().is_some() {
+            ui.colored_label(Tone::Danger.fg(), netburrow_core::text!("无法写入日志。请检查磁盘空间与日志目录写入权限。", "Cannot write logs. Check free space and log folder permissions."));
         }
         ui.add_space(6.0);
         let query = self.view.log_query.to_lowercase();
@@ -774,7 +814,11 @@ impl NetBurrowApp {
                 ui,
                 &mut auto_check,
                 netburrow_core::text!("启动时检查更新", "Check for updates at startup"),
-                netburrow_core::text!("开启时立即检查，此后每次启动检查。", "Check now when enabled, then at each launch."),
+                if self.local_only() {
+                    netburrow_core::text!("仅局域网期间推迟自动检查；手动检查仍会联系公网。", "Automatic checks are deferred in Local only. A manual check still uses the Internet.")
+                } else {
+                    netburrow_core::text!("开启时立即检查，此后每次启动检查。", "Check now when enabled, then at each launch.")
+                },
             ) && live
             {
                 match netburrow_core::save_auto_check_updates(auto_check) {

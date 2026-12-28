@@ -7,7 +7,7 @@ use std::{
 };
 
 use netburrow_protocol::{Message, random_epoch};
-use tokio::{net::TcpStream, sync::{Mutex, Notify}};
+use tokio::{io::{AsyncRead, AsyncWrite}, sync::{Mutex, Notify}};
 
 use crate::{MAX_HANDSHAKE_BODY, State, increment, read_tcp_message_limited, write_tcp_message};
 
@@ -92,24 +92,29 @@ pub(crate) struct Proof {
 }
 
 impl Proof {
+    /// 返回的布尔值只表示新流可以追加完整的 pending 答复，不代表交接成功。
     pub async fn exchange(
         self,
-        stream: &mut TcpStream,
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
         state: &Mutex<State>,
         client_id: u64,
         received: u64,
-    ) {
+    ) -> bool {
         let challenge = self.challenge;
-        let response = tokio::time::timeout(PROOF_TIMEOUT, async {
+        let deadline = tokio::time::Instant::now() + PROOF_TIMEOUT;
+        let response = tokio::time::timeout_at(deadline, async {
             write_tcp_message(stream, &Message::Ping(challenge)).await?;
             read_tcp_message_limited(stream, MAX_HANDSHAKE_BODY).await
         }).await;
+        // 超时可能恰好停在 Ping 半帧或 TLS flush。即使超时后同时取到了应答，
+        // 也不得把它算成本轮证明；异常流一律直接关闭，不再追加新帧。
+        let can_reply = tokio::time::Instant::now() < deadline && matches!(&response, Ok(Ok(_)));
+        let proved = can_reply && matches!(response, Ok(Ok(Message::Pong(reply))) if reply == challenge);
         let mut locked = state.lock().await;
-        let Some(client) = locked.clients.get_mut(&client_id) else { return };
+        let Some(client) = locked.clients.get_mut(&client_id) else { return can_reply };
         if client.generation != self.generation || client.handover.phase != Phase::Challenging(challenge) {
-            return;
+            return can_reply;
         }
-        let proved = matches!(response, Ok(Ok(Message::Pong(reply))) if reply == challenge);
         if !proved
             || client.detached_until.is_some()
             || client.resume_failed.load(Ordering::Acquire)
@@ -118,7 +123,7 @@ impl Proof {
         {
             client.handover.phase = Phase::Enabled;
             increment(&locked.stats.handover_unproved);
-            return;
+            return can_reply;
         }
         client.handover.phase = Phase::Observing;
         client.handover.signal.notify_one();
@@ -126,5 +131,6 @@ impl Proof {
         locked.stats.event("INFO", "handover_confirmed", move || {
             format!("client={client_id} generation={}", self.generation)
         });
+        can_reply
     }
 }

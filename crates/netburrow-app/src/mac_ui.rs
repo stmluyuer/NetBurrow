@@ -425,12 +425,15 @@ impl NetBurrowApp {
                 self.mac.hint(&self.settings),
             ));
         }
-        if self.settings.server.trim().is_empty() || self.settings.group.trim().is_empty() {
+        if self.local_only() {
+            return None;
+        }
+        if !self.p2p.entry_selected() || self.settings.server.trim().is_empty() || self.settings.group.trim().is_empty() {
             return Some((
                 tr!("待配置联机", "Set up multiplayer"),
                 tr!(
-                    "请在下方填写服务器地址和完整组码，或导入旧版设置。",
-                    "Enter the server and full group code below, or import previous settings."
+                    "导入可信配置或选择原有服务器，再填写完整组码。仅局域网不需要服务器。",
+                    "Import a trusted entry or select a legacy server, then enter your group code. Local only needs no server."
                 ),
             ));
         }
@@ -629,11 +632,18 @@ impl NetBurrowApp {
             ui.heading(tr!("导入原版联机设置？", "Import Steam multiplayer settings?"));
             ui.label(trf!("服务器：{}", "Server: {}", incoming.server));
             ui.label(tr!("将替换本机原版服务器、组码、显示名、最近记录和传输方式。保留 Mac 游戏环境、实验选项和通用偏好，不改 LAN。", "Replaces Steam server, group, display name, recent groups and transport. Keeps Mac game, experimental options, preferences and LAN."));
-            if self.config_error.is_some() {
-                ui.label(tr!("会先备份无法读取的原版设置。", "Unreadable settings will be backed up first."));
+            if self.requires_explicit_save {
+                ui.label(tr!("将先备份损坏的原版设置，再用本次导入值与当前 Mac 设置重建文件。取消则保留原文件。", "The unreadable file will be backed up, then replaced with the import and current Mac settings. Cancel to keep it unchanged."));
+                if let Some(env) = &self.settings.crossover {
+                    ui.label(tr!("将一并保存当前 CrossOver 环境和游戏位置，请核对：", "The current CrossOver setup and game location will also be saved. Verify:"));
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| self.mac.installation_paths(ui, env));
+                }
             }
             ui.horizontal(|ui| {
-                confirm = ui.button(tr!("确认导入", "Import")).clicked();
+                let label = if self.requires_explicit_save {
+                    tr!("备份并重建", "Back up and replace")
+                } else { tr!("确认导入", "Import") };
+                confirm = ui.button(label).clicked();
                 if ui.button(tr!("取消", "Cancel")).clicked() { ui.close(); }
             });
         });
@@ -658,6 +668,7 @@ impl NetBurrowApp {
         }
         self.settings = settings;
         self.saved_settings = self.settings.clone();
+        self.imported_legacy_settings();
         self.edit_name = false;
         self.edit_server = false;
         self.view.game_draft = None;
@@ -667,8 +678,8 @@ impl NetBurrowApp {
         self.config_error = None;
         self.notice = Some(
             tr!(
-                "原版联机设置已导入。",
-                "Steam multiplayer settings imported."
+                "原版联机设置已导入。使用导入的服务器前，请在首页明确选择原有服务器。",
+                "Steam settings imported. Select Legacy server on Home to use the imported server."
             )
             .into(),
         );

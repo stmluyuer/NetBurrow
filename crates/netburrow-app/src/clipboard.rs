@@ -6,7 +6,7 @@ pub fn read_text() -> Result<String, String> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_UNICODETEXT: u32 = 13;
 
@@ -31,10 +31,17 @@ pub fn read_text() -> Result<String, String> {
             return Err(netburrow_core::text!("无法读取剪贴板文字", "Cannot read clipboard text").to_owned());
         }
 
-        let mut length = 0usize;
+        // 只读受系统分配长度保护的部分。超过所有支持格式的上限时不能截成另一个邀请码。
+        let capacity = (GlobalSize(handle) / 2).min(64 * 1024 + 1);
         let words = pointer.cast::<u16>();
-        while *words.add(length) != 0 {
+        let mut length = 0usize;
+        while length < capacity && *words.add(length) != 0 {
             length += 1;
+        }
+        if length == capacity {
+            let _ = GlobalUnlock(handle);
+            let _ = CloseClipboard();
+            return Err(netburrow_core::text!("剪贴板内容过长或不完整，请重新复制。", "Clipboard text is too long or incomplete. Copy it again.").into());
         }
         let text = String::from_utf16_lossy(slice::from_raw_parts(words, length));
         let _ = GlobalUnlock(handle);

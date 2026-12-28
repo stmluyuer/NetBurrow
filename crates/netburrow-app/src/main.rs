@@ -9,6 +9,8 @@ mod tray;
 mod window_state;
 mod startup;
 mod connection_ui;
+#[cfg(any(windows, target_os = "macos"))]
+mod p2p_ui;
 mod layout;
 mod lan_ui;
 mod preferences_ui;
@@ -62,8 +64,19 @@ fn main() {
     } {
         Ok(None) if !smoke_test => return,
         Ok(instance) => instance,
-        Err(error) => {
-            show_error(&netburrow_core::text_format!("无法启动 NetBurrow\n\n{error}", "Could not start NetBurrow\n\n{error}"));
+        Err(_) => {
+            let message = if cfg!(target_os = "macos") {
+                netburrow_core::text!(
+                    "无法启动 NetBurrow：无法访问设置目录或取得实例锁。请退出其他副本，检查设置目录的读写权限后重试。",
+                    "NetBurrow cannot access its settings folder or lock the app instance. Quit other copies, check folder permissions and try again."
+                )
+            } else {
+                netburrow_core::text!(
+                    "无法检查或唤回已有的 NetBurrow 窗口。请先查看系统托盘，退出其他副本后重试。",
+                    "NetBurrow could not check for or restore an existing window. Check the system tray, quit other copies and try again."
+                )
+            };
+            show_error(message);
             return;
         }
     };
@@ -100,7 +113,11 @@ fn main() {
             eprintln!("NetBurrow startup failed: {error}");
             std::process::exit(1);
         }
-        show_error(&netburrow_core::text_format!("无法打开 NetBurrow\n\n{error}", "Could not open NetBurrow\n\n{error}"));
+        // 图形后端和窗口库的错误可能带有安装路径或设备信息，只在专用自检中输出原文。
+        show_error(netburrow_core::text!(
+            "无法打开 NetBurrow 窗口。请确认已完整解压适合本机的安装包，并检查系统图形支持后重试。",
+            "Could not open the NetBurrow window. Fully extract the package for your platform, check graphics support and try again."
+        ));
     }
 }
 
@@ -113,6 +130,8 @@ struct NetBurrowApp {
     active_settings: Option<Settings>,
     preflight: Option<PendingPreflight>,
     preflight_report: Option<(Settings, netburrow_core::PreflightReport)>,
+    #[cfg(any(windows, target_os = "macos"))]
+    p2p: p2p_ui::Rooms,
     startup_enabled: bool,
     update_check: update_check::UpdateCheck,
     update_check_at: Option<Instant>,
@@ -138,6 +157,7 @@ struct NetBurrowApp {
     notifications: notifications::Notifications,
     restore_window_pending: bool,
     stop_requested: Arc<AtomicBool>,
+    stop_in_frame: bool,
     quit_requested: Arc<AtomicBool>,
     smoke_test: Option<Instant>,
 }
@@ -158,7 +178,7 @@ impl NetBurrowApp {
             Ok(settings) => (settings, None, false),
             Err(error) => (
                 Settings::default(),
-                Some(netburrow_core::text_format!("无法读取设置：{error}。请核对并重新保存，联机组不会自动更换。", "Could not read settings: {error}. Review and save them again. Your group will not change automatically."
+                Some(netburrow_core::text_format!("{error} 可在「游戏与网络」手选路径，本次使用，不覆盖原文件。", "{error} Select a game path in Game & network to use for this session. The original file will be kept."
                 )),
                 true,
             ),
@@ -199,6 +219,8 @@ impl NetBurrowApp {
             mac: mac_ui::MacUi::default(),
             instance,
             saved_settings: settings.clone(),
+            #[cfg(any(windows, target_os = "macos"))]
+            p2p: p2p_ui::Rooms::load(&mut settings, smoke_test),
             settings,
             active_settings: None,
             preflight: None,
@@ -228,6 +250,7 @@ impl NetBurrowApp {
             notifications: notifications::Notifications::default(),
             restore_window_pending: !smoke_test,
             stop_requested,
+            stop_in_frame: false,
             quit_requested,
             smoke_test: smoke_test.then(Instant::now),
         };
@@ -284,6 +307,7 @@ impl NetBurrowApp {
         self.begin_preflight(true);
     }
 
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn activate_checked(&mut self) {
         if self.client.is_some() || self.update_check.activity == update_check::Activity::Preparing {
             return;
@@ -323,12 +347,18 @@ impl NetBurrowApp {
     }
 
     fn stop(&mut self) {
+        if self.client.is_some() && self.smoke_test.is_none() {
+            // macOS 可能仍在异步等待通知授权；Windows 也要撤掉上一房的托盘气泡。
+            tray::dismiss_notification();
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        self.p2p.stop();
         self.stop_lan();
         #[cfg(not(target_os = "macos"))]
         self.crash_capture.stop();
         if self.preflight.take().is_some() { self.notice = Some(netburrow_core::text!("检查已取消", "Check canceled").into()); }
         self.active_settings = None;
-        self.notifications.update(Phase::Stopped, false, Instant::now());
+        self.notifications.reset_original();
         if let Some(mut client) = self.client.take() {
             netburrow_core::diagnostics::record(
                 "INFO",
@@ -338,12 +368,17 @@ impl NetBurrowApp {
             client.stop();
             // 停止过程中可能记录了取消或最后一次交接，不再沿用按钮点击前的运行态。
             self.last_snapshot = client.snapshot();
-            self.notice = Some(netburrow_core::text!("已断开。再次连接前，请重开正在运行的游戏。", "Disconnected. Restart any running game before reconnecting.").to_owned());
+            #[cfg(any(windows, target_os = "macos"))]
+            { self.last_snapshot.local_invite = None; }
+            self.notice = Some(if Client::steam_hooked_game_running() {
+                netburrow_core::text!("已断开。再次连接前，请从 Steam 重开已接入的游戏。", "Disconnected. Restart the attached game from Steam before reconnecting.")
+            } else {
+                netburrow_core::text!("已断开。", "Disconnected.")
+            }.into());
         }
     }
 
     fn poll_core(&mut self, context: &egui::Context) {
-        self.poll_preflight();
         let background = context.input(|input| !input.focused || input.viewport().minimized == Some(true));
         self.poll_lan(background);
         if self.lan_selected() {
@@ -352,10 +387,40 @@ impl NetBurrowApp {
         if let Some(client) = &self.client {
             self.last_snapshot = client.snapshot();
         }
-        if let Some(notification) = self.notifications.update(
-            self.current_phase(), self.settings.notifications_enabled && self.smoke_test.is_none(), Instant::now(),
+        // 缩到托盘时可能完全没有 ui 回调，但仍需处理完成事件和断线状态。
+        if background && context.input(|i| i.events.iter().all(|event| !matches!(
+            event, egui::Event::PointerButton { .. } | egui::Event::Key { .. } | egui::Event::Paste(_)
+        ))) {
+            self.finish_original_frame(context);
+        }
+    }
+
+    fn finish_original_frame(&mut self, context: &egui::Context) {
+        // 可见窗口在绘制后提交：同帧取消、改选和停止始终优先。鼠标尚未释放也不换按钮。
+        if self.lan_selected() || self.stop_in_frame
+            || self.stop_requested.load(Ordering::Acquire) || self.quit_requested.load(Ordering::Acquire)
+            || context.input(|i| i.viewport().close_requested() || (i.focused && i.pointer.any_down()))
+        {
+            return;
+        }
+        if self.preflight.is_some() {
+            self.poll_preflight();
+            if self.preflight.is_none() { context.request_repaint(); }
+        }
+        if self.client.is_none() || self.stop_requested.load(Ordering::Acquire)
+            || self.quit_requested.load(Ordering::Acquire)
+        {
+            return;
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if !self.p2p.current(&self.last_snapshot) { return; }
+        #[cfg(any(windows, target_os = "macos"))]
+        self.remember_original_join();
+        if let Some(notification) = self.notifications.update_original(
+            self.current_phase(), &self.last_snapshot, self.settings.notifications_enabled && self.smoke_test.is_none(), Instant::now(),
         ) {
-            if !tray::notify(&notification) {
+            if !self.stop_requested.load(Ordering::Acquire) && !self.quit_requested.load(Ordering::Acquire)
+                && !tray::notify(&notification) {
                 netburrow_core::diagnostics::record("WARN", "notification", "Tray notification could not be submitted; see application status");
             }
         }
@@ -374,6 +439,8 @@ impl NetBurrowApp {
             snapshot.phase = Phase::Stopped;
             snapshot.detail = netburrow_core::text!("未连接；以下可能包含上次记录", "Disconnected. Data below may be from the previous session.").into();
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        { snapshot.local_invite = None; }
         snapshot.pin_diagnostics();
         snapshot
     }
@@ -412,6 +479,20 @@ impl NetBurrowApp {
             self.view.preview_phase.unwrap_or(Phase::Stopped),
             |_| self.last_snapshot.phase,
         )
+    }
+
+    fn local_only(&self) -> bool {
+        #[cfg(any(windows, target_os = "macos"))]
+        { !self.lan_selected() && self.p2p.local }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        { false }
+    }
+
+    fn trusted_online(&self) -> bool {
+        #[cfg(any(windows, target_os = "macos"))]
+        { !self.lan_selected() && !self.p2p.local && self.p2p.trusted() }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        { false }
     }
 
     fn status_label(&self) -> (&'static str, Tone) {
@@ -457,6 +538,7 @@ impl eframe::App for NetBurrowApp {
 
 impl NetBurrowApp {
     fn shutdown_ui(&mut self) {
+        self.stop();
         self.wait_for_lan_stop();
         if self.smoke_test.is_none() {
             if let Some(placement) = window_state::capture() {
@@ -486,7 +568,9 @@ impl NetBurrowApp {
             context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             context.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        if self.stop_requested.swap(false, Ordering::AcqRel) {
+        // 菜单栏/托盘的停止可能与上一帧「取消」按钮的松开同时到达，不能把它当重新开始。
+        self.stop_in_frame = self.stop_requested.swap(false, Ordering::AcqRel);
+        if self.stop_in_frame {
             self.stop();
         }
         if self.quit_requested.load(Ordering::Acquire) {
@@ -497,7 +581,7 @@ impl NetBurrowApp {
         self.poll_mac(context);
         self.poll_diagnostic_bundle();
         self.poll_crash_capture(context);
-        if self.update_check_at.is_some_and(|at| Instant::now() >= at) && !self.update_check.is_busy() {
+        if !self.local_only() && self.update_check_at.is_some_and(|at| Instant::now() >= at) && !self.update_check.is_busy() {
             self.update_check_at = None;
             self.update_check.begin();
         }
@@ -554,8 +638,11 @@ impl NetBurrowApp {
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
         self.main_ui(ui);
         self.lan_prompts_ui(ui.ctx());
+        #[cfg(any(windows, target_os = "macos"))]
+        self.original_prompt(ui.ctx());
         #[cfg(target_os = "macos")]
         self.mac_import_prompt(ui.ctx());
+        self.finish_original_frame(ui.ctx());
     }
 }
 

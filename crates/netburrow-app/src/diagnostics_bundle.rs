@@ -24,14 +24,19 @@ pub(super) fn export(
     let destination = report.parent().unwrap();
     let logs = netburrow_core::diagnostics::directory();
     let crashes = netburrow_core::config_directory().join("crashes");
-    if lan.is_some() && !cfg!(target_os = "macos") {
-        bundle_to(destination, &logs, &report, &crashes)
-    } else {
-        archive_logs(destination, &logs, &report, &crashes, Some((settings, snapshot)))
-    }
-    .map_err(|error| netburrow_core::text_format!("无法打包日志：{error}", "Cannot create log archive: {error}"))
+    // 切到 LAN 扩展后日志仍可能包含上一次原版联机记录，普通日志始终按同一规则脱敏。
+    archive_logs(destination, &logs, &report, &crashes, Some((settings, snapshot)))
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => netburrow_core::text!("无法打包日志，请检查文件访问权限或占用情况。", "Cannot create the log bundle. Check permissions and file locks."),
+            io::ErrorKind::StorageFull => netburrow_core::text!("无法打包日志，请释放磁盘空间后重试。", "Cannot create the log bundle. Free up disk space and retry."),
+            io::ErrorKind::InvalidInput => netburrow_core::text!("检测到链接或异常文件。请核对日志和崩溃记录目录后重试。", "A link or unexpected file was found. Check the log and crash capture folders and retry."),
+            io::ErrorKind::InvalidData => netburrow_core::text!("崩溃记录无效或不完整，请重新采集后打包。", "A crash capture is invalid or incomplete. Capture it again before archiving."),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::NotFound => netburrow_core::text!("打包所需文件缺失或已变化，请在采集结束后重试。", "Files are missing or changed during export. Retry after capture finishes."),
+            _ => netburrow_core::text!("无法打包日志。请检查本机存储，或先单独导出诊断文本。", "Cannot create the log bundle. Check local storage or export the diagnostic text separately."),
+        }.to_owned())
 }
 
+#[cfg(test)]
 fn bundle_to(
     destination: &Path, logs: &Path, report: &Path, crashes: &Path,
 ) -> io::Result<Bundle> {
@@ -74,7 +79,7 @@ fn archive_logs(
             #[cfg(not(target_os = "macos"))] "hook.previous.log",
             "network.log", "network.previous.log",
         ] {
-            let mut file = match open_file(&logs.join(name), false) {
+            let file = match open_file(&logs.join(name), false) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if matches!(name, "client.log" | "injector.log" | "hook.log") { missing_logs.push(name); }
@@ -82,19 +87,7 @@ fn archive_logs(
                 }
                 Err(e) => return Err(e),
             };
-            if let Some((settings, snapshot)) = state {
-                const LIMIT: u64 = 2 * 1024 * 1024;
-                let len = file.metadata()?.len();
-                let start = len.saturating_sub(LIMIT);
-                file.seek(io::SeekFrom::Start(start))?;
-                let mut bytes = Vec::new();
-                file.take(len - start).read_to_end(&mut bytes)?;
-                let text = String::from_utf8_lossy(&bytes);
-                let text = if start == 0 { &text } else { text.split_once('\n').map_or("", |(_, full)| full) };
-                add_text(&mut archive, name, &snapshot.redact_diagnostic_log(text, settings))?;
-            } else {
-                add_file(&mut archive, name, file)?;
-            }
+            add_local_log(&mut archive, name, file, state)?;
         }
         if !missing_logs.is_empty() {
             add_text(
@@ -108,10 +101,12 @@ fn archive_logs(
         #[cfg(not(target_os = "macos"))]
         let (crash_included, crash_note) = {
             let crash_included = !crash.files.is_empty();
-            for (name, file) in crash.files {
-                add_file(&mut archive, &name, file).map_err(|error| {
-                    io::Error::new(error.kind(), netburrow_core::text_format!("无法读取崩溃记录 {name}：{error}", "Cannot read crash record {name}: {error}"))
-                })?;
+            for (name, part) in crash.files {
+                match part {
+                    CapturePart::Evidence(file) => add_file(&mut archive, &name, file)?,
+                    CapturePart::LocalLog(file) => add_local_log(&mut archive, &name, file, state)?,
+                    CapturePart::Summary(text) => add_text(&mut archive, &name, &text)?,
+                }
             }
             add_text(&mut archive, "crash-capture.txt", &crash.note)?;
             (crash_included, Some(crash.note))
@@ -133,6 +128,25 @@ fn archive_logs(
     result
 }
 
+// 正常日志和崩溃前后留存的 NetBurrow 日志必须走同一脱敏路径；缺少上下文不回退到原文。
+fn add_local_log(
+    archive: &mut zip::ZipWriter<File>, name: &str, mut file: File,
+    state: Option<(&netburrow_core::Settings, &netburrow_core::Snapshot)>,
+) -> io::Result<()> {
+    let Some((settings, snapshot)) = state else {
+        return add_text(archive, name, netburrow_core::text!("未提供脱敏上下文，已省略内容。", "No redaction context. Contents omitted."));
+    };
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(LIMIT);
+    file.seek(io::SeekFrom::Start(start))?;
+    let mut bytes = vec![0; (len - start) as usize];
+    file.read_exact(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = if start == 0 { &text } else { text.split_once('\n').map_or("", |(_, full)| full) };
+    add_text(archive, name, &snapshot.redact_diagnostic_log(text, settings))
+}
+
 fn add_file(archive: &mut zip::ZipWriter<File>, name: &str, file: File) -> io::Result<()> {
     let length = file.metadata()?.len();
     let options = zip::write::SimpleFileOptions::default()
@@ -144,7 +158,7 @@ fn add_file(archive: &mut zip::ZipWriter<File>, name: &str, file: File) -> io::R
     if copied != length {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            netburrow_core::text_format!("{name} 在打包期间被截断", "{name} was truncated while archiving"),
+            netburrow_core::text!("文件在打包期间被截断", "A file was truncated while archiving"),
         ));
     }
     Ok(())
@@ -156,9 +170,88 @@ fn add_text(archive: &mut zip::ZipWriter<File>, name: &str, text: &str) -> io::R
 }
 
 #[cfg(not(target_os = "macos"))]
+enum CapturePart {
+    Evidence(File),
+    LocalLog(File),
+    Summary(String),
+}
+
+#[cfg(not(target_os = "macos"))]
 struct CrashFiles {
-    files: Vec<(String, File)>,
+    files: Vec<(String, CapturePart)>,
     note: String,
+}
+
+#[cfg(not(target_os = "macos"))]
+const CAPTURE_LOGS: [&str; 11] = [
+    "client.log", "client.previous.log", "injector.log", "injector.previous.log",
+    "hook.log", "hook.previous.log", "network.log", "network.previous.log",
+    "isaac-Repentance+.log", "isaac-Repentance.log", "isaac-Rebirth.log",
+];
+
+// 旧采集元数据含游戏路径、启动命令和异常原文。只重建已知的诊断字段，
+// 不复制未知字段或把任意嵌套对象当作版本号、文件摘要等文本带入 ZIP。
+#[cfg(not(target_os = "macos"))]
+fn capture_summary(metadata: &serde_json::Value) -> String {
+    use serde_json::{Value, json};
+    let mut public = json!({ "status": "exception_captured" });
+    let hash = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let code = |s: &str| s.strip_prefix("0x").is_some_and(|n| {
+        (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    for key in ["started_at", "finished_at", "process_started_at", "monitoring_at",
+                "game_sha256", "game_version", "procdump_version", "game_exit_code"] {
+        let Some(value) = metadata[key].as_str() else { continue; };
+        let valid = match key {
+            "game_sha256" => hash(value),
+            "game_exit_code" => code(value),
+            "game_version" | "procdump_version" => value.len() <= 48
+                && value.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b',' | b' ')),
+            _ => value.len() <= 40 && value.contains('T')
+                && value.bytes().all(|c| c.is_ascii_digit() || b"TZ:+-.".contains(&c)),
+        };
+        if valid { public[key] = Value::from(value); }
+    }
+    for key in ["pid", "procdump_exit_code"] {
+        if let Some(value) = metadata[key].as_i64() { public[key] = Value::from(value); }
+    }
+    if let Some(files) = metadata["package_files"].as_array() {
+        public["package_files"] = Value::Array(files.iter().filter_map(|file| {
+            let name = file["name"].as_str()?;
+            let digest = file["sha256"].as_str()?;
+            (matches!(name, "NetBurrow.exe" | "netburrow-injector.exe" | "netburrow_hook.dll")
+                && hash(digest)).then(|| json!({"name": name, "sha256": digest}))
+        }).collect());
+    }
+    if let Some(dumps) = metadata["dumps"].as_array() {
+        public["dumps"] = Value::Array(dumps.iter().filter_map(|dump| {
+            let name = dump["file"].as_str()?;
+            if !safe_name(name) || !name.to_ascii_lowercase().ends_with(".dmp") { return None; }
+            Some(json!({
+                "file": name, "bytes": dump["bytes"].as_u64(), "full_memory": dump["full_memory"].as_bool(),
+                "flags": dump["flags"].as_str().filter(|s| code(s)),
+                "exception_code": dump["exception_code"].as_str().filter(|s| code(s)),
+            }))
+        }).collect());
+    }
+    public.to_string()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn warning_summary(file: File) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut entries = std::collections::BTreeSet::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let Some((source, _)) = line.split_once(':') else { continue; };
+        let Some((phase, name)) = source.split_once(" / ") else { continue; };
+        if matches!(phase, "before" | "after") && CAPTURE_LOGS.contains(&name) {
+            entries.insert(format!("{phase} / {name}: copy_failed\n"));
+        }
+    }
+    if entries.is_empty() { return Ok("collection_warning: details_omitted\n".into()); }
+    Ok(entries.into_iter().collect())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -213,26 +306,28 @@ fn select_crash(root: &Path) -> io::Result<CrashFiles> {
         // Reopen the marker under the directory guard; only sealed captures are eligible.
         let marker = open_file(&session.join("capture.complete"), true)?;
         if marker.metadata()?.len() != 0 {
-            return Err(io::Error::other(netburrow_core::text!("崩溃记录完成标记无效", "Invalid crash capture completion marker")));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, netburrow_core::text!("崩溃记录完成标记无效", "Invalid crash capture completion marker")));
         }
-        let mut metadata_file = open_file(&session.join("capture.json"), true)?;
+        let metadata_file = open_file(&session.join("capture.json"), true)?;
         if metadata_file.metadata()?.len() > 1024 * 1024 {
-            return Err(io::Error::other(netburrow_core::text!("崩溃记录元数据过大，打包已取消", "Crash metadata exceeds the size limit. Archive cancelled")));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, netburrow_core::text!("崩溃记录元数据过大，打包已取消", "Crash metadata exceeds the size limit. Archive cancelled")));
         }
         let mut contents = Vec::new();
-        metadata_file.read_to_end(&mut contents)?;
+        metadata_file.take(1024 * 1024 + 1).read_to_end(&mut contents)?;
+        if contents.len() > 1024 * 1024 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         // Windows PowerShell 5.1 writes UTF-8 with a BOM.
         let contents = contents
             .strip_prefix(&[0xef, 0xbb, 0xbf])
             .unwrap_or(&contents);
         let metadata: serde_json::Value = serde_json::from_slice(contents)
-            .map_err(|error| io::Error::other(netburrow_core::text_format!("崩溃记录元数据损坏：{error}", "Damaged crash metadata: {error}")))?;
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, netburrow_core::text!("崩溃记录元数据损坏", "Damaged crash metadata")))?;
         if metadata.get("status").and_then(serde_json::Value::as_str) != Some("exception_captured")
         {
-            return Err(io::Error::other(netburrow_core::text!("崩溃记录未完成，打包已取消", "Crash capture is incomplete. Archive cancelled")));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, netburrow_core::text!("崩溃记录未完成，打包已取消", "Crash capture is incomplete. Archive cancelled")));
         }
-        metadata_file.rewind()?;
-        files.push((format!("crashes/{name}/capture.json"), metadata_file));
+        files.push((format!("crashes/{name}/capture.json"), CapturePart::Summary(capture_summary(&metadata))));
         let mut dumps = 0;
         for entry in fs::read_dir(&session)? {
             let entry = entry?;
@@ -247,18 +342,18 @@ fn select_crash(root: &Path) -> io::Result<CrashFiles> {
                     "procdump.log" | "procdump-error.log" | "collection-warnings.txt"
                 )
             {
-                let file = open_file(&entry.path(), true).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        netburrow_core::text_format!("无法读取崩溃记录 {filename}：{error}", "Cannot read crash record {filename}: {error}"),
-                    )
-                })?;
+                let file = open_file(&entry.path(), true)?;
                 dumps += usize::from(is_dump);
-                files.push((format!("crashes/{name}/{filename}"), file));
+                let part = if filename == "collection-warnings.txt" {
+                    CapturePart::Summary(warning_summary(file)?)
+                } else {
+                    CapturePart::Evidence(file)
+                };
+                files.push((format!("crashes/{name}/{filename}"), part));
             }
         }
         if dumps == 0 {
-            return Err(io::Error::other(
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
                 netburrow_core::text!("崩溃记录缺少转储文件，打包已取消", "Crash dump is missing. Archive cancelled"),
             ));
         }
@@ -269,27 +364,22 @@ fn select_crash(root: &Path) -> io::Result<CrashFiles> {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            for filename in [
-                "client.log",
-                "client.previous.log",
-                "injector.log",
-                "injector.previous.log",
-                "hook.log",
-                "hook.previous.log",
-                "network.log",
-                "network.previous.log",
-                "isaac-Repentance+.log",
-                "isaac-Repentance.log",
-                "isaac-Rebirth.log",
-            ] {
+            for filename in CAPTURE_LOGS {
                 match open_file(&directory.join(filename), true) {
-                    Ok(file) => files.push((format!("crashes/{name}/{phase}/{filename}"), file)),
+                    Ok(file) => {
+                        let part = if filename.starts_with("isaac-") {
+                            CapturePart::Evidence(file)
+                        } else {
+                            CapturePart::LocalLog(file)
+                        };
+                        files.push((format!("crashes/{name}/{phase}/{filename}"), part));
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
             }
         }
-        let mut note = netburrow_core::text_format!("已包含最近的崩溃记录 {name}（完整转储和采集日志）。", "Included latest crash capture {name} (full dump and capture logs).");
+        let mut note = netburrow_core::text!("已包含最近的崩溃记录（完整转储和采集日志）。", "Included the latest crash capture (full dump and capture logs).").to_owned();
         if total > 1 {
             note.push_str(&netburrow_core::text_format!("另有 {} 份历史现场未加入，以控制文件大小。", "Omitted {} older captures to limit archive size.",
                 total - 1
@@ -332,9 +422,7 @@ fn is_link(metadata: &Metadata) -> bool {
 fn open_file(path: &Path, sealed: bool) -> io::Result<File> {
     let metadata = fs::symlink_metadata(path)?;
     if is_link(&metadata) || !metadata.is_file() {
-        return Err(io::Error::other(netburrow_core::text_format!("拒绝读取链接或非普通文件：{}", "Cannot read a link or non-regular file: {}",
-            path.display()
-        )));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, netburrow_core::text!("拒绝读取链接或非普通文件", "Cannot read a link or non-regular file")));
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -351,7 +439,7 @@ fn open_file(path: &Path, sealed: bool) -> io::Result<File> {
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     if is_link(&metadata) || !metadata.is_file() {
-        return Err(io::Error::other(netburrow_core::text!("拒绝读取链接或非普通文件", "Cannot read a link or non-regular file")));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, netburrow_core::text!("拒绝读取链接或非普通文件", "Cannot read a link or non-regular file")));
     }
     Ok(file)
 }
@@ -360,9 +448,7 @@ fn open_file(path: &Path, sealed: bool) -> io::Result<File> {
 fn open_directory(path: &Path) -> io::Result<File> {
     let metadata = fs::symlink_metadata(path)?;
     if is_link(&metadata) || !metadata.is_dir() {
-        return Err(io::Error::other(netburrow_core::text_format!("拒绝读取链接或非目录：{}", "Cannot read a link or non-directory: {}",
-            path.display()
-        )));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, netburrow_core::text!("拒绝读取链接或非目录", "Cannot read a link or non-directory")));
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -377,15 +463,10 @@ fn open_directory(path: &Path) -> io::Result<File> {
             .custom_flags(0x0220_0000)
             .share_mode(3);
     }
-    let directory = options.open(path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            netburrow_core::text_format!("无法检查采集目录 {}：{error}", "Cannot inspect capture folder {}: {error}", path.display()),
-        )
-    })?;
+    let directory = options.open(path)?;
     let metadata = directory.metadata()?;
     if is_link(&metadata) || !metadata.is_dir() {
-        return Err(io::Error::other(netburrow_core::text!("拒绝读取链接或非目录", "Cannot read a link or non-directory")));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, netburrow_core::text!("拒绝读取链接或非目录", "Cannot read a link or non-directory")));
     }
     Ok(directory)
 }

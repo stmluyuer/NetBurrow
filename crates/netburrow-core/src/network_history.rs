@@ -18,7 +18,7 @@ impl Monitor {
             let mut previous = start;
             let mut interfaces = String::new();
             let mut last_interfaces = start;
-            client_log::network_history(&["start interval_ms=1000; adapters describe local links only, not Internet or Steam reachability; peer probes use existing 5s TCP probes; sub-second outages may be missed; game counters are latest Hook reports, not packet timestamps".into()]);
+            client_log::network_history(&["start interval_ms=1000; adapters describe local links only, not Internet or Steam reachability; legacy probes use TCP, modern pair RTT uses same-path return; sub-second outages may be missed; game counters are latest Hook reports, not packet timestamps".into()]);
             loop {
                 // 中断前的即时点与周期点共用一个取数边界，避免重复结算或覆盖更新的现场。
                 let (snapshot, now, sampled_at) = {
@@ -31,7 +31,9 @@ impl Monitor {
                 let trends = Arc::new(crate::SessionTrends::next(&snapshot, now));
                 {
                     let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
-                    if Arc::ptr_eq(&current.incidents, &snapshot.incidents) {
+                    if Arc::ptr_eq(&current.incidents, &snapshot.incidents)
+                        && current.batch == snapshot.batch && current.policy_revision == snapshot.policy_revision
+                    {
                         current.trends = trends;
                     }
                 }
@@ -86,8 +88,13 @@ fn sample(s: &Snapshot, now: Instant, elapsed: Duration, interval: Duration) -> 
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
+    let totals = if s.local_only || s.trusted {
+        format!("game_queued_out={} ipc_written_in={}", s.sent, s.received)
+    } else {
+        format!("sent={} received={}", s.sent, s.received)
+    };
     let mut lines = vec![format!(
-        "sample unix_ms={unix_ms} elapsed_ms={} interval_ms={} phase={:?} relay_recovering={} relay_recoveries={} relay_pong_age_ms={:?} relay_rtt_ms={:?} disconnects={} heartbeat_timeouts={} ipc_slow={} ipc_recoveries={} sent={} received={}",
+        "sample unix_ms={unix_ms} elapsed_ms={} interval_ms={} phase={:?} relay_recovering={} relay_recoveries={} relay_pong_age_ms={:?} relay_rtt_ms={:?} disconnects={} heartbeat_timeouts={} ipc_slow={} ipc_recoveries={} {totals}",
         elapsed.as_millis(),
         interval.as_millis(),
         s.phase,
@@ -98,9 +105,7 @@ fn sample(s: &Snapshot, now: Instant, elapsed: Duration, interval: Duration) -> 
         s.disconnects,
         s.heartbeat_timeouts,
         s.ipc_slow,
-        s.ipc_recoveries,
-        s.sent,
-        s.received
+        s.ipc_recoveries
     )];
     for p in s.peers.iter().filter(|p| !p.is_self).take(32) {
         let path = s
@@ -116,13 +121,25 @@ fn sample(s: &Snapshot, now: Instant, elapsed: Duration, interval: Duration) -> 
         let mut line = format!(
             "peer member={} bound={} status_age_ms={:?}",
             p.client_id,
-            p.ready,
+            p.game_epoch != 0,
             age(p.status_updated)
         );
+        if let Some(route) = s.routes.iter().find(|r| r.client_id == p.client_id) {
+            line.push_str(&format!(" candidate={:?} ready={} direct_allowed={}",
+                route.kind, route.ready, route.allowed));
+        }
         if let Some(d) = path {
             line.push_str(&format!(" probe_supported={} probes={} replies={} timeouts={} timed_out={} rtt_ms={:?} success_age_ms={:?} assigned={} received={}",
                 d.supported, d.probe_sent, d.probe_received, d.probe_timeouts, d.probe_timed_out, d.rtt_ms, d.success_age_ms,
                 d.flows.iter().map(|f| f.assigned).sum::<u64>(), d.flows.iter().map(|f| f.received).sum::<u64>()));
+        }
+        if let Some(pair) = s.pairs.iter().find(|entry| entry.member == p.client_id) {
+            line.push_str(&format!(" pair_age_ms={:?} selected={:?} rx={:?} tx_age_ms={:?} rx_age_ms={:?} pending={} pending_bytes={} switches={} restored_ms={:?} next_ack_ms={:?} failed={}",
+                age(Some(pair.sampled)), pair.outbound, pair.inbound, age(pair.last_tx), age(pair.last_rx),
+                pair.pending, pair.pending_bytes, pair.switches, pair.restored_ms, pair.first_ack_ms, pair.failed));
+            line.push_str(&format!(" direct_enqueued_B={} direct_completed_B={} relay_enqueued_B={} relay_completed_B={} probe_B={} control_B={} retry_payload_B={}",
+                pair.submitted_direct.bytes, pair.written_direct.bytes, pair.submitted_relay.bytes, pair.written_relay.bytes,
+                pair.probe.bytes, pair.control.bytes, pair.retransmitted.bytes));
         }
         if let Some(h) = health {
             line.push_str(&format!(" game_send_calls={} rejected={} hook_received={} consumed={} queued={} dropped={} failed={}",

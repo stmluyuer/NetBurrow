@@ -86,7 +86,7 @@ pub fn install(
     std::thread::Builder::new()
         .name("netburrow-tray".to_owned())
         .spawn(run)
-        .map_err(|error| netburrow_core::text_format!("无法启动托盘：{error}", "Could not start system tray: {error}"))?;
+        .map_err(|_| netburrow_core::text!("请保持主窗口打开，稍后重启应用。", "Keep the main window open and restart the app later."))?;
     Ok(())
 }
 

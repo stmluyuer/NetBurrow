@@ -39,6 +39,9 @@ pub struct Outbox {
     queue: Mutex<OutgoingQueue>,
 }
 impl Outbox {
+    pub fn discard_lossy(&self) {
+        self.retain(|p| p.send_type >= 2);
+    }
     pub fn pop(&self) -> Option<Packet> {
         let mut queue = self.queue.lock().expect("poisoned Outbox");
         queue.pop()
@@ -57,6 +60,7 @@ impl Outbox {
 struct OutgoingQueue {
     packets: VecDeque<Packet>,
     bytes: usize,
+    last_peer: Option<(u64, u64)>,
 }
 impl OutgoingQueue {
     fn push(&mut self, item: Packet) {
@@ -67,7 +71,13 @@ impl OutgoingQueue {
         self.bytes = self.packets.iter().map(|p| p.payload.len()).sum();
     }
     fn pop(&mut self) -> Option<Packet> {
-        let packet = self.packets.pop_front()?;
+        // 只改变不同目标之间的顺序。大包的目标卡住时，其他目标也有出队机会。
+        let index = netburrow_protocol::local::fair_index(
+            self.packets.iter().enumerate().map(|(i, p)| (i, (p.to, p.target_epoch))),
+            self.last_peer,
+        )?;
+        let packet = self.packets.remove(index)?;
+        self.last_peer = Some((packet.to, packet.target_epoch));
         self.bytes -= packet.payload.len();
         Some(packet)
     }
@@ -234,11 +244,9 @@ impl Bridge {
             self.send_rejections.unavailable += 1;
             return Some(false);
         }
-        if channel < 0
-            || send_type > 3
-            || bytes.len() > MAX_PAYLOAD
-            || (send_type <= 1 && bytes.len() > 1200)
-        {
+        // 旧中继的 UDP 封装上限不是 IPC 的载荷上限。较长的实时包按对应路线分片
+        // 或交给中继流，仍然不进入可靠重放窗口。
+        if channel < 0 || send_type > 3 || bytes.len() > MAX_PAYLOAD {
             self.send_rejections.invalid += 1;
             return Some(false);
         }

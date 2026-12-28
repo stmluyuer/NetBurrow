@@ -31,11 +31,11 @@ BUNDLE_ID = "com.stmluyuer.NetBurrow"
 WINDOWS_FILES = ("netburrow-bridge.exe", "netburrow-injector.exe", "netburrow_hook.dll")
 PRIVACY = {
     "en": {
-        "NSLocalNetworkUsageDescription": "Connect to the Relay you select and forward local game traffic when you host.",
+        "NSLocalNetworkUsageDescription": "Join local rooms on your selected adapter, connect directly to permitted peers, and forward game traffic.",
         "NSRemovableVolumesUsageDescription": "Find your Steam game in the library on your external drive.",
     },
     "zh-Hans": {
-        "NSLocalNetworkUsageDescription": "连接你选择的服务器，并在你做房主时转发本机游戏数据。",
+        "NSLocalNetworkUsageDescription": "通过你选择的网卡加入本地房间，与获准的成员直连，或在你做房主时转发游戏数据。",
         "NSRemovableVolumesUsageDescription": "在外置硬盘的 Steam 游戏库中查找你已安装的游戏。",
     },
 }

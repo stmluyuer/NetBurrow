@@ -246,6 +246,12 @@ impl NetBurrowApp {
         let settings = &self.lan.settings;
         let server = settings.server.clone().filter(|_| !settings.group.trim().is_empty())
             .ok_or_else(|| tr!("请先导入房主授权", "Import host access first").to_owned())?;
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(hint) = netburrow_core::p2p_settings::profile_code(&settings.display_name)
+            .or_else(|| netburrow_core::p2p_settings::profile_code(&server.address))
+        {
+            return Err(hint.into());
+        }
         LanStartRequest::new_direct(server, &settings.group, &settings.display_name, settings.preferred_port)
     }
 
@@ -349,6 +355,11 @@ impl NetBurrowApp {
             if self.try_lan_invite(&text) {
                 return;
             }
+            #[cfg(any(windows, target_os = "macos"))]
+            if let Some(hint) = wrong_host_invite(&text) {
+                self.lan.prompt = Some(LanPrompt::Invite { input: String::new(), error: Some(hint.into()) });
+                return;
+            }
         }
         self.lan.prompt = Some(LanPrompt::Invite { input: String::new(), error: None });
     }
@@ -434,9 +445,19 @@ pub(super) fn pasted_invite(ui: &egui::Ui, response: &egui::Response) -> Option<
         return None;
     }
     ui.input(|input| input.events.iter().find_map(|event| match event {
-        egui::Event::Paste(text) if text.trim().starts_with("nbl1:") => Some(text.clone()),
+        egui::Event::Paste(text) if text.trim().starts_with("nbl1:")
+            || (cfg!(any(windows, target_os = "macos")) && (text.trim().starts_with("nbp") || text.trim().starts_with("nbt"))) => Some(text.clone()),
         _ => None,
     }))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn wrong_host_invite(text: &str) -> Option<&'static str> {
+    if text.trim().starts_with("nbl1:") { return None; }
+    if text.trim().starts_with("NB1-") {
+        return Some(tr!("这是单独的组码。原版请选择「在线组队」；LAN 房主请向管理员索取 nbl1: 授权邀请。", "This is a standalone group code. Choose Online for Original, or get an nbl1: host invitation from the LAN administrator."));
+    }
+    netburrow_core::p2p_settings::misplaced(text)
 }
 
 fn lan_button(ui: &mut egui::Ui, kind: widgets::Kind, label: &str) -> egui::Response {
@@ -477,6 +498,11 @@ impl NetBurrowApp {
                     if let Some(error) = &error { ui.colored_label(Tone::Danger.fg(), error); }
                     let (apply, cancel) = prompt_buttons(ui, tr!("导入", "Import"));
                     if apply {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if let Some(hint) = wrong_host_invite(&input) {
+                            self.lan.prompt = Some(LanPrompt::Invite { input: String::new(), error: Some(hint.into()) });
+                            return;
+                        }
                         match LanInvite::decode(&input) {
                             Ok(invite) => self.offer_lan_import(LanImport { server: invite.server, group: Some(invite.group) }),
                             Err(message) => self.lan.prompt = Some(LanPrompt::Invite { input, error: Some(message) }),
@@ -513,7 +539,12 @@ impl NetBurrowApp {
                                 self.set_lan_group(input.trim().to_owned());
                                 return;
                             }
-                            Err(_) => error = Some(tr!("授权码无效，请核对管理员提供的完整授权码", "Invalid access code. Check the full code from your administrator.").into()),
+                            Err(_) => {
+                                let hint = tr!("授权码无效，请核对管理员提供的完整授权码", "Invalid access code. Check the full code from your administrator.");
+                                #[cfg(any(windows, target_os = "macos"))]
+                                let hint = netburrow_core::p2p_settings::misplaced(&input).unwrap_or(hint);
+                                error = Some(hint.into());
+                            }
                         }
                     }
                     if !cancel {

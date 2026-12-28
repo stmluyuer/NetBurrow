@@ -38,10 +38,12 @@ impl NetBurrowApp {
         incident_panel(ui, &incident);
         ui.collapsing(tr!("本机收发与排队 · 最近一分钟", "Local traffic and queues · Last minute"), |ui| {
             for line in &incident.live { ui.label(line); }
-            note(ui, tr!(
+            if snapshot.local_only || snapshot.trusted {
+                note(ui, tr!("交给系统传输栈不等于数据已经离开网卡，也不等于对端接纳。接纳回执只确认对端入队，不能证明游戏已读。", "A write to the OS transport stack does not prove a packet left the adapter or reached a peer. Acknowledgements confirm queue admission, not game reads."));
+            } else { note(ui, tr!(
                 "本机写出不代表对方收到。服务器收进、出口改走 TCP 和对端观察：未提供。",
                 "A local write does not prove delivery. Relay ingress, TCP fallback at the Relay and peer observations: not provided."
-            ));
+            )); }
         });
         ui.add_space(8.0);
         if !brief.members.is_empty() {
@@ -57,16 +59,19 @@ impl NetBurrowApp {
                     }
                     ui.push_id((member.id, peer.game_epoch), |ui| {
                         peer_row(ui, member, peer, points);
+                        route_line(ui, snapshot, peer, true);
                     });
                 }
                 if brief.omitted > 0 {
                     ui.small(trf!("摘要另省略 {} 位成员", "{} additional peers omitted", brief.omitted));
                 }
                 ui.add_space(6.0);
-                note(ui, tr!(
+                if snapshot.trusted || snapshot.local_only {
+                    note(ui, tr!("只展示本机相关的路径；不代表其他成员之间互通。路径往返到队友工具再原路返回，不能视为单向延迟。", "Only paths involving this device are shown, not connectivity between other members. Round trips reach the peer tool and return on the same path. They are not one-way latency."));
+                } else { note(ui, tr!(
                     "入队不代表好友已收到，来包也不代表游戏已读取。TCP 探测约每 5 秒一次，经服务器往返好友客户端。不能用超时或缺号计算 UDP 丢包率。",
                     "Queued does not mean delivered; incoming does not mean read. TCP probes travel via the Relay about every 5s. Timeouts and gaps do not measure UDP loss."
-                ));
+                )); }
             });
         }
         if !points.is_empty() {
@@ -74,21 +79,120 @@ impl NetBurrowApp {
                 if points.iter().any(|p| p.relay_ms.is_some()) {
                     plot(ui, points, Trace::Relay);
                     ui.add_space(8.0);
-                } else {
+                } else if !snapshot.local_only {
                     note(ui, tr!("还没有可绘制的服务器延迟。", "No Relay readings to plot yet."));
                 }
                 if points.iter().any(|p| p.sent_per_sec.is_some()) {
+                    if snapshot.local_only || snapshot.trusted {
+                        note(ui, tr!("发：逻辑包入队。收：写入本机游戏通信。两者均不代表对端游戏已读。",
+                            "Out: queued logical packets. In: written to local game IPC. Neither proves a peer game read."));
+                    }
                     plot(ui, points, Trace::Traffic);
                 } else {
                     note(ui, tr!("游戏接入后，需要两次连续采样才能显示收发速度。", "Traffic rates require two consecutive samples after game attachment."));
                 }
                 note(ui, tr!(
-                    "时间相对末次采样。悬停查看读数，空白表示无样本。重连和换局后重新记录。",
-                    "Times are relative to the last sample. Hover for readings. Gaps mean no data. New sessions and reconnects start fresh."
+                    "时间相对末次采样。悬停查看读数，空白表示无样本。更换游戏绑定后重新记录。",
+                    "Times are relative to the last sample. Hover for readings. Gaps mean no data. A new game binding starts fresh."
                 ));
             });
         }
         crossplay_help(ui);
+    }
+}
+
+pub(super) fn route_line(ui: &mut egui::Ui, s: &Snapshot, peer: &PeerInfo, detailed: bool) {
+    use netburrow_core::{RouteKind, pairs::Path};
+    if !s.trusted && !s.local_only { return; }
+    let Some(route) = s.routes.iter().find(|r| r.client_id == peer.client_id) else {
+        note(ui, tr!("正在确认这位成员的路径。", "Confirming this member's path."));
+        return;
+    };
+    let pair = s.pairs.iter().find(|p| p.member == peer.client_id);
+    let direct = s.direct_available(route);
+    let current = pair.filter(|p| p.sampled.elapsed() <= Duration::from_secs(3));
+    let heading = if direct && !current.is_some_and(|p| p.outbound == Some(Path::Direct)
+        && p.last_tx.is_some_and(|at| at.elapsed() < Duration::from_secs(10))) {
+        trf!("候选：{}", "Candidate: {}", route.kind.label())
+    } else { route.kind.label().to_string() };
+    let interrupted = s.relay_recovering && !direct;
+    let warning = interrupted || route.kind == RouteKind::Missing || current.is_some_and(|p| p.failed);
+    let text = if interrupted && !current.is_some_and(|p| p.failed) {
+        if route.kind == RouteKind::Compatible {
+            tr!("兼容中继中断 · 旧段未加密", "Compatible relay interrupted · legacy leg unencrypted").into()
+        } else {
+            tr!("中继恢复中 · 此成员暂不可达", "Relay recovering · This peer is unreachable").into()
+        }
+    } else if let Some(pair) = current {
+        format!("{heading} · {}", pair.summary())
+    } else if pair.is_some() {
+        trf!("上次记录：{heading} · 当前状态未知", "Last reading: {heading} · current state unknown")
+    } else {
+        heading
+    };
+    ui.add(egui::Label::new(RichText::new(text).size(13.0)
+        .color(if warning { Tone::Warn.fg() } else { pal().text })).wrap());
+    note(ui, &route.note);
+    if !detailed { return; }
+    let Some(pair) = current else { return; };
+    let age = |t: Instant| t.elapsed().as_secs_f32();
+    for (index, (path, value)) in [
+        (Path::Relay, pair.relay_rtt_ms), (Path::Direct, pair.direct_rtt_ms)
+    ].into_iter().enumerate() {
+        if (path == Path::Relay && s.relay_recovering) || (path == Path::Direct && !direct) { continue; }
+        if let Some((ms, stamp)) = value.zip(pair.evidence[index].3)
+            && stamp.elapsed() <= Duration::from_secs(10)
+        {
+            note(ui, &trf!("{}往返中位数 {ms} ms · 最近回应 {:.1} 秒前", "{} median RTT {ms} ms · last response {:.1}s ago", path.label(), age(stamp)));
+        }
+    }
+    if let Some((from, at)) = pair.previous.zip(pair.changed) {
+        let why = pair.switch_reason.unwrap_or(pair.reason).label();
+        let to = pair.outbound.map(Path::label).unwrap_or(tr!("暂停", "Paused"));
+        note(ui, &trf!("{:.1} 秒前 · {} → {to} · {why} · 累计 {} 次切换", "{:.1}s ago · {} → {to} · {why} · {} switches", age(at), from.label(), pair.switches));
+    }
+    if let Some(ms) = pair.restored_ms {
+        note(ui, &trf!("通路中断至重新开放 {ms} ms", "Time without an available path: {ms} ms"));
+    }
+    if let Some(ms) = pair.first_ack_ms {
+        note(ui, &trf!("切换或恢复至首次新确认 {ms} ms", "Switch or restoration to first new acknowledgement: {ms} ms"));
+    }
+    if let Some(stamp) = pair.last_progress {
+        note(ui, &trf!("最近接纳或确认：{:.1} 秒前", "Last acceptance or acknowledgement: {:.1}s ago", age(stamp)));
+    }
+    if let Some(ms) = pair.oldest_ms.filter(|_| !pair.failed) {
+        note(ui, &trf!("最长待确认 {ms} ms · 共 {} 字节", "Oldest unacknowledged: {ms} ms · {} bytes total", pair.pending_bytes));
+    }
+    note(ui, &trf!("逻辑包发/收 {} / {} · 重发载荷 {} B · 恢复 {} 包",
+        "Logical out/in {} / {} · Retried payload {} B · Recovered {} packets",
+        pair.logical_sent.packets, pair.logical_received.packets, pair.retransmitted.bytes, pair.recovered.packets));
+    for (path, submitted, written) in [
+        (Path::Relay, pair.submitted_relay, pair.written_relay),
+        (Path::Direct, pair.submitted_direct, pair.written_direct),
+    ] {
+        if path == Path::Relay && s.local_only { continue; }
+        let channel = match path {
+            Path::Direct => tr!("直连 SCTP", "Direct SCTP"),
+            Path::Relay => tr!("中继 TLS", "Relay TLS"),
+        };
+        note(ui, &trf!("{channel} 应用帧 · 排队 {} 帧 / {} B · 写入通道 {} 帧 / {} B",
+            "{channel} application frames · Queued {} / {} B · Written to channel {} / {} B",
+            submitted.packets, submitted.bytes, written.packets, written.bytes));
+    }
+    note(ui, &trf!("通道写入含探测 {} B、控制 {} B 及逐对帧头，不含外层封装。交给 SCTP 不等于已写入 UDP，也不代表对端已收到。",
+        "Channel writes include probes ({} B), control ({} B) and pair headers, not outer framing. SCTP acceptance proves neither a UDP write nor delivery.",
+        pair.probe.bytes, pair.control.bytes));
+    let points = s.trend_points(Instant::now());
+    if points.iter().any(|sample| sample.member(peer).is_some_and(|m| m.pair_rtt.iter().any(Option::is_some))) {
+        egui::CollapsingHeader::new(tr!("分路往返 · 最近一分钟", "Per-path RTT · Last minute"))
+            .id_salt("pair-plot").show(ui, |ui| {
+                for index in 0..2 {
+                    if points.iter().any(|p| p.member(peer).and_then(|m| m.pair_rtt[index]).is_some()) {
+                        plot(ui, points, Trace::Pair(peer, index));
+                    }
+                }
+                note(ui, tr!("每点为该路径近 10 秒的同路探测中位数。换网或重建后另起曲线，不用空白处估算丢包率。", "Each point is the median same-path probe RTT over the last 10s. New paths start new curves. Gaps do not measure loss."));
+            });
     }
 }
 
@@ -184,6 +288,7 @@ enum Trace<'a> {
     Relay,
     Traffic,
     Peer(&'a PeerInfo),
+    Pair(&'a PeerInfo, usize),
 }
 
 impl Trace<'_> {
@@ -192,6 +297,7 @@ impl Trace<'_> {
             Self::Relay => Some((p.relay_ms? as f32, 0.0)),
             Self::Traffic => Some((p.sent_per_sec?, p.received_per_sec?)),
             Self::Peer(peer) => Some((p.member(peer)?.probe_ms? as f32, 0.0)),
+            Self::Pair(peer, index) => Some((p.member(peer)?.pair_rtt[index]? as f32, 0.0)),
         }
     }
 
@@ -216,6 +322,8 @@ fn plot(ui: &mut egui::Ui, points: &[TrendPoint], trace: Trace<'_>) {
     let title = match trace {
         Trace::Relay => tr!("本机到服务器", "Local to Relay"),
         Trace::Peer(_) => tr!("成员 TCP 往返", "Peer TCP round trip"),
+        Trace::Pair(_, 0) => tr!("经中继到队友", "Via relay to peer"),
+        Trace::Pair(_, _) => tr!("直连到队友", "Direct to peer"),
         Trace::Traffic => tr!("游戏收发", "Game packets"),
     };
     ui.horizontal_wrapped(|ui| {
@@ -267,7 +375,7 @@ fn plot(ui: &mut egui::Ui, points: &[TrendPoint], trace: Trace<'_>) {
     let main = Tone::Accent.fg();
     let other = Tone::Info.fg();
     let bar = (area.width() / span * 0.55).clamp(1.5, 6.0);
-    let mut previous: Option<(Instant, Pos2)> = None;
+    let mut previous: Option<(Instant, Pos2, Option<u64>)> = None;
     for sample in points {
         let at = x(sample);
         let Some((a, b)) = trace.values(sample) else {
@@ -293,7 +401,13 @@ fn plot(ui: &mut egui::Ui, points: &[TrendPoint], trace: Trace<'_>) {
                 painter.circle_filled(point, 1.5, pal().muted);
             }
         } else {
-            if let Some((when, mut before)) = previous
+            let generation = match trace {
+                Trace::Relay => Some(sample.relay_recoveries),
+                Trace::Pair(peer, i) => sample.member(peer).and_then(|m| m.pair_generation[i]),
+                _ => None,
+            };
+            if let Some((when, mut before, previous_generation)) = previous
+                && previous_generation == generation
                 && sample.at.duration_since(when) < Duration::from_secs(2)
             {
                 let stroke = Stroke::new(1.8, main);
@@ -305,7 +419,7 @@ fn plot(ui: &mut egui::Ui, points: &[TrendPoint], trace: Trace<'_>) {
                 painter.line_segment([before, point], stroke);
             }
             painter.circle_filled(point, 1.8, main);
-            previous = Some((sample.at, point));
+            previous = Some((sample.at, point, generation));
         }
     }
     if let Some(mouse) = response.hover_pos().filter(|p| area.contains(*p)) {

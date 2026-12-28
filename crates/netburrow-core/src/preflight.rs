@@ -107,13 +107,89 @@ pub fn preflight(settings: &Settings) -> PreflightReport {
     report
 }
 
-fn local_checks(settings: &Settings, directory: Option<&Path>) -> PreflightReport {
+#[cfg(any(windows, target_os = "macos"))]
+pub fn preflight_request(request: &crate::StartRequest, cancel: &crate::Cancellation) -> PreflightReport {
+    use crate::{Room, text as tr};
     let mut report = PreflightReport::default();
-    match settings.validate() {
+    if cancel.is_cancelled() { return report; }
+    let local = matches!(&request.room, Room::Local { .. });
+    let directory = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
+    #[cfg(target_os = "macos")]
+    let directory = directory.as_deref().map(crate::mac_bridge::directory);
+    report = check_environment(&request.settings, directory.as_deref(), local);
+    if cancel.is_cancelled() { return PreflightReport::default(); }
+    if !report.can_start() { return report; }
+    let validate = || -> Result<(), String> {
+        match &request.room {
+            Room::Local { interface, invite } => {
+                if !crate::local_eligible(interface) {
+                    return Err(tr!("请选择物理局域网或 VPN 的私网地址，不能使用公网地址。", "Choose a private address on a physical LAN or VPN, not a public address.").into());
+                }
+                if let Some(invite) = invite {
+                    invite.validate()?;
+                    if interface.ip.is_ipv4() != invite.endpoint.is_ipv4() {
+                        return Err(tr!("请选择与邀请同为 IPv4 或同为 IPv6 的网卡地址。", "Select an adapter address in the same IP family as the invitation.").into());
+                    }
+                    if !interface.permits_local(invite.endpoint) {
+                        return Err(tr!("邀请入口不在所选局域网范围内，请核对双方网卡与路由。",
+                            "The invitation is outside this local network. Check both adapters and routes.").into());
+                    }
+                }
+                if !crate::interfaces()?.contains(interface) {
+                    return Err(tr!("所选网卡已变化，请刷新并重新选择。", "The selected adapter changed. Refresh and select it again.").into());
+                }
+            }
+            Room::Trusted { server, .. } => {
+                server.validate()?;
+                if server.address != request.settings.server {
+                    return Err(tr!("可信入口已变化，请重新检查。", "Trusted entry changed. Run the check again.").into());
+                }
+            }
+            Room::Legacy => {}
+        }
+        Ok(())
+    };
+    if let Err(error) = validate() {
+        report.add(tr!("房间入口", "Room entry"), CheckLevel::Failed, error);
+        return report;
+    }
+    // 仅局域网连检查阶段都不能创建 Relay 临时成员。真正的监听、互证在正式启动时完成。
+    if local {
+        report.add(tr!("本地网卡", "Local adapter"), CheckLevel::Passed,
+            tr!("已找到所选网卡。未探测公网，尚未创建或加入本地房间。", "Selected adapter found. No public probe. A local room has not been created or joined yet."));
+    } else if !cancel.is_cancelled() {
+        let result = crate::client::probe_request(request, cancel);
+        if cancel.is_cancelled() { return PreflightReport::default(); }
+        match result {
+            Ok(()) => {
+                let detail = if matches!(&request.room, Room::Trusted { .. }) {
+                    tr!("已核对服务身份、能力和组授权。正式连接时会再次确认。", "Server identity, capabilities and group access checked. Access will be confirmed again when joining.")
+                } else {
+                    tr!("旧入口已通过 TCP 入组检查。UDP 偏好仅在正式连接时使用。", "Legacy TCP join check passed. UDP preference applies after connecting.")
+                };
+                report.add(tr!("服务器", "Server"), CheckLevel::Passed, detail);
+            }
+            Err(error) => report.add(tr!("服务器", "Server"), CheckLevel::Failed, error),
+        }
+    }
+    report
+}
+
+fn local_checks(settings: &Settings, directory: Option<&Path>) -> PreflightReport {
+    check_environment(settings, directory, false)
+}
+
+fn check_environment(settings: &Settings, directory: Option<&Path>, local: bool) -> PreflightReport {
+    let mut report = PreflightReport::default();
+    match if local { settings.validate_local() } else { settings.validate() } {
         Ok(()) => report.add(
             crate::text!("连接与游戏", "Connection and game"),
             CheckLevel::Passed,
-            crate::text!("地址与组码格式有效，游戏为 32 位程序。", "Address and group code are valid. Game executable is 32-bit."),
+            if local {
+                crate::text!("显示名有效，游戏为 32 位程序。", "Display name is valid. Game executable is 32-bit.")
+            } else {
+                crate::text!("地址与组码格式有效，游戏为 32 位程序。", "Address and group code are valid. Game executable is 32-bit.")
+            },
         ),
         Err(error) => report.add(crate::text!("连接与游戏", "Connection and game"), CheckLevel::Failed, error),
     }

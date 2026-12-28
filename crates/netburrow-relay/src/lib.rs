@@ -2,21 +2,28 @@
 //! are connected; no group credential, payload, or remote endpoint is logged.
 
 mod allowed_groups;
+mod coordination;
 mod diagnostics;
 mod forwarding;
 mod handover;
 mod lan;
 mod lan_identity;
+#[path = "../../netburrow-protocol/transport/steam_io.rs"]
+mod steam_io;
+mod steam_tls;
 
 pub use allowed_groups::AllowedGroups;
 pub use lan::{Config as LanConfig, PublicConfig as LanPublicConfig};
 pub use lan_identity::init_lan_identity;
+pub use steam_tls::{SteamTlsConfig, init_steam_identity};
 
 const GROUP_NOT_ALLOWED: &str = "group is not allowed";
 
 use diagnostics::{Sample, Stats, increment};
 use forwarding::{Direction, Flow, Kind, Member, Outlet, Trace, Waiting};
 use handover::Handover;
+use coordination::{Access, Transients, SecureWriter};
+use netburrow_protocol::online::{self, Frame as Online};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -144,7 +151,7 @@ pub async fn spawn(config: Config) -> io::Result<RelayHandle> {
     let (tcp, udp, address) = bind_sockets(&config).await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
-        run(tcp, udp, config, async move {
+        run(tcp, udp, config, None, async move {
             let _ = shutdown_rx.await;
         })
         .await
@@ -163,7 +170,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let (tcp, udp, _) = bind_sockets(&config).await?;
-    run(tcp, udp, config, shutdown).await
+    run(tcp, udp, config, None, shutdown).await
 }
 
 /// 所有已配置的监听都成功绑定后才启动，并共享同一个停机信号。
@@ -171,12 +178,33 @@ pub async fn serve_with_lan<F>(config: Config, lan: LanConfig, shutdown: F) -> i
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_configured(config, Some(lan), None, shutdown).await
+}
+
+/// 两个原版入口必须落在同一个 State；任一已配置入口不能启动则整体失败。
+pub async fn serve_configured<F>(
+    config: Config,
+    lan: Option<LanConfig>,
+    tls: Option<SteamTlsConfig>,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let tls = match tls {
+        Some(tls) => Some(tls.listen(&config, lan.as_ref()).await?),
+        None => None,
+    };
+    let Some(lan) = lan else {
+        let (tcp, udp, _) = bind_sockets(&config).await?;
+        return run(tcp, udp, config, tls, shutdown).await;
+    };
     config.check_lan_groups(&lan)?;
     let (tcp, udp, _) = bind_sockets(&config).await?;
     let endpoint = lan.bind()?;
     let public_socket = lan.bind_public().await?;
     let (stopping, _) = watch::channel(false);
-    let steam = run(tcp, udp, config, wait_for_stop(stopping.subscribe()));
+    let steam = run(tcp, udp, config, tls, wait_for_stop(stopping.subscribe()));
     let lan = lan::run(endpoint, public_socket, lan, wait_for_stop(stopping.subscribe()));
     tokio::pin!(steam, lan);
 
@@ -213,13 +241,20 @@ async fn run<F>(
     tcp: TcpListener,
     udp: Arc<UdpSocket>,
     config: Config,
+    tls: Option<steam_tls::Listener>,
     shutdown: F,
 ) -> io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let mut initial_state = State::new(config.total_outgoing_bytes);
+    // 同进程的旧入口也要隔离成员重入与进程重启，不能只在启用 TLS 时换代。
+    initial_state.next_client_id = netburrow_protocol::random_epoch()? >> 1;
+    initial_state.revision = netburrow_protocol::random_epoch()? >> 1;
     initial_state.group_queue_limit = config.total_outgoing_bytes / config.allowed_groups.len();
+    if let Some(tls) = &tls {
+        initial_state.enable_secure(&config, tls.direct)?;
+    }
     let state = Arc::new(Mutex::new(initial_state));
     let handshakes = Arc::new(Semaphore::new(config.max_clients.min(MAX_PENDING_HANDSHAKES)));
     let stats = state.lock().await.stats.clone();
@@ -227,8 +262,10 @@ where
     let port = tcp.local_addr()?.port();
     let max_clients = config.max_clients;
     let groups = config.allowed_groups.len();
+    let secure = tls.is_some();
+    let coordination = tls.as_ref().is_some_and(|t| t.direct);
     stats.event("INFO", "started", move || {
-        format!("port={port} max_clients={max_clients} allowed_groups={groups} protocol=NBP1 member_status=true")
+        format!("port={port} max_clients={max_clients} allowed_groups={groups} protocol=NBP1 member_status=true steam_tls={secure} direct_signaling={coordination}")
     });
     let (stopping, _) = watch::channel(false);
     let mut udp_task = tokio::spawn(udp_loop(udp, state.clone(), stopping.subscribe()));
@@ -264,14 +301,14 @@ where
                 stats.event("ERROR", "udp_loop_stopped", move || format!("task_failed={failed}"));
                 break Err(io::Error::other("UDP receive loop stopped"));
             }
-            accepted = tcp.accept() => match accepted {
-                Ok((stream, address)) => {
+            accepted = accept(&tcp, tls.as_ref()) => match accepted {
+                Ok((stream, address, acceptor)) => {
                     increment(&stats.accepted);
                     if clients.len() >= config.max_clients.saturating_mul(2) {
                         increment(&stats.capacity_rejected);
                         drop(stream);
                     } else if let Ok(permit) = handshakes.clone().try_acquire_owned() {
-                        clients.spawn(client_loop(stream, address, state.clone(), config.clone(), stopping.subscribe(), permit));
+                        clients.spawn(client_loop(stream, address, acceptor, state.clone(), config.clone(), stopping.subscribe(), permit));
                     } else {
                         increment(&stats.capacity_rejected);
                         drop(stream);
@@ -308,9 +345,27 @@ where
     result
 }
 
+async fn accept(
+    tcp: &TcpListener,
+    tls: Option<&steam_tls::Listener>,
+) -> io::Result<(TcpStream, SocketAddr, Option<tokio_rustls::TlsAcceptor>)> {
+    if let Some(tls) = tls {
+        tokio::select! {
+            a = tls.socket.accept() => a.map(|(s, a)| (s, a, Some(tls.acceptor.clone()))),
+            b = tcp.accept() => b.map(|(s, a)| (s, a, None)),
+        }
+    } else {
+        tcp.accept().await.map(|(s, a)| (s, a, None))
+    }
+}
+
+trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
+
 async fn client_loop(
-    mut stream: TcpStream,
+    stream: TcpStream,
     remote: SocketAddr,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
     state: Arc<Mutex<State>>,
     config: Config,
     mut stopping: watch::Receiver<bool>,
@@ -323,8 +378,25 @@ async fn client_loop(
         stats.event("ERROR", "tcp_nodelay_failed", move || format!("kind={kind:?}"));
         return;
     }
+    let secure = acceptor.is_some();
+    let deadline = tokio::time::Instant::now() + config.handshake_timeout;
+    let mut stream: Box<dyn Socket> = if let Some(acceptor) = acceptor {
+        let wire = steam_io::Wire::handshake(stream);
+        match tokio::time::timeout_at(deadline, acceptor.accept(wire)).await {
+            Ok(Ok(tls)) if tls.get_ref().1.alpn_protocol() == Some(online::ALPN) => {
+                Box::new(steam_io::Stream::authenticated(tls))
+            }
+            _ => {
+                increment(&stats.handshake_rejected);
+                return;
+            }
+        }
+    } else {
+        Box::new(stream)
+    };
+    let limit = if secure { MAX_HANDSHAKE_BODY + 2 } else { MAX_HANDSHAKE_BODY };
     let first = tokio::select! {
-        result = tokio::time::timeout(config.handshake_timeout, read_tcp_message_limited(&mut stream, MAX_HANDSHAKE_BODY)) => result,
+        result = tokio::time::timeout_at(deadline, read_tcp_message_limited(&mut stream, limit)) => result,
         _ = stopping.changed() => return,
     };
     let Ok(Ok(first)) = first else {
@@ -334,6 +406,17 @@ async fn client_loop(
         )).await;
         return;
     };
+    if let Message::Online(Online::Check(group)) = &first {
+        // 预检不分配成员、凭据或信令权限。
+        if !secure { return; }
+        let response = if config.allowed_groups.contains(group) {
+            Message::Online(Online::Verified { direct: state.lock().await.direct })
+        } else {
+            Message::Error(GROUP_NOT_ALLOWED.into())
+        };
+        let _ = tokio::time::timeout_at(deadline, write_tcp_message(&mut stream, &response)).await;
+        return;
+    }
     if let Message::Join { group } = &first {
         if !config.allowed_groups.contains(group) {
             increment(&stats.handshake_rejected);
@@ -351,7 +434,12 @@ async fn client_loop(
         let mut locked = state.lock().await;
         match first {
             Message::Resume { client_id, key, received } => {
-                let result = locked.resume(client_id, key, received, Instant::now());
+                let result = if locked.clients.get(&client_id).is_some_and(|c| c.access.is_some() != secure) {
+                    // 明文会话和 TLS 会话双向隔离，禁止借交接挑战接管另一入口的身份。
+                    Err(invalid("invalid resume session"))
+                } else {
+                    locked.resume(client_id, key, received, Instant::now())
+                };
                 if matches!(&result, Err(error) if error.kind() == ErrorKind::WouldBlock) {
                     let client = locked.clients.get_mut(&client_id).unwrap();
                     match client.handover.begin(client.generation) {
@@ -368,25 +456,32 @@ async fn client_loop(
                     // 后续成员变化也已顺序入队；反复丢失 Resumed 不应挤满同一份刷新。
                     let client = &locked.clients[&id];
                     let generation = client.generation;
-                    if client.pending_members.load(Ordering::Acquire) == 0
+                    if !secure && client.pending_members.load(Ordering::Acquire) == 0
                         && locked.enqueue(id, Message::Members(members)).is_err()
                     {
                         locked.disconnect(id);
                         return Err(invalid("resume membership unavailable"));
                     }
                     locked.notices(notices);
+                    locked.notify_secure(id);
                     Ok((id, generation))
                 })
             }
             Message::Join { group } => {
-                let (sender, receiver) = mpsc::channel(config.outgoing_messages);
+                let slots = if secure {
+                    config.outgoing_messages - config.outgoing_messages / 5
+                } else { config.outgoing_messages };
+                let (sender, receiver) = mpsc::channel(slots);
                 let (closing, _) = watch::channel(false);
-                locked.add(
+                locked.join(
                     group, remote.ip(), sender, closing, config.outgoing_bytes, config.max_clients,
+                    secure,
                 ).map(|(client_id, token, members, notices)| {
                     locked.clients.get_mut(&client_id).unwrap().receiver = Some(Arc::new(Mutex::new(receiver)));
-                    let _ = locked.enqueue(client_id, Message::Welcome { client_id, udp_token: token });
-                    let _ = locked.enqueue(client_id, Message::Members(members));
+                    if !secure {
+                        let _ = locked.enqueue(client_id, Message::Welcome { client_id, udp_token: token });
+                        let _ = locked.enqueue(client_id, Message::Members(members));
+                    }
                     locked.notices(notices);
                     (client_id, 0)
                 })
@@ -401,8 +496,10 @@ async fn client_loop(
         Err(error) => {
             let reason = if resumed && error.kind() == ErrorKind::WouldBlock {
                 increment(&stats.resume_pending);
-                if let Some((client_id, received, proof)) = challenge {
-                    proof.exchange(&mut stream, &state, client_id, received).await;
+                if let Some((client_id, received, proof)) = challenge
+                    && !proof.exchange(&mut stream, &state, client_id, received).await
+                {
+                    return;
                 }
                 "session resume pending"
             } else if resumed {
@@ -440,7 +537,7 @@ async fn client_loop(
 }
 
 async fn attached(
-    mut stream: TcpStream,
+    mut stream: Box<dyn Socket>,
     client_id: u64,
     generation: u64,
     resumed: bool,
@@ -448,7 +545,7 @@ async fn attached(
     stats: Arc<Stats>,
     mut stopping: watch::Receiver<bool>,
 ) -> bool {
-    let (receiver, window, enabled, failed, mut closed, observe) = {
+    let (receiver, window, enabled, failed, mut closed, observe, secure) = {
         let locked = state.lock().await;
         let Some(client) = locked.clients.get(&client_id) else { return true };
         (
@@ -458,6 +555,12 @@ async fn attached(
             client.resume_failed.clone(),
             client.closing.subscribe(),
             client.handover.observe(),
+            client.access.as_ref().map(|access| (
+                SecureWriter::new(state.clone(), client_id, generation, access),
+                client.resume_key.expect("TLS session has a key"),
+                locked.direct,
+                locked.roster(client_id),
+            )),
         )
     };
     if failed.load(Ordering::Acquire) || *closed.borrow() { return true; }
@@ -477,10 +580,27 @@ async fn attached(
         stats.event("INFO", "joined", move || format!("client={client_id}"));
     }
 
-    let (mut reader, writer) = stream.into_split();
-    let write = resumable_writer_loop(
+    let secure_writer = if let Some((writer, key, direct, roster)) = secure {
+        let handshake = async {
+            if !resumed {
+                write_tcp_message(&mut stream, &Message::Online(Online::Accepted {
+                    own: client_id, key, direct,
+                })).await?;
+            }
+            write_tcp_message(&mut stream, &Message::Online(Online::Current(roster))).await
+        };
+        if !matches!(tokio::time::timeout(CLIENT_WRITE_TIMEOUT, handshake).await, Ok(Ok(()))) {
+            increment(&stats.io_failed);
+            return !resumed;
+        }
+        Some(writer)
+    } else { None };
+    let is_secure = secure_writer.is_some();
+    let wake = secure_writer.as_ref().map(SecureWriter::notifier);
+    let (mut reader, writer) = tokio::io::split(stream);
+    let write = writer_loop(
         writer, receiver, stopping.clone(), closed.clone(), stats.clone(),
-        window.clone(), enabled.clone(), failed.clone(),
+        window.clone(), enabled.clone(), failed.clone(), secure_writer, generation,
     );
     tokio::pin!(write, observe);
     let mut allow_handover = true;
@@ -533,6 +653,7 @@ async fn attached(
                 if window.lock().unwrap_or_else(|p| p.into_inner()).acknowledge(*n).is_err() {
                     return true;
                 }
+                if let Some(wake) = &wake { wake(); }
                 continue;
             }
             Message::SessionFrame { sequence: n, body } => {
@@ -567,7 +688,17 @@ async fn attached(
             }
             _ => {}
         }
+        if is_secure && sequence.is_none() && replayable(&message) && !matches!(message, Message::Leave) {
+            return true;
+        }
         match message {
+            Message::Data(ref packet) if is_secure && sequence.is_some() && *packet == online::retired_record() => {
+                // 原序号对应的兼容关系已失效，此项不是一条新游戏消息。
+            }
+            Message::Online(frame) => {
+                if !is_secure { return true; }
+                state.lock().await.coordinate(client_id, frame);
+            }
             Message::Data(packet) => {
                 let origin = Origin::Tcp { sequenced: sequence.is_some() };
                 match execute_route(client_id, Route::Incoming { packet, origin }, state, None).await {
@@ -622,6 +753,10 @@ async fn handle_tcp_message(client_id: u64, message: Message, state: &Arc<Mutex<
         }
         Message::Ping(value) => {
             let _ = locked.enqueue(client_id, Message::Pong(value));
+            if locked.clients.get(&client_id).is_some_and(|c| c.access.is_some()) {
+                // TLS 入口在首次握手已经确定能力与恢复身份，不再解释旧 Ping 扩展。
+                return false;
+            }
             match value {
                 FAST_RESUME_ENABLE => {
                     if let Some(client) = locked.clients.get_mut(&client_id) {
@@ -657,8 +792,8 @@ async fn handle_tcp_message(client_id: u64, message: Message, state: &Arc<Mutex<
                 _ => {}
             }
         }
-        Message::PeerProbe(probe) => {
-            if let Some(target) = locked.probe_target(client_id, &probe, Instant::now()) {
+        Message::PeerProbe(mut probe) => {
+            if let Some(target) = locked.probe_target(client_id, &mut probe, Instant::now()) {
                 let _ = locked.enqueue(target, Message::PeerProbe(probe));
             }
         }
@@ -754,6 +889,11 @@ async fn execute_route(
                 Route::Tcp { target, .. } | Route::Udp { target, .. } => Some(*target),
                 _ => None,
             };
+            if target.is_some() {
+                // 旧端仅在本机 IpcReady 已确认后才会上行游戏数据。身份、代次、UDP
+                // 端点均已校验；在同一把成员锁下先给所有接收方排入屏障，再排这份首包。
+                locked.confirm_legacy_receiver(client_id);
+            }
             let flow = locked.direction(client_id, target);
             if let Some(flow) = &flow {
                 flow.received(kind, payload, via_udp, wire);
@@ -839,7 +979,7 @@ impl State {
         let unreliable = matches!(packet.send_type, 0 | 1);
         let framed = !unreliable && self.clients.get(&target).is_some_and(Client::framing);
         let bytes = tcp_data_len(packet) + if framed { SESSION_FRAME_OVERHEAD } else { 0 };
-        let Err(error) = self.enqueue_tracked(target, message, flow.clone()) else {
+        let Err(error) = self.enqueue_tracked(target, message, flow.clone(), Some(source)) else {
             return Delivery::Accepted;
         };
         if let Some(flow) = &flow {
@@ -887,7 +1027,9 @@ impl State {
             "target connection closed"
         };
         self.send_error(source, reason);
-        if sequenced { Delivery::Retry } else { Delivery::Accepted }
+        // 该目标已被移除，来源重连也不能继续旧关系。保留其它关系并顺序推进
+        // 逐跳水位；Error 和成员移除表明结果未知，不等于对端工具已接纳。
+        Delivery::Accepted
     }
 
     fn send_error(&self, client_id: u64, text: &'static str) {
@@ -908,7 +1050,12 @@ async fn detach(client_id: u64, generation: u64, state: &Arc<Mutex<State>>) {
     }
     if client.recovery_enabled.load(Ordering::Acquire) && !client.resume_failed.load(Ordering::Acquire) {
         client.detached_until = Some(Instant::now() + netburrow_protocol::RECOVERY_TIMEOUT);
+        client.connection = Arc::new(());
         client.udp_address = None;
+        if let Some(access) = &mut client.access {
+            access.lost();
+        }
+        locked.notify_secure(client_id);
         locked.stats.event("WARN", "session_detached", move || {
             format!("client={client_id} generation={generation} recovery_seconds={}", netburrow_protocol::RECOVERY_TIMEOUT.as_secs())
         });
@@ -918,13 +1065,31 @@ async fn detach(client_id: u64, generation: u64, state: &Arc<Mutex<State>>) {
 }
 
 async fn write_outbound(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    writer: &mut (impl AsyncWrite + Unpin),
     message: &Message,
     mut writing: Option<forwarding::Writing>,
     stats: &Stats,
     failed: &AtomicBool,
+    relation: Option<&Relation>,
 ) -> bool {
-    let result = tokio::time::timeout(CLIENT_WRITE_TIMEOUT, write_tcp_message(writer, message)).await;
+    let sending = async {
+        use std::{pin::Pin, task::Poll};
+        let bytes = encode(message)?;
+        let mut offset = 0;
+        std::future::poll_fn(|cx| loop {
+            if relation.is_some_and(|r| !r.live(offset > 0)) {
+                return Poll::Ready(Err(io::Error::from(ErrorKind::Interrupted)));
+            }
+            let socket = Pin::new(&mut *writer);
+            if offset == bytes.len() {
+                return socket.poll_flush(cx);
+            }
+            let n = std::task::ready!(socket.poll_write(cx, &bytes[offset..]))?;
+            if n == 0 { return Poll::Ready(Err(io::Error::from(ErrorKind::WriteZero))); }
+            offset += n;
+        }).await
+    };
+    let result = tokio::time::timeout(CLIENT_WRITE_TIMEOUT, sending).await;
     let kind = match result {
         Ok(Ok(())) => {
             if let Some(writing) = &mut writing {
@@ -943,8 +1108,22 @@ async fn write_outbound(
     false
 }
 
+#[cfg(test)]
 async fn resumable_writer_loop(
-    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    receiver: Arc<Mutex<mpsc::Receiver<Queued>>>,
+    stopping: watch::Receiver<bool>,
+    closed: watch::Receiver<bool>,
+    stats: Arc<Stats>,
+    window: SharedWindow,
+    enabled: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+) {
+    writer_loop(writer, receiver, stopping, closed, stats, window, enabled, failed, None, 0).await
+}
+
+async fn writer_loop(
+    mut writer: impl AsyncWrite + Unpin,
     receiver: Arc<Mutex<mpsc::Receiver<Queued>>>,
     mut stopping: watch::Receiver<bool>,
     mut closed: watch::Receiver<bool>,
@@ -952,27 +1131,82 @@ async fn resumable_writer_loop(
     window: SharedWindow,
     enabled: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    mut secure: Option<SecureWriter>,
+    generation: u64,
 ) {
     if failed.load(Ordering::Acquire) || *closed.borrow() { return; }
     let replay = window.lock().unwrap_or_else(|p| p.into_inner()).replay();
-    for (sequence, body, trace) in replay {
+    for (sequence, mut body, mut trace, mut relation) in replay {
         if failed.load(Ordering::Acquire) || *closed.borrow() { return; }
         if sequence <= window.lock().unwrap_or_else(|p| p.into_inner()).snapshot().acknowledged_through {
             continue;
         }
+        if relation.as_ref().is_some_and(|r| !r.live(false)) {
+            // 已占号不可抽掉。保留原逐跳序号，但不把失效游戏的载荷交给旧映射，
+            // 更不能替换为当前成员的地址。空身份记录不属于游戏写出统计。
+            let Ok(empty) = encode(&Message::Data(online::retired_record())) else {
+                failed.store(true, Ordering::Release);
+                return;
+            };
+            body = empty;
+            trace = None;
+            relation = None;
+        }
         let writing = trace.map(|trace| trace.writing(body.len() + SESSION_FRAME_OVERHEAD, true));
         let message = Message::SessionFrame { sequence, body };
-        if !write_outbound(&mut writer, &message, writing, &stats, &failed).await { return; }
+        if !write_outbound(&mut writer, &message, writing, &stats, &failed, relation.as_ref()).await { return; }
         window.lock().unwrap_or_else(|p| p.into_inner()).mark_written(sequence);
     }
+    let mut prefer_secure = false;
     loop {
         let next = async { receiver.lock().await.recv().await };
-        let item = tokio::select! {
-            item = next => item,
+        let transient = async {
+            match &mut secure {
+                Some(secure) => secure.next().await,
+                None => std::future::pending().await,
+            }
+        };
+        // 两个出口都忙时交替。身份屏障待确认期间 secure.next 自己停在门前。
+        let pick = async {
+            if prefer_secure {
+                tokio::select! {
+                    biased;
+                    item = transient => Err(item),
+                    item = next => Ok(item),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    item = next => Ok(item),
+                    item = transient => Err(item),
+                }
+            }
+        };
+        let selected = tokio::select! {
+            biased;
             _ = stopping.changed() => return,
             _ = closed.changed() => return,
+            item = pick => item,
         };
-        let Some(Queued { message, charge, waiting }) = item else { return };
+        prefer_secure = selected.is_ok();
+        let item = match selected {
+            Ok(item) => item,
+            Err(item) => {
+                let Some(item) = item else { return };
+                if failed.load(Ordering::Acquire) || *closed.borrow() { return; }
+                match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, item.write(&mut writer)).await {
+                    Ok(Ok(true)) => increment(&stats.pair_written),
+                    Ok(Ok(false)) => increment(&stats.pair_rejected),
+                    _ => { increment(&stats.io_failed); return; }
+                }
+                continue;
+            }
+        };
+        let Some(Queued { message, charge, waiting, connection }) = item else { return };
+        // 兼容可靠数据和身份屏障不能抽号；实时包、旧探测和非持久控制不跨接续。
+        if connection.is_some_and(|issued| issued != generation) { continue; }
+        let relation = charge.relation.clone();
+        if relation.as_ref().is_some_and(|r| !r.live(false)) { continue; }
         if failed.load(Ordering::Acquire) || *closed.borrow() { return; }
         let offer = matches!(message, Message::RecoveryOffer(_));
         let game_data = matches!(message, Message::Data(_));
@@ -999,7 +1233,7 @@ async fn resumable_writer_loop(
             (message, Some(charge))
         };
         let writing = waiting.map(Waiting::begin);
-        if !write_outbound(&mut writer, &outbound, writing, &stats, &failed).await { return; }
+        if !write_outbound(&mut writer, &outbound, writing, &stats, &failed, relation.as_ref()).await { return; }
         drop(immediate_charge);
         if let Message::SessionFrame { sequence, .. } = outbound {
             window.lock().unwrap_or_else(|p| p.into_inner()).mark_written(sequence);
@@ -1031,11 +1265,15 @@ async fn write_tcp_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     message: &Message,
 ) -> io::Result<()> {
-    writer.write_all(&encode(message)?).await
+    writer.write_all(&encode(message)?).await?;
+    writer.flush().await
 }
 
 struct State {
     next_client_id: u64,
+    revision: u64,
+    transients: Option<Transients>,
+    direct: bool,
     clients: HashMap<u64, Client>,
     queued_total: Arc<AtomicUsize>,
     total_queue_limit: usize,
@@ -1078,7 +1316,7 @@ struct ReplayWindow {
 
 struct Retained {
     sequence: u64,
-    _charge: Charge,
+    charge: Charge,
     trace: Option<Trace>,
 }
 
@@ -1090,7 +1328,7 @@ impl ReplayWindow {
 
     fn retain_charged(&mut self, body: Vec<u8>, charge: Charge, trace: Option<Trace>) -> io::Result<u64> {
         let sequence = self.frames.retain(body)?;
-        self.retained.push_back(Retained { sequence, _charge: charge, trace });
+        self.retained.push_back(Retained { sequence, charge, trace });
         Ok(sequence)
     }
 
@@ -1102,11 +1340,13 @@ impl ReplayWindow {
         Ok(())
     }
 
-    fn replay(&self) -> Vec<(u64, Vec<u8>, Option<Trace>)> {
+    fn replay(&self) -> Vec<(u64, Vec<u8>, Option<Trace>, Option<Relation>)> {
         self.frames.pending().into_iter().enumerate()
             .map(|(index, (sequence, body))| {
-                let trace = self.retained.get(index).and_then(|entry| entry.trace.clone());
-                (sequence, body, trace)
+                let retained = self.retained.get(index);
+                let trace = retained.and_then(|entry| entry.trace.clone());
+                let relation = retained.and_then(|entry| entry.charge.relation.clone());
+                (sequence, body, trace, relation)
             })
             .collect()
     }
@@ -1122,6 +1362,11 @@ impl std::ops::DerefMut for ReplayWindow {
 }
 
 struct Client {
+    access: Option<Access>,
+    projection: u64,
+    identity: Arc<()>,
+    connection: Arc<()>,
+    legacy_ready: bool,
     receiver: Option<Arc<Mutex<mpsc::Receiver<Queued>>>>,
     window: SharedWindow,
     recovery_enabled: Arc<AtomicBool>,
@@ -1171,6 +1416,8 @@ struct ReportedStatus {
 
 struct Submission {
     message: Message,
+    connection: Option<u64>,
+    relation: Option<Relation>,
     framed: bool,
     members: Option<Arc<AtomicUsize>>,
     trace: Option<Trace>,
@@ -1178,12 +1425,13 @@ struct Submission {
 
 impl From<Message> for Submission {
     fn from(message: Message) -> Self {
-        Self { message, framed: false, members: None, trace: None }
+        Self { message, connection: None, relation: None, framed: false, members: None, trace: None }
     }
 }
 
 struct Queued {
     message: Message,
+    connection: Option<u64>,
     charge: Charge,
     waiting: Option<Waiting>,
 }
@@ -1191,10 +1439,28 @@ struct Queued {
 // 同一份额度从未发队列转交给重放窗口；确认、拒绝、关闭只能释放一次。
 struct Charge {
     bytes: usize,
+    relation: Option<Relation>,
     members: Option<Arc<AtomicUsize>>,
     budget: Arc<AtomicUsize>,
     total_budget: Arc<AtomicUsize>,
     group_budget: Arc<AtomicUsize>,
+}
+
+// 接续只替换连接，不替换本次绑定。Weak 不得让已移除的游戏关系继续存活。
+#[derive(Clone)]
+struct Relation {
+    sender: std::sync::Weak<()>,
+    receiver: std::sync::Weak<()>,
+    realtime: Option<(std::sync::Weak<()>, Instant)>,
+}
+
+impl Relation {
+    fn live(&self, started: bool) -> bool {
+        self.sender.strong_count() != 0 && self.receiver.strong_count() != 0
+            && self.realtime.as_ref().is_none_or(|(link, until)| {
+                link.strong_count() != 0 && (started || Instant::now() < *until)
+            })
+    }
 }
 
 impl Drop for Charge {
@@ -1217,8 +1483,22 @@ enum Priority {
 }
 
 impl Priority {
+    fn for_lane(lane: netburrow_protocol::delivery::Lane) -> Self {
+        use netburrow_protocol::delivery::Lane;
+        match lane {
+            Lane::Reliable => Self::Reliable,
+            Lane::Realtime => Self::Unreliable,
+            Lane::Control => Self::Control,
+        }
+    }
+
     fn of(message: &Message) -> Self {
         match message {
+            // 只有成员屏障可以走这个 FIFO。其它 Online 帧必须经过独立、可撤销的额度。
+            Message::Online(Online::Data(bytes)) => netburrow_protocol::delivery::Frame::decode(bytes)
+                .map_or(Self::Telemetry, |frame| Self::for_lane(frame.lane())),
+            Message::Online(Online::Roster(_) | Online::Ready { .. } | Online::Signal { .. } | Online::Permit { .. }) => Self::Control,
+            Message::Online(_) => Self::Telemetry,
             Message::PeerProbe(_) | Message::Statuses(_) | Message::DiagnosticsPeers(_) => Self::Telemetry,
             Message::Data(packet) if matches!(packet.send_type, 0 | 1) => Self::Unreliable,
             Message::Data(_) => Self::Reliable,
@@ -1235,6 +1515,17 @@ impl Priority {
             Self::Control => 0,
         };
         maximum - reserved.min(maximum.saturating_sub(1))
+    }
+
+    fn byte_ceiling(self, maximum: usize) -> usize {
+        let cap = self.ceiling(maximum);
+        if matches!(self, Self::Telemetry | Self::Unreliable) && maximum >= netburrow_protocol::MAX_FRAME {
+            // 百分比预留在小组预算或混合端 80% 额度下不足一个兼容大包。
+            // 先减去可靠流量都不可用的控制区，再保留一份完整的逐跳封装。
+            cap.min(Self::Reliable.ceiling(maximum).saturating_sub(netburrow_protocol::MAX_FRAME))
+        } else {
+            cap
+        }
     }
 }
 
@@ -1281,6 +1572,9 @@ impl State {
     fn new(total_queue_limit: usize) -> Self {
         Self {
             next_client_id: 0,
+            revision: 0,
+            transients: None,
+            direct: false,
             clients: HashMap::new(),
             queued_total: Arc::new(AtomicUsize::new(0)),
             total_queue_limit,
@@ -1302,7 +1596,8 @@ impl State {
                 .values()
                 .filter(|client| client.udp_address.is_some())
                 .count(),
-            self.queued_total.load(Ordering::Relaxed),
+            self.queued_total.load(Ordering::Relaxed)
+                + self.transients.as_ref().map_or(0, Transients::used),
             interval,
         );
         let outlets = self.clients.iter().map(|(id, client)| {
@@ -1336,6 +1631,7 @@ impl State {
         Some(flow)
     }
 
+    #[cfg(test)]
     fn add(
         &mut self,
         group: Group,
@@ -1345,7 +1641,22 @@ impl State {
         max_queued_bytes: usize,
         max_clients: usize,
     ) -> io::Result<(u64, Token, Vec<Peer>, Vec<Notice>)> {
-        if self.clients.len() >= max_clients {
+        self.join(group, ip, output, closing, max_queued_bytes, max_clients, false)
+    }
+
+    fn join(
+        &mut self,
+        group: Group,
+        ip: IpAddr,
+        output: mpsc::Sender<Queued>,
+        closing: watch::Sender<bool>,
+        max_queued_bytes: usize,
+        max_clients: usize,
+        secure: bool,
+    ) -> io::Result<(u64, Token, Vec<Peer>, Vec<Notice>)> {
+        if self.clients.len() >= max_clients
+            || (self.transients.is_some() && self.clients.values().filter(|c| c.group == group).count() >= 1024)
+        {
             return Err(invalid("relay is full"));
         }
         self.next_client_id = self
@@ -1354,20 +1665,35 @@ impl State {
             .ok_or_else(|| invalid("client id exhausted"))?;
         let client_id = self.next_client_id;
         let token = random_token()?;
+        let resume_key = secure.then(random_token).transpose()?;
+        let mut handover = Handover::default();
+        if secure {
+            handover.offered();
+            handover.enable();
+        }
+        let max_queued_bytes = if secure {
+            max_queued_bytes - self.transients.as_ref().map_or(0, |t| t.client_limit)
+        } else { max_queued_bytes };
+        let projection = self.advance();
         let queued_bytes=Arc::new(AtomicUsize::new(0));
         // Keep the group counter after removal: old writers/replay can still own reservations.
         let group_queued_bytes = self.group_budgets.entry(group).or_default().clone();
         self.clients.insert(
             client_id,
             Client {
+                projection,
+                identity: Arc::new(()),
+                connection: Arc::new(()),
+                access: secure.then(Access::default),
+                legacy_ready: false,
                 receiver: None,
                 window: SharedWindow::default(),
-                recovery_enabled: Default::default(),
+                recovery_enabled: Arc::new(AtomicBool::new(secure)),
                 resume_failed: Default::default(),
-                resume_key: None,
+                resume_key,
                 detached_until: None,
                 generation: 0,
-                handover: Handover::default(),
+                handover,
                 binding: 0,
                 pending_members: Arc::default(),
                 outlet: Arc::new(Outlet::new()),
@@ -1390,7 +1716,7 @@ impl State {
                 reported_status: None,
             },
         );
-        let members = self.members(group);
+        let members = self.members_for(group, client_id);
         let notices = self.notices_for_group(group, Some(client_id));
         Ok((client_id, token, members, notices))
     }
@@ -1436,7 +1762,7 @@ impl State {
         client.handover.attached();
         let token = client.token;
         let group = client.group;
-        Ok((id, token, self.members(group), self.diagnostic_notices(group)))
+        Ok((id, token, self.members_for(group, id), self.diagnostic_notices(group)))
     }
 
     fn bind(
@@ -1462,15 +1788,17 @@ impl State {
         {
             return Err("steam_id is already bound in this group");
         }
-        let client = self
-            .clients
-            .get_mut(&client_id)
-            .ok_or("connection is not active")?;
-        let game_changed = client.steam_id != steam_id || client.epoch != epoch;
+        let game_changed = self.clients[&client_id].steam_id != steam_id || self.clients[&client_id].epoch != epoch;
+        // 重复 Bind 也要回一份可见快照，使调用者结束等待，但不能替换仍有效的投影。
+        let projection = self.advance();
+        let client = self.clients.get_mut(&client_id).ok_or("connection is not active")?;
         client.steam_id = steam_id;
         client.epoch = epoch;
         client.udp_address = None;
         if game_changed {
+            client.projection = projection;
+            client.identity = Arc::new(());
+            client.legacy_ready = false;
             client.binding = client.binding.saturating_add(1);
             client.last_status_at = None;
             client.reported_status = None;
@@ -1486,6 +1814,10 @@ impl State {
         mut status: MemberStatus,
         now: Instant,
     ) -> Result<Vec<Notice>, &'static str> {
+        if status.phase == 3 {
+            // 允许周期上报合并，但不可因节流错过同一绑定的首次可接收证明。
+            self.confirm_legacy_receiver(client_id);
+        }
         let client = self
             .clients
             .get_mut(&client_id)
@@ -1519,7 +1851,7 @@ impl State {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return false;
         };
-        if client.token != token || client.ip != address.ip()
+        if client.access.is_some() || client.token != token || client.ip != address.ip()
             || client.detached_until.is_some() || client.generation != 0
             || client.resume_failed.load(Ordering::Acquire)
         {
@@ -1529,7 +1861,7 @@ impl State {
         true
     }
 
-    fn route_tcp(&self, client_id: u64, packet: Packet) -> Route {
+    fn route_tcp(&self, client_id: u64, mut packet: Packet) -> Route {
         let Some(source) = self.clients.get(&client_id) else {
             return Route::Rejected("connection is not active");
         };
@@ -1537,6 +1869,7 @@ impl State {
             Ok(id) => id,
             Err(route) => return route,
         };
+        Self::translate(source, &self.clients[&target_id], &mut packet);
         Route::Tcp {
             target: target_id,
             message: Message::Data(packet),
@@ -1548,12 +1881,12 @@ impl State {
         client_id: u64,
         token: Token,
         address: SocketAddr,
-        packet: Packet,
+        mut packet: Packet,
     ) -> Route {
         let Some(source) = self.clients.get(&client_id) else {
             return Route::Rejected("connection is not active");
         };
-        if source.token != token || source.udp_address != Some(address) {
+        if source.access.is_some() || source.token != token || source.udp_address != Some(address) {
             return Route::Rejected("UDP endpoint is not bound");
         }
         let target_id = match self.valid_target(source, &packet) {
@@ -1561,7 +1894,9 @@ impl State {
             Err(route) => return route,
         };
         let target = &self.clients[&target_id];
-        match target.udp_address {
+        Self::translate(source, target, &mut packet);
+        // 旧 UDP 在名单落地前可能超车。首包及身份变化阶段与 Members 共用同一 FIFO。
+        match target.udp_address.filter(|_| source.legacy_ready && target.pending_members.load(Ordering::Acquire) == 0) {
             Some(destination) => Route::Udp {
                 target: target_id,
                 address: destination,
@@ -1601,7 +1936,15 @@ impl State {
         }) else {
             return Err(Route::TargetUnavailable);
         };
-        if target.epoch != packet.target_epoch {
+        if !target.visible_in_roster() {
+            return Err(Route::TargetUnavailable);
+        }
+        if source.visible_epoch(target) != packet.target_epoch {
+            return Err(Route::TargetEpochExpired);
+        }
+        if source.access.is_some() && target.access.is_some() {
+            // 旧兼容关系的重放可能恰好遇到同 Steam 号改用新版入口。只淘汰该方向，
+            // 绝不把它提升到逐对投递，也不能因此终止有效的其它关系。
             return Err(Route::TargetEpochExpired);
         }
         if packet.delivery.is_some() && (!source.diagnostics || !target.diagnostics) {
@@ -1610,7 +1953,7 @@ impl State {
         Ok(*id)
     }
 
-    fn probe_target(&mut self, client_id: u64, p: &netburrow_protocol::PeerProbe, now: Instant) -> Option<u64> {
+    fn probe_target(&mut self, client_id: u64, p: &mut netburrow_protocol::PeerProbe, now: Instant) -> Option<u64> {
         let source = self.clients.get_mut(&client_id)?;
         if !source.diagnostics || p.from != client_id || p.to == client_id || p.source_epoch != source.epoch || source.epoch == 0 || p.id == 0 { return None; }
         if source.probe_window.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
@@ -1620,8 +1963,13 @@ impl State {
         if source.probe_count >= 32 { return None; }
         source.probe_count += 1;
         let group = source.group;
+        let source = self.clients.get(&client_id)?;
         let target = self.clients.get(&p.to)?;
-        (target.group == group && target.diagnostics && target.epoch != 0 && target.epoch == p.target_epoch).then_some(p.to)
+        if target.group != group || !target.diagnostics || !target.visible_in_roster()
+            || !source.visible_in_roster() || target.epoch == 0 || source.visible_epoch(target) != p.target_epoch { return None; }
+        p.target_epoch = target.epoch;
+        p.source_epoch = target.visible_epoch(source);
+        Some(p.to)
     }
 
     fn diagnostic_notices(&self, group: Group) -> Vec<Notice> {
@@ -1631,7 +1979,11 @@ impl State {
     }
 
     fn enqueue(&self, client_id: u64, message: Message) -> Result<(), QueueError> {
-        self.enqueue_tracked(client_id, message, None)
+        let source = match &message {
+            Message::PeerProbe(p) => Some(p.from),
+            _ => None,
+        };
+        self.enqueue_tracked(client_id, message, None, source)
     }
 
     fn enqueue_tracked(
@@ -1639,6 +1991,7 @@ impl State {
         client_id: u64,
         message: Message,
         flow: Option<Arc<Flow>>,
+        source: Option<u64>,
     ) -> Result<(), QueueError> {
         let client = self.clients.get(&client_id).ok_or(QueueError::Closed)?;
         if client.resume_failed.load(Ordering::Acquire) {
@@ -1651,7 +2004,10 @@ impl State {
             return Ok(());
         }
         let priority = Priority::of(&message);
-        let members = matches!(message, Message::Members(_));
+        if matches!(&message, Message::Online(frame) if !matches!(frame, Online::Roster(_))) {
+            return Err(QueueError::Invalid);
+        }
+        let members = matches!(message, Message::Members(_) | Message::Online(Online::Roster(_)));
         let welcome = matches!(message, Message::Welcome { .. });
         let framed = client.framing() && replayable(&message);
         let data = match (&message, flow) {
@@ -1659,9 +2015,18 @@ impl State {
             _ => None,
         };
         let trace = Some(Trace { outlet: client.outlet.clone(), data });
+        let relation = source.and_then(|id| self.clients.get(&id)).map(|sender| Relation {
+            sender: Arc::downgrade(&sender.identity),
+            receiver: Arc::downgrade(&client.identity),
+            realtime: (!replayable(&message)).then(|| {
+                (Arc::downgrade(&sender.connection), Instant::now() + Duration::from_millis(250))
+            }),
+        });
         let result = enqueue(
             &client.output,
             Submission {
+                relation,
+                connection: (!replayable(&message)).then_some(client.generation),
                 message,
                 framed,
                 members: (members && framed).then(|| client.pending_members.clone()),
@@ -1711,9 +2076,11 @@ impl State {
     }
 
     fn remove(&mut self, client_id: u64, now: Instant) -> Vec<Notice> {
-        let Some(client) = self.clients.remove(&client_id) else {
+        let Some(mut client) = self.clients.remove(&client_id) else {
             return Vec::new();
         };
+        if let Some(access) = &mut client.access { access.lost(); }
+        self.advance();
         increment(&self.stats.disconnected);
         let generation = client.generation;
         let binding = client.binding;
@@ -1744,26 +2111,52 @@ impl State {
         peers
     }
 
+    fn members_for(&self, group: Group, id: u64) -> Vec<Peer> {
+        let mut peers = self.members(group);
+        for peer in &mut peers {
+            let member = &self.clients[&peer.client_id];
+            if peer.client_id == id || member.visible_in_roster() {
+                peer.epoch = self.clients[&id].visible_epoch(member);
+            } else {
+                peer.steam_id = 0;
+                peer.epoch = 0;
+            }
+        }
+        peers
+    }
+
     fn notices_for_group(&self, group: Group, except: Option<u64>) -> Vec<Notice> {
-        let message = Message::Members(self.members(group));
         self.clients
             .iter()
             .filter(|(id, client)| client.group == group && Some(**id) != except)
             .map(|(id, _)| Notice {
                 target: *id,
-                message: message.clone(),
+                message: if self.clients[id].access.is_some() {
+                    Message::Online(Online::Roster(self.roster(*id)))
+                } else {
+                    Message::Members(self.members_for(group, *id))
+                },
             })
             .collect()
     }
 
     fn status_notices_for_group(&self, group: Group, now: Instant) -> Vec<Notice> {
-        let snapshot = self.status_snapshot(group, now);
+        let base = self.status_snapshot(group, now);
         self.clients
             .iter()
             .filter(|(_, client)| client.group == group && client.status_subscribed)
             .map(|(id, _)| Notice {
                 target: *id,
-                message: Message::Statuses(snapshot.clone()),
+                message: {
+                    let mut statuses = base.clone();
+                    for status in &mut statuses {
+                        let member = &self.clients[&status.client_id];
+                        status.game_epoch = if status.client_id != *id && !member.visible_in_roster() {
+                            0
+                        } else { self.clients[id].visible_epoch(member) };
+                    }
+                    Message::Statuses(statuses)
+                },
             })
             .collect()
     }
@@ -1800,7 +2193,7 @@ fn enqueue(
     group_maximum: usize,
     group_budget: Arc<AtomicUsize>,
 ) -> Result<(), QueueError> {
-    let Submission { message, framed, members, trace } = submission.into();
+    let Submission { message, framed, members, trace, connection, relation } = submission.into();
     let priority = Priority::of(&message);
     let mut bytes = encode(&message).map_err(|_| QueueError::Invalid)?.len();
     if framed {
@@ -1814,7 +2207,7 @@ fn enqueue(
     }
     let reserve = |budget: &AtomicUsize, limit: usize| {
         budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            current.checked_add(bytes).filter(|next| *next <= priority.ceiling(limit))
+            current.checked_add(bytes).filter(|next| *next <= priority.byte_ceiling(limit))
         }).is_ok()
     };
     if !reserve(&budget, maximum) {
@@ -1832,7 +2225,7 @@ fn enqueue(
     if let Some(counter) = &members {
         counter.fetch_add(1, Ordering::AcqRel);
     }
-    let charge = Charge { bytes, members, budget, total_budget, group_budget };
+    let charge = Charge { relation, bytes, members, budget, total_budget, group_budget };
     let limit = output.max_capacity();
     if limit - output.capacity() >= priority.ceiling(limit) {
         return Err(QueueError::Full("messages"));
@@ -1842,7 +2235,7 @@ fn enqueue(
         mpsc::error::TrySendError::Closed(_) => QueueError::Closed,
     })?;
     let waiting = trace.map(|trace| trace.queued(bytes));
-    slot.send(Queued { message, charge, waiting });
+    slot.send(Queued { message, charge, waiting, connection });
     Ok(())
 }
 

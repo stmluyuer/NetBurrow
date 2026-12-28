@@ -68,7 +68,11 @@ impl RecoveryTimeline {
     }
 
     pub(crate) fn recently_restored(&self, now: Instant) -> bool {
-        !self.previous_game && self.pong.is_some_and(|at| now.saturating_duration_since(at) <= AFTER)
+        self.restored_at().is_some_and(|at| now.saturating_duration_since(at) <= AFTER)
+    }
+
+    pub(crate) fn restored_at(&self) -> Option<Instant> {
+        self.pong.filter(|_| !self.previous_game)
     }
 
     pub(crate) fn reachable(&mut self, now: Instant) {
@@ -223,6 +227,10 @@ fn span(from: Option<Instant>, to: Option<Instant>) -> String {
 #[derive(Clone, Copy, Debug)]
 enum Cause {
     Relay,
+    PairRoute,
+    PairWait,
+    PairFailed,
+    Unknown,
     Ipc,
     NetworkQueue,
     NetworkWrite,
@@ -241,6 +249,10 @@ impl Cause {
     fn label(self) -> &'static str {
         match self {
             Self::Relay => text!("服务器连接中断", "Relay connection interrupted"),
+            Self::PairRoute => text!("成员路径中断或持续无进展", "Peer path interrupted or stalled"),
+            Self::PairWait => text!("逐对交付等待接纳确认", "Awaiting peer admission"),
+            Self::PairFailed => text!("成员可靠交付已隔离", "Reliable peer delivery isolated"),
+            Self::Unknown => text!("旧关系存在未确认消息", "Unconfirmed messages from a previous binding"),
             Self::Ipc => text!("本机游戏通信中断", "Local game link interrupted"),
             Self::NetworkQueue => text!("网络队列等待", "Network queue delay"),
             Self::NetworkWrite => text!("TCP 写入等待", "TCP write delay"),
@@ -272,6 +284,8 @@ struct HookSample {
 #[derive(Debug)]
 struct MemberSample {
     id: u64,
+    pair: Option<crate::pairs::PairSnapshot>,
+    route: Option<(crate::RouteKind, bool, bool)>,
     status_at: Option<Instant>,
     incoming: Option<[(u64, u64); 2]>,
     probe_ms: Option<u64>,
@@ -303,10 +317,19 @@ impl Observation {
             let path = s.path_diagnostics.peers.iter().find(|d| p.ready && d.member == p.client_id);
             let incoming = path.map(|d| [(d.tcp_in.packets, d.tcp_in.bytes), (d.udp_in.packets, d.udp_in.bytes)]);
             let path = path.filter(|d| d.supported && s.path_diagnostics.relay_supported);
+            // 断路期间绑定仍在，Hook 可能还在消费断路前积下的包，不能因路径未就绪删掉读数。
             let hook = fresh.and_then(|h| h.peers.iter().find(|h|
-                p.ready && h.peer == p.steam_id && h.epoch == p.game_epoch));
+                p.game_epoch != 0 && h.peer == p.steam_id && h.epoch == p.game_epoch));
+            let mut pair = s.pairs.iter().find(|pair| pair.member == p.client_id).cloned();
+            if let Some(pair) = &mut pair {
+                // 路径代次仅用于内存曲线断开；现场只保留匿名席位和本机观测。
+                pair.direct_generation = None;
+                pair.relay_generation = None;
+            }
             MemberSample {
-                id: p.client_id, status_at: p.status_updated, incoming,
+                id: p.client_id, pair, status_at: p.status_updated, incoming,
+                route: s.routes.iter().find(|r| r.client_id == p.client_id)
+                    .map(|r| (r.kind, r.ready, r.allowed)),
                 probe_ms: path.filter(|d| !d.probe_timed_out && d.success_age_ms.is_some_and(|age| age < 10_000))
                     .and_then(|d| d.rtt_ms),
                 probe_timeout: path.map(|d| d.probe_timed_out),
@@ -314,6 +337,9 @@ impl Observation {
                 hook: hook.map(|h| (h.received, h.consumed, h.queued_packets, h.dropped)),
             }
         }).collect();
+        let mut metrics = s.metrics;
+        metrics.paired = s.trusted || s.local_only;
+        metrics.local_only = s.local_only;
         Self {
             at, boundary: explicit.is_some(), phase: s.phase, relay: s.relay_recovering || s.recovery.active(),
             ipc: s.ipc_recovering || matches!(explicit, Some(Cause::Ipc)),
@@ -324,7 +350,7 @@ impl Observation {
                 at, accepted: h.send_calls.saturating_sub(h.send_rejected), rejected: h.send_rejected,
                 read: h.consumed, dropped: h.dropped, queued: h.queued_packets, oldest_ms: h.oldest_ms,
             }),
-            members, metrics: s.metrics,
+            members, metrics,
         }
     }
 
@@ -334,6 +360,41 @@ impl Observation {
             if first.is_none_or(|(t, _)| time < t) { first = Some((time, reason)); }
         };
         let m = &self.metrics;
+        if m.pair_unknown.packets != 0 { consider(self.at, Cause::Unknown); }
+        for member in &self.members {
+            let Some(pair) = &member.pair else { continue; };
+            // 采样停更时保留最后一份读数供定位，但不让它不断触发新的现场。
+            if self.at.saturating_duration_since(pair.sampled) > Duration::from_secs(3) { continue; }
+            let last = previous.and_then(|obs| obs.members.iter()
+                .find(|m| m.id == member.id)?.pair.as_ref());
+            if pair.failed {
+                // 终止后待确认数只说明结果未知，不再是正在等候的队列。
+                if last.is_none_or(|old| !old.failed) {
+                    consider(pair.sampled, Cause::PairFailed);
+                }
+                continue;
+            }
+            if let Some(wait) = pair.oldest_ms.filter(|&ms| ms >= 1000) {
+                let start = pair.sampled.checked_sub(Duration::from_millis(wait)).unwrap_or(pair.sampled);
+                consider(start, Cause::PairWait);
+            }
+            if let Some(at) = pair.changed {
+                use crate::pairs::Reason;
+                // 无路不能靠“这秒没有新切换”结束现场；即使没有待确认包也要等到恢复。
+                // 短断路跨过两个采样点时，按路由器实测时长保留断点而非从恢复时起算。
+                if pair.previous.is_some() && pair.outbound.is_none()
+                    && pair.switch_reason == Some(Reason::Unavailable)
+                {
+                    consider(at, Cause::PairRoute);
+                } else if last.map_or_else(|| previous.is_none_or(|p| p.at <= at), |old| old.changed != Some(at))
+                    && (matches!(pair.switch_reason, Some(Reason::Lost | Reason::Stalled))
+                        || pair.restored_ms.is_some_and(|ms| ms > 0))
+                {
+                    let down = Duration::from_millis(pair.restored_ms.unwrap_or(0));
+                    consider(at.checked_sub(down).unwrap_or(at), Cause::PairRoute);
+                }
+            }
+        }
         if let Some(observed) = m.observed_at {
             // 这里只决定是否留存现场，不改变任何超时、队列或重连行为。
             let since = |ms| observed.checked_sub(Duration::from_millis(ms)).unwrap_or(observed);
@@ -571,6 +632,28 @@ fn totals(m: &TransferMetrics) -> Vec<String> {
     if m.observed_at.is_none() {
         return vec![text!("暂无本机 I/O 样本。", "No local I/O samples.").into()];
     }
+    if m.paired {
+        let direct = packets(m.wire_direct);
+        let mut lines = vec![text_format!("直连写入系统 UDP {direct}（含探测与协议开销）",
+            "Direct writes to OS UDP: {direct} (including probes and protocol overhead)")];
+        if !m.local_only {
+            let relay = packets(m.wire_relay);
+            lines.push(text_format!("安全中继经 TLS 刷入系统 TCP 的应用帧 {relay}",
+                "Relay application frames flushed via TLS to OS TCP: {relay}"));
+        }
+        let (n, bytes) = (m.ipc_out.accepted_packets, m.ipc_out.accepted_bytes);
+        if m.ipc_observed {
+            let (written, size) = (m.ipc_out.written_packets, m.ipc_out.written_bytes);
+            lines.push(text_format!("本机游戏交付队列接纳 {n} 包 / {bytes} B · 写入游戏通信 {written} 包 / {size} B（不代表已读）",
+                "Game queue admitted {n} packets / {bytes} B · IPC writes {written} packets / {size} B (not a game read)"));
+        }
+        if m.pair_unknown.packets > 0 {
+            let lost = packets(m.pair_unknown);
+            lines.push(text_format!("绑定更换前未确认 {lost}，送达结果未知",
+                "{lost} unconfirmed before unbinding; outcome unknown"));
+        }
+        return lines;
+    }
     let (required, oversized, eligible) = (packets(m.reliable), packets(m.oversized), packets(m.eligible));
     let (attempted, written, busy, failed) =
         (packets(m.udp_attempted), packets(m.udp_written), packets(m.udp_busy), packets(m.udp_failed));
@@ -614,7 +697,7 @@ fn queues(m: &TransferMetrics) -> Vec<String> {
     for (name, io, present) in [
         (text!("发往服务器", "To Relay"), &m.tcp_out, true),
         (text!("交给游戏", "To game"), &m.ipc_out, m.ipc_observed),
-    ] {
+    ].into_iter().skip(usize::from(m.paired)) {
         if !present {
             lines.push(text!("本机游戏通信：暂无样本。", "Local game link: no sample.").into());
             continue;
@@ -649,15 +732,58 @@ fn queues(m: &TransferMetrics) -> Vec<String> {
 }
 
 impl Incident {
+    /// 路径重新开放和对端实际确认是两件事。没有数据时后者可能一直没有样本。
+    fn pair_changes(&self) -> Vec<String> {
+        let mut changes = std::collections::BTreeMap::new();
+        let end = self.end.map(|at| at + AFTER);
+        for frame in &self.frames {
+            for member in &frame.members {
+                let Some(pair) = &member.pair else { continue; };
+                if pair.failed || pair.previous.is_none() { continue; }
+                let Some(at) = pair.changed else { continue; };
+                if self.start.saturating_duration_since(at) > BEFORE || end.is_some_and(|t| t < at) {
+                    continue;
+                }
+                changes.insert((at, member.id), pair);
+            }
+        }
+        changes.into_iter().rev().take(8).map(|((at, member), pair)| {
+            let when = relative(self.start, at);
+            let from = pair.previous.map(|p| p.label()).unwrap_or(text!("未知", "Unknown"));
+            let to = pair.outbound.map(|p| p.label()).unwrap_or(text!("不可用", "Unavailable"));
+            let why = pair.switch_reason.unwrap_or(pair.reason).label();
+            let restore = time_ms(pair.restored_ms);
+            let progress = time_ms(pair.first_ack_ms);
+            let pending = pair.pending;
+            text_format!(
+                "{when:+} ms · 成员 {member} 发送 {from} → {to} · {why} · 通路恢复 {restore} · 切换至首次新确认 {progress} · 末次待确认 {pending}",
+                "{when:+} ms · Member {member} send {from} → {to} · {why} · Path restoration {restore} · Switch to first new ack {progress} · Last pending {pending}"
+            )
+        }).collect()
+    }
+
     fn directions(&self) -> String {
         let end = self.end.unwrap_or_else(|| self.frames.back().map_or(self.start, |p| p.at));
         let m = &self.during;
-        let mut result = if self.frames.iter().any(|p| p.pong.is_some_and(|t| t >= self.start && t <= end)) {
+        let mut result = if self.frames.iter().any(|p| p.metrics.local_only) {
+            text!("仅局域网，无中继", "Local room without a relay").to_owned()
+        } else if self.frames.iter().any(|p| p.pong.is_some_and(|t| t >= self.start && t <= end)) {
             text!("期间收到服务器心跳回复", "Relay heartbeat reply observed").to_owned()
         } else {
             text!("期间未观察到新的服务器心跳回复", "No new Relay heartbeat reply observed").to_owned()
         };
-        if m.observed_at.is_some() {
+        if m.observed_at.is_some() && m.paired {
+            let (direct, relay, admitted) = (m.wire_direct.packets, m.wire_relay.packets, m.ipc_out.accepted_packets);
+            result.push_str(&text_format!(" · 直连写入系统 UDP {direct} 包", " · Direct writes to OS UDP: {direct} packets"));
+            if !m.local_only {
+                result.push_str(&text_format!(" / 中继应用帧 {relay} 条", " / {relay} relay application frames"));
+            }
+            if m.ipc_observed {
+                let written = m.ipc_out.written_packets;
+                result.push_str(&text_format!(" · 游戏交付队列接纳 {admitted} 包 / 写入游戏通信 {written} 包",
+                    " · Game queue admitted {admitted} packets / {written} IPC writes"));
+            }
+        } else if m.observed_at.is_some() {
             let sent = m.tcp_out.written_packets + m.udp_written.packets;
             let incoming = m.tcp_in.accepted_packets + m.udp_in.accepted_packets;
             result.push_str(&text_format!(" · 本机写出 {sent} 包 · 来包入队 {incoming} 包",
@@ -710,6 +836,7 @@ impl Snapshot {
                 brief.event.push(text!("部分采样间断，空白区间无法判断收发。", "Sampling gaps: traffic during missing intervals is unknown.").into());
             }
             brief.event.extend(totals(&event.during));
+            brief.event.extend(event.pair_changes());
             brief.event.extend(queues(&event.during));
             brief.event.push(text!("事件前的相邻区间（最多 12 秒）", "Preceding intervals (up to 12s)").into());
             brief.event.extend(totals(&event.before));
@@ -783,9 +910,19 @@ fn write_samples<'a>(out: &mut String, origin: Instant, samples: impl Iterator<I
                 h.accepted, h.rejected, h.read, h.dropped, h.queued, h.oldest_ms);
         }
         for peer in &p.members {
-            let _ = writeln!(out,
-                "  member={} status_age_ms={:?} tcp_probe_ms={:?} timed_out={:?} tcp_udp_in={:?} sequence={:?} hook={:?}",
-                peer.id, age(peer.status_at), peer.probe_ms, peer.probe_timeout, peer.incoming, peer.sequence, peer.hook);
+            if let Some((kind, ready, allowed)) = peer.route {
+                // 兼容关系没有逐对帧，仍保留临时席位、旧段、就绪与 Hook 读取变化。
+                let _ = writeln!(out,
+                    "  member={} status_age_ms={:?} candidate={kind:?} ready={ready} direct_allowed={allowed} hook={:?}",
+                    peer.id, age(peer.status_at), peer.hook);
+            } else {
+                let _ = writeln!(out,
+                    "  member={} status_age_ms={:?} tcp_probe_ms={:?} timed_out={:?} tcp_udp_in={:?} sequence={:?} hook={:?}",
+                    peer.id, age(peer.status_at), peer.probe_ms, peer.probe_timeout, peer.incoming, peer.sequence, peer.hook);
+            }
+            if let Some(pair) = &peer.pair {
+                let _ = writeln!(out, "  pair member={} sample_age_ms={:?} {}", peer.id, age(Some(pair.sampled)), pair.diagnostic());
+            }
         }
         let m = &p.metrics;
         let Some(observed) = m.observed_at else {
@@ -799,6 +936,13 @@ fn write_samples<'a>(out: &mut String, origin: Instant, samples: impl Iterator<I
             age(m.last_incoming_at), (m.max_incoming_gap_ms > 0 || m.tcp_in.accepted_packets >= 2 || m.udp_in.accepted_packets >= 2)
                 .then_some(m.max_incoming_gap_ms), rel(m.udp_busy_at), m.ipc_observed, m.udp_observed);
         out.push_str("  game");
+        if m.paired {
+            let _ = write!(out, " direct_written={}/{} unknown={}/{}",
+                m.wire_direct.packets, m.wire_direct.bytes, m.pair_unknown.packets, m.pair_unknown.bytes);
+            if !m.local_only {
+                let _ = write!(out, " tls_written={}/{}", m.wire_relay.packets, m.wire_relay.bytes);
+            }
+        }
         for (name, count) in [
             ("reliable", m.reliable), ("oversized", m.oversized), ("eligible", m.eligible),
             ("tcp_preferred", m.tcp_preferred), ("udp_unbound", m.udp_unbound),
@@ -806,12 +950,15 @@ fn write_samples<'a>(out: &mut String, origin: Instant, samples: impl Iterator<I
             ("udp_attempted", m.udp_attempted), ("udp_written", m.udp_written),
             ("udp_busy", m.udp_busy), ("udp_failed", m.udp_failed),
         ] {
+            if m.paired && name != "reliable" { continue; }
             let _ = write!(out, " {name}={}/{}", count.packets, count.bytes);
         }
         out.push('\n');
-        io_detail(out, "tcp_out", &m.tcp_out, origin, true);
-        io_detail(out, "tcp_in", &m.tcp_in, origin, false);
-        if m.udp_observed { io_detail(out, "udp_in", &m.udp_in, origin, false); }
+        if !m.paired {
+            io_detail(out, "tcp_out", &m.tcp_out, origin, true);
+            io_detail(out, "tcp_in", &m.tcp_in, origin, false);
+            if m.udp_observed { io_detail(out, "udp_in", &m.udp_in, origin, false); }
+        }
         if m.ipc_observed {
             io_detail(out, "ipc_in", &m.ipc_in, origin, false);
             io_detail(out, "ipc_out", &m.ipc_out, origin, true);
@@ -832,10 +979,17 @@ impl Snapshot {
                 for line in lines { let _ = writeln!(out, "{line}"); }
             }
         }
-        out.push_str(text!(
-            "\n服务器收进、出口改走 TCP、对端观察：未提供。只统计本机，不推算端到端 UDP 比例。窗口以观测区间为单位，可能跨过实际停顿边界。\n",
-            "\nRelay ingress, Relay TCP fallback and peer observations: not provided. Local counts only; no end-to-end UDP ratio. Sample intervals may overlap stall boundaries.\n"
-        ));
+        if self.trusted || self.local_only {
+            out.push_str(text!(
+                "\n只报告本机相关路径。pair 按游戏绑定累计，logical 是游戏包，enqueued 为通道提交，completed 为完成通道写入的应用帧（含逐对帧头、不含外层封装）：直连交给 SCTP 栈，中继经 TLS 刷入系统 TCP；SCTP 接纳不表示 UDP 出站；probe 和 control 按完成写入计，retransmitted_chunks 仅计已写出后再次写出的片及其净载荷。restored_ms 是无路至通路重新开放的耗时。区间 direct_written 为成功交给系统 UDP 的载荷（含 ICE/STUN、通道开销与底层重传，不含介绍入口）；tls_written 为安全中继应用帧（含兼容包、回执、探测，不含握手、信令及 TLS 开销）。两者口径不同，均不证明实际离开网卡、对端收到或游戏已读。RTT 只用当前路径同路回显，next_ack_ms 为换路后首个累计确认进展，不保证回程相同。\n",
+                "\nLocal peers only. Pair totals per binding: logical game messages, channel submissions (enqueued), and channel writes (completed, with pair headers but not outer framing). Direct writes go to the SCTP stack, relay writes flush through TLS to OS TCP. SCTP acceptance does not prove UDP output. Probe and control count completed writes; retransmitted_chunks counts repeated successful writes of the same chunk and its payload only. restored_ms measures time without an available path. Interval direct_written counts payload accepted by OS UDP including ICE/STUN, channel overhead and retries, excluding introductions. tls_written counts application frames including compatible data, receipts and probes but not handshakes, signaling or TLS overhead. These are different measurements; neither proves transmission by the adapter, peer delivery or a game read. RTT uses same-path echoes only. next_ack_ms is time to first acknowledgement progress after a switch, possibly over a different return path.\n"
+            ));
+        } else {
+            out.push_str(text!(
+                "\n服务器收进、出口改走 TCP、对端观察：未提供。只统计本机，不推算端到端 UDP 比例。窗口以观测区间为单位，可能跨过实际停顿边界。\n",
+                "\nRelay ingress, Relay TCP fallback and peer observations: not provided. Local counts only; no end-to-end UDP ratio. Sample intervals may overlap stall boundaries.\n"
+            ));
+        }
         let (omitted, dropped, max_write) = history.log_health;
         let _ = writeln!(out, "process_log periodic_omitted={omitted} events_dropped={dropped} peak_write_including_lock_ms={max_write}");
         out.push_str(text!(

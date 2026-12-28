@@ -1,0 +1,12 @@
+[package]
+name = "netburrow-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 容器内观察器只需要原有进程边界与回环命令；不携带桌面端 / ICE / TLS。
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+serde.workspace = true
+serde_json.workspace = true

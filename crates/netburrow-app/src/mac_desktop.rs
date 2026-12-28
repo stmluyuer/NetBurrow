@@ -270,6 +270,7 @@ pub fn shutdown() {
 unsafe extern "C" {}
 
 static NOTICE: AtomicUsize = AtomicUsize::new(0);
+static NOTICE_SUBMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn center() -> Option<Retained<AnyObject>> {
     // 未打包的调试进程没有 bundle id，调用 currentNotificationCenter 会抛出异常。
@@ -283,6 +284,8 @@ fn center() -> Option<Retained<AnyObject>> {
 }
 
 fn dismiss() {
+    let _submit = NOTICE_SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+    if NOTICE.load(Ordering::Acquire) == 0 { return; }
     NOTICE.fetch_add(1, Ordering::AcqRel);
     if let Some(center) = center() {
         unsafe {
@@ -299,7 +302,10 @@ pub fn notify(notification: &Notification) -> bool {
     }
     let Some(center) = center() else { return false };
     let (title, body, warning) = (notification.title, notification.body, notification.warning);
-    let number = NOTICE.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let number = {
+        let _submit = NOTICE_SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+        NOTICE.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    };
 
     // 只有第一次发生有意义的联机事件才询问系统授权。等待授权时若状态变化，
     // 不再补发旧提醒；回调只捕获静态文本，不持有 UI、组码或连接对象。
@@ -339,6 +345,9 @@ pub fn notify(notification: &Notification) -> bool {
                 content: &*content,
                 trigger: Option::<&AnyObject>::None
             ];
+            // 授权回调在后台线程；提交与清除串行，防止退出后迟到旧提醒。
+            let _submit = NOTICE_SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+            if NOTICE.load(Ordering::Acquire) != number { return; }
             let _: () = msg_send![&*center, addNotificationRequest: &*request, withCompletionHandler: &*completed];
         }
     });

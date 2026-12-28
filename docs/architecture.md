@@ -1,19 +1,24 @@
 # 架构、实现来源与验证边界
 
-NetBurrow 为少量朋友组队转发《以撒的结合：忏悔+》的游戏数据。Windows 客户端、32 位游戏接入组件和 Relay 分工如下；使用、构建及打包入口见 [README](../README.md)，版本变化见 [更新日志](../CHANGELOG.md)。
+NetBurrow 为少量朋友组队转发《以撒的结合：忏悔+》的游戏数据。桌面客户端、32 位游戏接入组件和 Relay 分工如下；使用、构建及打包入口见 [README](../README.md)，版本变化见 [更新日志](../CHANGELOG.md)。
 
 ## 组件与数据路径
 
 | 组件 | 职责 |
 | --- | --- |
-| `netburrow-app` | x64 桌面界面、设置、托盘、应用内更新和诊断包导出 |
+| `netburrow-app` | Windows x64 和 macOS ARM64 桌面界面、设置、托盘、更新和诊断包导出 |
+| `netburrow-bridge` | 仅随 Mac 包提供的 x86 CrossOver 观察程序，复用进程与本地控制协议，不承载游戏数据 |
 | `netburrow-core` | 配置与组码、连接管理、游戏进程监视、本地 IPC、LAN 回环 UDP、Relay 通信与状态诊断 |
 | `netburrow-injector` | x86 注入 helper，核对目标进程并加载 Hook DLL |
 | `netburrow-hook` | x86 DLL，接入游戏的 Steam 网络接口，以有界队列衔接游戏线程和 IPC |
 | `netburrow-protocol` | 原版消息与可靠重放记录；独立 LAN 控制编码、分片与有界重组，不依赖 QUIC 运行时 |
 | `netburrow-relay` | 两模式独立组白名单、成员管理、转发、队列预算及会话恢复 |
 
-原版数据路径是：游戏 Steam 网络接口 → Hook 队列 → 本机 IPC → 客户端 → Relay → 队友客户端 → 队友 IPC 与 Hook → 队友游戏。游戏调用不等待公网响应；客户端和 Relay 不修改游戏数据载荷。
+原版数据路径是：游戏 Steam 网络接口 → Hook 队列 → 本机 IPC → 客户端 → **该对的传输路径** → 队友客户端 → 队友 IPC 与 Hook → 队友游戏。游戏调用不等待公网响应；客户端和 Relay 不修改游戏数据载荷。
+
+- 旧入口走原有 TCP/UDP。可信入口经原版独立的 TLS 服务与旧入口共享成员；涉及旧端的关系仍走兼容中继。仅双方同意、服务器许可有效时才交换候选。两端都是新版时，智能和仅中继共用 `mesh_session` 与 `pairs` 的逐对投递，选路不重置接纳位置。
+- 原版“仅局域网”由 `local_room` 在选定网卡上开 QUIC 入口，先介绍再逐对互证；不经过服务器，不要求 STUN。它与可信入口共用 `direct` 的 WebRTC 游戏通道，不经介绍人转发。它**不是**下文的 Isaac LAN 扩展。
+- `mesh_session/roster` 将每次游戏关系投影为不复用的远端代次，`transport` 在 Hook 已就绪且成员屏障已排入时才接纳整包。可靠数据按方向编号，在逐对层补缺；可撤销的许可、候选和分片不进旧会话有序重放窗口。
 
 本地 IPC 使用回环 TCP 和每次启用生成的实例身份。客户端、游戏实例和连接代次共同限定数据所属会话；旧连接或旧游戏的数据不能进入新实例。进入 Relay 的组码须预先由管理员加入白名单，本机新建组码不会自动取得服务器授权。
 

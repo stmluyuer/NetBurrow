@@ -5,6 +5,7 @@ No publishing, signing key or game required. See docs/macos.md for prerequisites
 """
 import argparse
 import os
+import re
 from pathlib import Path
 import runpy
 import shutil
@@ -104,7 +105,10 @@ def main():
     parser.add_argument("--rcodesign", type=Path, default=TOOLS / "rcodesign/bin/rcodesign.exe")
     parser.add_argument("--release-notes", type=Path, help="Also emit unsigned macOS release manifest")
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--build-tag", help="Eight hex digits shared with package.ps1 -BuildTag; isolate this batch")
     args = parser.parse_args()
+    if args.build_tag is not None and not re.fullmatch("[0-9a-f]{8}", args.build_tag):
+        parser.error("--build-tag requires exactly eight lowercase hex digits")
     if args.components_only and (os.name != "nt" or args.release_notes):
         parser.error("--components-only requires Windows and does not create a manifest")
     env = rust_env()
@@ -124,7 +128,7 @@ def main():
         windows = TARGET / WIN / "release"
         win_flags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/PDBALTPATH:%_PDB%"]
         run(*cargo, "--target", WIN, "-p", "netburrow-injector", "-p", "netburrow-hook",
-            "-p", "netburrow-core", env=dict(env, CARGO_ENCODED_RUSTFLAGS="\x1f".join(win_flags + flags)))
+            "-p", "netburrow-bridge", env=dict(env, CARGO_ENCODED_RUSTFLAGS="\x1f".join(win_flags + flags)))
         if args.components_only:
             for name in PACK["WINDOWS_FILES"]:
                 PACK["check_windows"](windows / name)
@@ -140,7 +144,12 @@ def main():
     if (ROOT / ".git").exists() and shutil.which("git"):
         base = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"],
                                        cwd=ROOT, encoding="ascii").strip()
-    env["NETBURROW_BUILD_ID"] = f"{base}+{os.urandom(4).hex()}"
+    env["NETBURROW_BUILD_ID"] = f"{base}+{args.build_tag or os.urandom(4).hex()}"
+    if args.build_tag:
+        dist = ROOT / ".local/dist" / env["NETBURROW_BUILD_ID"]
+        if any(dist.glob("NetBurrow-*-macos-arm64.*")):
+            sys.exit("A Mac artifact already exists for this build tag.")
+        packaging.extend(["--dist", dist])
     print("Build:", env["NETBURROW_BUILD_ID"], flush=True)
     env["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
     env["NETBURROW_WINDOWS_SET"] = PACK["windows_stamp"](windows)

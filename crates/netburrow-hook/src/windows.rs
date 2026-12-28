@@ -366,6 +366,9 @@ fn initialize(init: HookInit) -> io::Result<()> {
             }
         };
         if connected_once {
+            if let Some(bridge) = bridge_lock(&shared, true) {
+                bridge.outbound.discard_lossy();
+            }
             crate::diagnostics::record("INFO", "ipc recovery", "original client session resumed");
         }
         connected_once = true;
@@ -484,7 +487,7 @@ fn ipc_connection(
                         Message::IpcReady => crate::diagnostics::record(
                             "INFO",
                             "ipc",
-                            "client acknowledged Relay binding; forwarding active",
+                            "client acknowledged game binding; forwarding active",
                         ),
                         Message::Stop => {
                             crate::diagnostics::record("INFO", "ipc", "client requested stop")
@@ -618,7 +621,9 @@ fn ipc_connection(
             health.lock_busy += LOCK_BUSY.load(Ordering::Relaxed) as u64;
             health.interface_changed = INTERFACE_CHANGED.load(Ordering::Relaxed);
             Some(Message::IpcHealth(health))
-        } else if let Some(packet) = outbound.pop() {
+            } else if window.lock().expect("poisoned Hook state").room_for_game()
+                && let Some(packet) = outbound.pop()
+            {
             Some(Message::Data(packet))
         } else {
             None

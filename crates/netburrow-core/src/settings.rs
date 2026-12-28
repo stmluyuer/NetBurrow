@@ -143,13 +143,31 @@ impl Settings {
         self.validate_game()
     }
 
-    pub fn validate_connection(&self) -> Result<(), String> {
+    pub fn validate_local(&self) -> Result<(), String> {
+        self.validate_display_name()?;
+        self.validate_game()
+    }
+
+    fn validate_display_name(&self) -> Result<(), String> {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(hint) = crate::p2p_settings::profile_code(&self.display_name) {
+            return Err(hint.into());
+        }
         if self.display_name.chars().count() > 24 || self.display_name.chars().any(char::is_control)
         {
             return Err(crate::text!("显示名最多 24 个字符，不支持换行或控制字符", "Use up to 24 characters, without line breaks or control characters").into());
         }
+        Ok(())
+    }
+
+    pub fn validate_connection(&self) -> Result<(), String> {
+        self.validate_display_name()?;
         let server = self.server.trim();
-        if server.is_empty() || server.contains('/') || server.chars().any(char::is_whitespace) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(hint) = crate::p2p_settings::profile_code(server) {
+            return Err(hint.into());
+        }
+        if server.is_empty() || server.len() > 260 || server.contains('/') || server.chars().any(char::is_whitespace) {
             return Err(crate::text!("请输入服务器地址和端口，如 relay.example.com:24872", "Enter a server address and port, e.g. relay.example.com:24872").into());
         }
         let (host, port) = server
@@ -181,13 +199,20 @@ impl Settings {
             return Err(crate::text!("请选择 isaac-ng.exe", "Select isaac-ng.exe").into());
         }
         super::process::validate_x86_image(path)
-            .map_err(|e| crate::text_format!("无法识别 32 位游戏程序：{e}", "Cannot identify the 32-bit game executable: {e}"))?;
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => crate::text!("无法读取游戏程序。请检查文件访问权限。", "Cannot read the game executable. Check file permissions."),
+                _ => crate::text!("无法识别 32 位游戏程序。请重新选择 isaac-ng.exe，并在 Steam 检查游戏文件。", "Cannot identify a 32-bit game executable. Select isaac-ng.exe again and verify game files in Steam."),
+            })?;
         Ok(())
     }
 }
 
 pub fn parse_group(input: &str) -> Result<netburrow_protocol::Group, String> {
     let input = input.trim();
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(hint) = crate::p2p_settings::misplaced(input) {
+        return Err(hint.into());
+    }
     let hex = input
         .strip_prefix("NB1-")
         .ok_or(crate::text!("组码无效，请创建组或粘贴 NB1- 开头的组码", "Invalid group code. Create a group or paste a code starting with NB1-"))?;
@@ -238,7 +263,7 @@ fn read_settings(path: &Path) -> Result<Settings, String> {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|_| crate::text!("设置文件损坏或版本不兼容。请重新填写，联机组不会自动更换", "Settings are damaged or incompatible. Enter them again; your group will not be replaced automatically").into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
-        Err(e) => Err(crate::text_format!("无法读取设置：{e}", "Cannot read settings: {e}")),
+        Err(_) => Err(crate::text!("无法读取设置文件。请检查目录和文件的读取权限。", "Cannot read settings. Check folder and file permissions.").into()),
     }
 }
 
@@ -321,6 +346,15 @@ pub fn save_recent_connections(recent: &[RecentConnection]) -> Result<(), String
     update_preferences_in(&config_directory(), |settings| settings.recent_connections = recent.iter().take(5).cloned().collect())
 }
 
+/// 安全入口的组码只写带有 TLS 身份标记的最近记录，不填到旧版明文连接栏。
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn save_secure_history(draft: &Settings) -> Result<(), String> {
+    update_preferences_in(&config_directory(), |settings| {
+        settings.display_name.clone_from(&draft.display_name);
+        settings.recent_connections = draft.recent_connections.iter().take(5).cloned().collect();
+    })
+}
+
 fn save_minimize_on_close_in(dir: &Path, enabled: bool) -> Result<(), String> {
     update_preferences_in(dir, |settings| settings.minimize_on_close = enabled)
 }
@@ -334,8 +368,8 @@ fn update_preferences_in(dir: &Path, update: impl FnOnce(&mut Settings)) -> Resu
 }
 
 fn save_settings_in(dir: &Path, settings: &Settings) -> Result<(), String> {
-    fs::create_dir_all(&dir).map_err(|e| crate::text_format!("无法创建设置目录：{e}", "Cannot create the settings folder: {e}"))?;
-    let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|_| crate::text!("无法创建设置目录，请检查空间和写入权限。", "Cannot create the settings folder. Check free space and write permissions."))?;
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|_| crate::text!("无法编码设置，请核对游戏位置后重试。", "Cannot encode settings. Check the game location and retry."))?;
     #[cfg(target_os = "macos")]
     {
         let path = dir.join("settings.json");
@@ -347,8 +381,8 @@ fn save_settings_in(dir: &Path, settings: &Settings) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         let staging = dir.join("settings.new");
-        fs::write(&staging, bytes).map_err(|e| crate::text_format!("无法写入设置：{e}", "Cannot write settings: {e}"))?;
-        fs::rename(staging, dir.join("settings.json")).map_err(|e| crate::text_format!("无法保存设置：{e}", "Cannot save settings: {e}"))
+        fs::write(&staging, bytes).map_err(|_| crate::text!("无法写入设置，请检查空间和写入权限。", "Cannot write settings. Check free space and permissions."))?;
+        fs::rename(staging, dir.join("settings.json")).map_err(|_| crate::text!("无法保存设置，请检查文件是否被占用或只读。", "Cannot save settings. Check whether the file is locked or read-only.").into())
     }
 }
 

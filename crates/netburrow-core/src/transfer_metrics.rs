@@ -5,7 +5,7 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PacketCount {
     pub packets: u64,
-    /// 与本机 IPC 及 TCP 写出计量一致，按游戏载荷算；是否适合 UDP 则按完整封装算。
+    /// 游戏计数按载荷算，逐对链路计数按已提交或写出的帧长算。
     pub bytes: u64,
 }
 
@@ -23,6 +23,8 @@ impl PacketCount {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TransferMetrics {
+    pub(crate) paired: bool,
+    pub(crate) local_only: bool,
     pub(crate) tcp_out: IoSample,
     pub(crate) tcp_in: IoSample,
     pub(crate) udp_in: IoSample,
@@ -40,6 +42,11 @@ pub struct TransferMetrics {
     pub udp_busy_at: Option<Instant>,
     pub udp_failed: PacketCount,
     pub recovery_skipped: PacketCount,
+    /// 只由写出回调累计。直连为 UDP 载荷，安全中继为应用帧，均不代表对端接纳。
+    pub wire_direct: PacketCount,
+    pub wire_relay: PacketCount,
+    /// 关系结束时仍未收到确认；不能据此推断从未送达。
+    pub pair_unknown: PacketCount,
     pub observed_at: Option<Instant>,
     pub ipc_observed: bool,
     pub udp_observed: bool,
@@ -54,6 +61,11 @@ pub struct TransferMetrics {
 }
 
 impl TransferMetrics {
+    pub(crate) fn written_pair(&mut self, direct: bool, packets: u64, bytes: u64) {
+        let dest = if direct { &mut self.wire_direct } else { &mut self.wire_relay };
+        dest.merge(PacketCount { packets, bytes });
+    }
+
     pub(crate) fn reset_interval(&mut self) {
         *self = Self::default();
     }
@@ -94,6 +106,8 @@ impl TransferMetrics {
 
     /// 计数和短峰值按区间合并，待读量、正在写和待确认量以最后一次采样为准。
     pub(crate) fn merge(&mut self, newer: Self) {
+        self.paired |= newer.paired;
+        self.local_only |= newer.local_only;
         if newer.observed_at.is_some() {
             self.tcp_out.merge(newer.tcp_out);
             self.tcp_in.merge(newer.tcp_in);
@@ -121,6 +135,9 @@ impl TransferMetrics {
         self.udp_busy_at = self.udp_busy_at.or(newer.udp_busy_at);
         self.udp_failed.merge(newer.udp_failed);
         self.recovery_skipped.merge(newer.recovery_skipped);
+        self.wire_direct.merge(newer.wire_direct);
+        self.wire_relay.merge(newer.wire_relay);
+        self.pair_unknown.merge(newer.pair_unknown);
         self.max_incoming_gap_ms = self.max_incoming_gap_ms.max(newer.max_incoming_gap_ms);
         self.tick_count += newer.tick_count;
         self.lock_count += newer.lock_count;

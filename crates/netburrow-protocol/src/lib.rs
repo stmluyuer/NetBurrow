@@ -6,6 +6,8 @@
 use std::io::{self, ErrorKind, Read, Write};
 
 pub mod lan;
+pub mod delivery;
+pub mod online;
 pub mod local;
 pub mod resume;
 pub const IPC_CAPABILITIES: u32 = 7;
@@ -155,6 +157,8 @@ pub struct PeerStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
+    /// 只在原版可信入口协商后使用，绝不作为旧客户端或回环 IPC 的能力探测。
+    Online(online::Frame),
     Join {
         group: Group,
     },
@@ -268,6 +272,10 @@ pub fn encode(message: &Message) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     body.extend_from_slice(&TCP_MAGIC);
     match message {
+        Message::Online(frame) => {
+            put_type(&mut body, 29);
+            body.extend_from_slice(&frame.encode()?);
+        }
         Message::Join { group } => {
             put_type(&mut body, JOIN);
             body.extend_from_slice(group);
@@ -447,6 +455,7 @@ pub fn decode(body: &[u8]) -> io::Result<Message> {
         return Err(invalid("invalid TCP magic or version"));
     }
     let message = match reader.u8()? {
+        29 => Message::Online(online::Frame::decode(reader.bytes(reader.bytes.len() - reader.position)?)?),
         JOIN => Message::Join {
             group: reader.take_array()?,
         },
@@ -768,7 +777,8 @@ fn encode_packet(bytes: &mut Vec<u8>, packet: &Packet) -> io::Result<()> {
 /// Only game-reliable data and identity/terminal barriers require replay.
 pub fn replayable(message: &Message) -> bool {
     matches!(message, Message::Data(p) if is_reliable(p.send_type)) || matches!(message,
-        Message::Bind{..} | Message::Members(_) | Message::IpcReady | Message::IpcPeerFault{..} | Message::Leave | Message::Stop)
+        Message::Bind{..} | Message::Members(_) | Message::IpcReady | Message::IpcPeerFault{..} | Message::Leave | Message::Stop
+        | Message::Online(online::Frame::Roster(_)))
 }
 
 pub fn decode_session_body(body: &[u8]) -> io::Result<Message> {

@@ -7,6 +7,7 @@ param(
     [string]$OutputRoot = (Join-Path $env:LOCALAPPDATA 'NetBurrow\crashes'),
     [switch]$AcceptEula,
     [switch]$Managed,
+    [switch]$NoDownload,
     [string]$ControlDirectory,
     [int]$ParentPid,
     [long]$ParentCreated
@@ -45,7 +46,7 @@ function Publish-Status([string]$State, [string]$Message, [switch]$BestEffort) {
         $script:lastPublishedStatus = $json
     } catch {
         if (-not $BestEffort) { throw }
-        Write-Warning ('无法更新状态，但会继续安全解除监视：' + $_.Exception.Message)
+        Write-Warning '无法更新状态，但会继续安全解除监视。请检查写入权限和磁盘空间。'
     }
 }
 
@@ -103,7 +104,7 @@ function Copy-Logs([string]$Phase) {
             }
         } catch {
             if ($_.Exception -is [OperationCanceledException]) { throw }
-            Add-Content -LiteralPath (Join-Path $sessionPath 'collection-warnings.txt') -Value "$Phase / $($item.Name): $($_.Exception.Message)" -Encoding UTF8
+            Add-Content -LiteralPath (Join-Path $sessionPath 'collection-warnings.txt') -Value "$Phase / $($item.Name): $($_.Exception.GetType().Name)" -Encoding UTF8
         } finally {
             if ($outputStream) { $outputStream.Dispose() }
             if ($inputStream) { $inputStream.Dispose() }
@@ -188,7 +189,7 @@ function New-CaptureSession {
     $script:sessionPath = Join-Path $OutputRoot ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Path $sessionPath -Force | Out-Null
     $script:metadata = [ordered]@{ started_at = [DateTimeOffset]::Now.ToString('o'); status = 'starting' }
-    $metadata.game_path = $GamePath
+    # 路径只用于本机核对进程，不要把安装目录或转储目录附加到现场元数据。
     $metadata.game_sha256 = (Get-FileHash -LiteralPath $GamePath -Algorithm SHA256).Hash
     $metadata.game_version = [Diagnostics.FileVersionInfo]::GetVersionInfo($GamePath).FileVersion
     $metadata.procdump_version = [Diagnostics.FileVersionInfo]::GetVersionInfo($ProcDumpPath).FileVersion
@@ -202,7 +203,7 @@ function New-CaptureSession {
     }
     $metadata.status = 'waiting_for_game'
     Save-Metadata
-    Write-Host "保存目录：$sessionPath"
+    if (-not $Managed) { Write-Host "保存目录：$sessionPath" }
 }
 
 function Stop-CaptureProcess {
@@ -229,7 +230,7 @@ function Stop-CaptureProcess {
                     $cancelProcess = [Diagnostics.Process]::Start($cancelInfo)
                     $null = $cancelProcess.Handle
                 } catch {
-                    Publish-Status 'failed' ('解除监视失败，正在等待安全退出：' + $_.Exception.Message) -BestEffort
+                    Publish-Status 'failed' '解除监视失败，正在等待安全退出。请正常退出游戏。' -BestEffort
                 }
                 $lastCancel = $timer.ElapsedMilliseconds
             }
@@ -259,10 +260,11 @@ function Finish-CaptureSession {
         $marker = [IO.File]::Create((Join-Path $sessionPath 'capture.complete'))
         $marker.Dispose()
         $script:sessionComplete = $true
-        $script:lastCapturePath = $sessionPath
+        # 客户端只用记录名去重；打包器从正式记录目录独立选取已完成现场。
+        $script:lastCapturePath = [IO.Path]::GetFileName($sessionPath)
         Publish-Status 'captured' '已保存异常现场和日志，正在整理排查压缩包。'
     }
-    Write-Host "本次记录：$sessionPath"
+    if (-not $Managed) { Write-Host "本次记录：$sessionPath" }
 }
 
 function Capture-GameInstance {
@@ -270,7 +272,6 @@ function Capture-GameInstance {
     $metadata.process_started_at = $targetProcess.StartTime.ToString('o')
     Copy-Logs 'before'
     $arguments = @('-accepteula', '-ma', '-e', '1', '-f', 'C0000005,C0000409,C0000374', '-n', '1', "$($targetProcess.Id)", ('"' + $sessionPath + '"'))
-    $metadata.capture_arguments = $arguments
     $metadata.status = 'attaching'
     Save-Metadata
     Publish-Status 'attaching' '正在接入游戏异常监视。'
@@ -292,7 +293,7 @@ function Capture-GameInstance {
         }
         while ($shownLines -lt $lines.Count) {
             $line = $lines[$shownLines++]
-            Write-Host $line
+            if (-not $Managed) { Write-Host $line }
             if (-not $armed -and $line -match 'Press Ctrl-C to end monitoring') {
                 $armed = $true
                 $metadata.status = 'monitoring'
@@ -311,7 +312,7 @@ function Capture-GameInstance {
     $metadata.procdump_exit_code = $captureProcess.ExitCode
     $captureLog = Get-Content -LiteralPath $stdoutPath -Raw -Encoding Unicode
     $errorText = Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue
-    if ($errorText) { Write-Host $errorText }
+    if ($errorText -and -not $Managed) { Write-Host $errorText }
     $dumps = @(Get-ChildItem -LiteralPath $sessionPath -Filter '*.dmp' -File)
     $metadata.dumps = @($dumps | ForEach-Object { Read-DumpInfo $_.FullName })
     if ($dumps.Count -gt 0) {
@@ -373,6 +374,11 @@ try {
         $ProcDumpPath = Join-Path $toolDirectory 'procdump.exe'
         if (-not (Test-Path -LiteralPath $ProcDumpPath -PathType Leaf)) {
             Assert-NotCancelled
+            if ($Managed -and $NoDownload) {
+                # 本地房不为可选诊断组件发起首次下载。已有组件继续走正常的签名检查。
+                Publish-Status 'deferred' '仅局域网已推迟首次下载，联机不受影响。'
+                exit 0
+            }
             New-Item -ItemType Directory -Force -Path $toolDirectory | Out-Null
             $archivePath = Join-Path $toolDirectory 'Procdump.zip'
             Write-Host '正在从微软官网下载 ProcDump（首次使用需要联网）……'
@@ -388,7 +394,7 @@ try {
     Assert-MicrosoftProcDump $ProcDumpPath
     $OutputRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot)
     if (-not $Managed) { New-CaptureSession }
-    Write-Host "等待游戏：$GamePath"
+    if (-not $Managed) { Write-Host "等待游戏：$GamePath" }
     while ($true) {
         Publish-Status 'waiting' '等待游戏启动；重新打开游戏后会自动继续监视。'
         while (-not $targetProcess) {
@@ -398,7 +404,7 @@ try {
                 if (-not $targetProcess) { Publish-Status 'waiting' '等待游戏启动；重新打开游戏后会自动继续监视。' }
             } catch {
                 if (-not $Managed) { throw }
-                Publish-Status 'failed' $_.Exception.Message
+                Publish-Status 'failed' '无法确认唯一的游戏进程，请核对游戏版本、实例数和访问权限。'
             }
             if (-not $targetProcess) { Wait-Cancellable 500 }
         }
@@ -410,11 +416,11 @@ try {
         } catch {
             if ($_.Exception -is [OperationCanceledException]) { throw }
             $metadata.status = 'failed'
-            $metadata.error = $_.Exception.Message
-            Write-Host "采集未成功：$($_.Exception.Message)" -ForegroundColor Red
+            $metadata.error_kind = $_.Exception.GetType().Name
+            if (-not $Managed) { Write-Host '采集未成功，请检查监视组件、游戏访问权限和磁盘空间。' -ForegroundColor Red }
             Stop-CaptureProcess
             if ($sessionPath -and -not $sessionComplete) { Finish-CaptureSession }
-            Publish-Status 'failed' $_.Exception.Message
+            Publish-Status 'failed' '采集未成功，请检查监视组件、游戏访问权限和磁盘空间。'
             if (-not $Managed) { throw }
         } finally {
             Stop-CaptureProcess
@@ -437,10 +443,10 @@ try {
     } else {
         if (-not $sessionComplete) {
             $metadata.status = 'failed'
-            $metadata.error = $_.Exception.Message
+            $metadata.error_kind = $_.Exception.GetType().Name
         }
-        Write-Host "采集未成功：$($_.Exception.Message)" -ForegroundColor Red
-        Publish-Status 'failed' $_.Exception.Message
+        if (-not $Managed) { Write-Host '无法完成采集，请检查工具许可、游戏路径、组件签名及文件权限。' -ForegroundColor Red }
+        Publish-Status 'failed' '无法完成采集，请检查工具许可、游戏路径、组件签名及文件权限。'
         $resultCode = 1
     }
 } finally {

@@ -17,6 +17,8 @@ struct Pending {
     sequence: u64,
     body: Vec<u8>,
     written_at: Option<Instant>,
+    // 可选的 IPC 本地计量信息，不参与协议编码或网络确认。
+    source: Option<((u64, u64), usize)>,
 }
 
 /// 仅含已完整写出且尚未确认的记录；字节沿用重放窗口的内帧口径。
@@ -43,6 +45,14 @@ pub struct Window {
 impl Window {
     /// Retains a fully encoded frame and assigns its next outgoing sequence.
     pub fn retain(&mut self, body: Vec<u8>) -> io::Result<u64> {
+        self.retain_tagged(body, None)
+    }
+
+    pub fn retain_tagged(
+        &mut self,
+        body: Vec<u8>,
+        source: Option<((u64, u64), usize)>,
+    ) -> io::Result<u64> {
         let sequence = self
             .last_sent
             .checked_add(1)
@@ -62,6 +72,7 @@ impl Window {
             sequence,
             body,
             written_at: None,
+            source,
         });
         self.pending_bytes = pending_bytes;
         self.last_sent = sequence;
@@ -184,6 +195,20 @@ impl Window {
     /// Number of bytes retained for unacknowledged outgoing frames.
     pub fn pending_bytes(&self) -> usize {
         self.pending_bytes
+    }
+
+    /// Hook 出队前留出一个最大可靠包和控制余量。等待确认时仍能发心跳、
+    /// 隔离和进度，不把一个短时积压放大成所有成员断开。
+    pub fn room_for_game(&self) -> bool {
+        self.pending.len() + 64 < MAX_PENDING_FRAMES
+            && self.pending_bytes + crate::MAX_PAYLOAD + 128 * 1024 <= MAX_PENDING_BYTES
+    }
+
+    /// 与本地按来源的入队预算相加；字节是游戏载荷，不把封装算成第二份游戏数据。
+    pub fn pending_for(&self, key: (u64, u64)) -> (usize, usize) {
+        self.pending.iter().filter_map(|p| p.source)
+            .filter(|(peer, _)| *peer == key)
+            .fold((0, 0), |(n, b), (_, len)| (n + 1, b + len))
     }
 }
 

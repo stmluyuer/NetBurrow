@@ -59,22 +59,39 @@ mod tests {
 
 impl NetBurrowApp {
     pub(super) fn begin_preflight(&mut self, start_after: bool) {
-        if self.client.is_some() || self.preflight.is_some() {
+        if !self.connection_editable() || self.lan_selected() {
             return;
         }
         if self.smoke_test.is_some() {
             self.notice = Some(netburrow_core::text!("预览模式不执行连接检查", "Connection checks are unavailable in preview mode").into());
             return;
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        self.check_original(start_after);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        self.run_check(start_after);
+    }
+
+    pub(super) fn run_check(&mut self, start_after: bool, #[cfg(any(windows, target_os = "macos"))] request: netburrow_core::StartRequest) {
         let settings = self.settings.clone();
+        #[cfg(not(any(windows, target_os = "macos")))]
         let work = settings.clone();
+        #[cfg(any(windows, target_os = "macos"))]
+        let (cancel, work) = (netburrow_core::Cancellation::default(), request.clone());
+        #[cfg(any(windows, target_os = "macos"))]
+        let worker_cancel = cancel.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         match std::thread::Builder::new()
             .name("netburrow-preflight".into())
             .spawn(move || {
+                #[cfg(any(windows, target_os = "macos"))]
+                let _ = sender.send(netburrow_core::preflight_request(&work, &worker_cancel));
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let _ = sender.send(netburrow_core::preflight(&work));
             }) {
-            Ok(_) => {
+            Ok(_worker) => {
+                #[cfg(any(windows, target_os = "macos"))]
+                self.p2p.begin(request, cancel, _worker);
                 self.preflight = Some(PendingPreflight {
                     settings,
                     receiver,
@@ -83,7 +100,7 @@ impl NetBurrowApp {
                 self.preflight_report = None;
                 self.notice = None;
             }
-            Err(error) => self.notice = Some(netburrow_core::text_format!("无法开始检查：{error}", "Could not start check: {error}")),
+            Err(_) => self.notice = Some(netburrow_core::text!("无法启动检查任务。请稍后重试或重启应用。", "Could not start the check. Try again later or restart the app.").into()),
         }
     }
 
@@ -95,6 +112,15 @@ impl NetBurrowApp {
             Ok(report) => {
                 let pending = self.preflight.take().unwrap();
                 let unchanged = pending.settings.same_connection(&self.settings);
+                #[cfg(any(windows, target_os = "macos"))]
+                let request = self.p2p.finish_check();
+                if self.stop_requested.load(Ordering::Acquire) || self.quit_requested.load(Ordering::Acquire) {
+                    self.stop();
+                    self.notice = Some(netburrow_core::text!("检查已取消", "Check canceled").into());
+                    return;
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                let unchanged = unchanged && request.as_ref().is_some_and(|r| self.p2p.matches(r, &self.settings));
                 let start = pending.start_after && unchanged && report.can_start();
                 self.notice = Some(if !unchanged {
                     netburrow_core::text!("设置已修改，请重新检查", "Settings changed. Run the check again.").into()
@@ -110,11 +136,16 @@ impl NetBurrowApp {
                 });
                 self.preflight_report = Some((pending.settings, report));
                 if start {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if let Some(request) = request { self.activate_original(request); }
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     self.activate_checked();
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.preflight = None;
+                #[cfg(any(windows, target_os = "macos"))]
+                let _ = self.p2p.finish_check();
                 self.notice = Some(netburrow_core::text!("检查未完成，请重试", "Check interrupted. Try again.").into());
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}

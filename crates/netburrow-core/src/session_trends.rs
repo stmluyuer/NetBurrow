@@ -19,11 +19,13 @@ struct Segment {
 
 impl Segment {
     fn current(s: &Snapshot) -> Self {
+        let mesh = s.trusted || s.local_only;
         Self {
             local: s.peers.iter().find(|p| p.is_self).map(|p| (p.client_id, p.game_epoch)),
-            disconnects: s.disconnects,
-            relay_recoveries: s.relay_recoveries,
-            ipc_recoveries: s.ipc_recoveries,
+            // 新版的局部恢复不结束其他方向的观测，路径曲线按其自身的代次断开。
+            disconnects: if mesh { 0 } else { s.disconnects },
+            relay_recoveries: if mesh { 0 } else { s.relay_recoveries },
+            ipc_recoveries: if mesh { 0 } else { s.ipc_recoveries },
         }
     }
 }
@@ -38,11 +40,13 @@ pub struct SessionTrends {
 pub struct TrendPoint {
     pub at: Instant,
     pub relay_ms: Option<u64>,
+    pub relay_recoveries: u64,
     pong_at: Option<Instant>,
     pub sent_per_sec: Option<f32>,
     pub received_per_sec: Option<f32>,
     members: Arc<[MemberPoint]>,
     counters: Option<(u64, u64)>,
+    ipc_recoveries: u64,
     hook_at: Option<Instant>,
 }
 
@@ -52,6 +56,9 @@ pub struct MemberPoint {
     epoch: u64,
     pub probe_ms: Option<u64>,
     pub timed_out: bool,
+    /// 经中继/直连到同一对端再按原路返回；绝不以服务器心跳补齐。代次仅供本机图表断线。
+    pub pair_rtt: [Option<u64>; 2],
+    pub pair_generation: [Option<u64>; 2],
     gaps: Option<u64>,
     timeouts: Option<u64>,
     traffic: Option<Traffic>,
@@ -87,20 +94,95 @@ impl Snapshot {
         &history.points
     }
 
+    // 曲线可以保留恢复前的样本，但不能用旧累计量作基线推断恢复后又有活动。
+    fn current_traffic<'a>(&self, points: &'a [TrendPoint]) -> &'a [TrendPoint] {
+        let restored = self.recovery.restored_at();
+        &points[points.partition_point(|p| p.ipc_recoveries != self.ipc_recoveries
+            || restored.is_some_and(|at| p.at < at))..]
+    }
+
+    fn bidirectional_since_restore(&self, now: Instant, sent: u64, received: u64) -> bool {
+        if !self.recovery.recently_restored(now) || sent == 0 || received == 0 { return false; }
+        if !self.trusted && !self.local_only { return true; }
+        // 新版 sent 只代表逻辑入队。另需同一有效成员在恢复和换路后实际写出、收到游戏片；
+        // 探测、回执或不同成员各自单向活动均不能证明双向收发。
+        let Some(first) = self.current_traffic(self.trend_points(now)).first() else { return false; };
+        self.pairs.iter().any(|pair| {
+            let floor = first.at.max(pair.changed.unwrap_or(first.at));
+            !pair.failed && now.saturating_duration_since(pair.sampled) <= FRESH
+                && self.peers.iter().any(|p| !p.is_self && p.ready && p.client_id == pair.member)
+                && pair.last_tx.zip(pair.last_rx).is_some_and(|(tx, rx)| tx >= floor && rx >= floor)
+        })
+    }
+
     pub(crate) fn current_hook_health(&self, now: Instant) -> Option<&netburrow_protocol::HookHealth> {
         self.hook_health_at.filter(|at| now.saturating_duration_since(*at) <= FRESH)
             .and(self.hook_health.as_ref())
     }
 
     fn can_sample(&self) -> bool {
+        if self.trusted || self.local_only {
+            return !matches!(self.phase, Phase::Stopped | Phase::Failed | Phase::RestartRequired)
+                && self.peers.iter().any(|p| p.is_self);
+        }
         !self.relay_recovering && !self.ipc_recovering && !self.recovery.awaiting_pong()
             && matches!(self.phase, Phase::WaitingForGame | Phase::Attaching | Phase::Ready)
     }
 
+    pub fn direct_available(&self, route: &crate::MemberRoute) -> bool {
+        (self.local_only || (self.smart && route.allowed))
+            && matches!(route.kind, crate::RouteKind::Lan | crate::RouteKind::VirtualLan
+                | crate::RouteKind::Internet | crate::RouteKind::Direct)
+    }
+
+    /// 控制连接失联不会改变本机游戏的接入阶段。主循环已在逐对快照中核对许可和路径代次；
+    /// 不从旧的游戏收发计数或上一次选择的出口反推直连仍可用。
+    pub fn trusted_recovery_notice(&self, now: Instant) -> Option<(Finding, &'static str, &'static str)> {
+        if !self.trusted || !self.relay_recovering
+            || matches!(self.phase, Phase::Stopped | Phase::Failed | Phase::RestartRequired)
+        {
+            return None;
+        }
+        if self.current_hook_health(now).is_some_and(|h| h.interface_changed) {
+            return self.recovery_notice(now);
+        }
+        let mut direct = self.routes.iter().filter(|route| self.direct_available(route)).peekable();
+        let has_direct = direct.peek().is_some();
+        if self.ipc_recovering {
+            return Some((Finding::Interrupted,
+                text!("中继和本机接入均在恢复", "Restoring relay and game link"),
+                if has_direct {
+                    text!("仍有短期直连，但本机游戏通信尚未恢复。请先保留游戏。", "A direct path remains temporarily, but the local game link is down. Keep the game open.")
+                } else {
+                    text!("暂无可用游戏通路。请保留游戏，等待两项恢复。", "No game path is available. Keep the game open while both links recover.")
+                }));
+        }
+        if !self.smart {
+            return Some((Finding::Interrupted, text!("仅用中继 · 当前中断", "Relay only · Interrupted"),
+                text!("正在恢复安全中继。不会自动开启直连，请先保留游戏。", "Restoring the secure relay. Direct connections stay off. Keep the game open.")));
+        }
+        if !has_direct {
+            return Some((Finding::Interrupted, text!("中继恢复中 · 暂无直连", "Relay recovering · No direct path"),
+                text!("目前没有已获准的可用路径。请保留游戏，等待恢复。", "No authorized path is available right now. Keep the game open while reconnecting.")));
+        }
+        if self.phase == Phase::Ready && direct.any(|r| r.ready) {
+            Some((Finding::Attention, text!("中继恢复中 · 仍有直连", "Relay recovering · Direct path available"),
+                text!("仅已就绪的直连可在短授权内继续。请保留游戏，查看各成员路径。", "Only ready direct paths can continue until their short leases expire. Keep the game open and check each peer.")))
+        } else {
+            Some((Finding::Attention, text!("恢复中继 · 直连暂时保留", "Relay recovering · Direct path retained"),
+                text!("已有直连仍在短授权内，但游戏通信未就绪。请等待恢复。", "An existing direct path is still authorized briefly. The game link is not ready. Wait for recovery.")))
+        }
+    }
+
     /// 首页只给一条当前判断，不把上次恢复时留下的 detail 当成持续的成功提示。
     pub fn home_notice(&self, now: Instant) -> Option<(Finding, &'static str, &'static str)> {
+        if let Some(notice) = self.trusted_recovery_notice(now) { return Some(notice); }
         if let Some(notice) = self.recovery_notice(now) { return Some(notice); }
         if self.phase != Phase::Ready || self.peer_faults > 0 || self.ipc_slow { return None; }
+        if self.local_only && self.routes.iter().any(|r| r.kind == crate::RouteKind::Missing) {
+            return Some((Finding::Attention, text!("有成员暂时不可达", "A member is unreachable"),
+                text!("请在下方核对缺失路径和网卡。其他成员不会代转。", "Check missing paths and adapters below. Other members do not relay traffic.")));
+        }
         let points = self.trend_points(now);
         if let Some(health) = self.current_hook_health(now)
             && health.queued_packets > 0 && health.oldest_ms >= 2000
@@ -109,14 +191,14 @@ impl Snapshot {
             return Some((Finding::Attention, text!("游戏暂未取走新数据", "Game packets are pending"),
                 text!("请检查游戏是否暂停或正在加载。", "Check whether the game is paused or loading.")));
         }
-        let (secs, sent, received) = recent_traffic(points)?;
-        if self.recovery.recently_restored(now) && sent > 0 && received > 0 {
+        let (secs, sent, received) = recent_traffic(self.current_traffic(points))?;
+        if self.bidirectional_since_restore(now, sent, received) {
             return Some((Finding::Activity, text!("已重新观察到双向游戏收发", "Two-way game traffic observed again"),
                 text!("请在游戏中确认画面是否继续。", "Check whether gameplay is advancing.")));
         }
         if secs >= 3 && sent == 0 && received == 0
             && self.peers.iter().any(|p| !p.is_self && p.ready)
-            && self.last_pong_at.is_some_and(|at| now.saturating_duration_since(at) <= FRESH)
+            && (self.local_only || self.last_pong_at.is_some_and(|at| now.saturating_duration_since(at) <= FRESH))
             && self.current_hook_health(now).is_some_and(|h| h.queued_packets == 0)
         {
             return Some((Finding::Info, text!("暂无游戏收发", "No recent game traffic"),
@@ -137,9 +219,13 @@ impl SessionTrends {
         let previous = if s.trends.segment == segment { s.trends.points.as_slice() } else { &[] };
         let from = previous.partition_point(|p| now.saturating_duration_since(p.at) > WINDOW);
         let mut points = previous[from.max(previous.len().saturating_sub(60))..].to_vec();
-        let ready = s.phase == Phase::Ready && segment.local.is_some_and(|(_, epoch)| epoch != 0);
+        let ready = !s.ipc_recovering && segment.local.is_some_and(|(_, epoch)| epoch != 0)
+            && (s.phase == Phase::Ready || (s.trusted && s.relay_recovering));
         let counters = ready.then_some((s.sent, s.received));
         let rates = points.last().and_then(|last| {
+            if last.ipc_recoveries != s.ipc_recoveries
+                || s.recovery.restored_at().is_some_and(|at| last.at < at)
+            { return None; }
             let (sent, received) = counters?;
             let (old_sent, old_received) = last.counters?;
             let delta = now.checked_duration_since(last.at)?;
@@ -148,7 +234,8 @@ impl SessionTrends {
             Some((sent.checked_sub(old_sent)? as f32 / seconds,
                   received.checked_sub(old_received)? as f32 / seconds))
         });
-        let health = s.current_hook_health(now).filter(|_| ready);
+        let health = s.current_hook_health(now).filter(|_| ready
+            && s.recovery.restored_at().is_none_or(|at| s.hook_health_at.is_some_and(|stamp| stamp >= at)));
         let hook_at = health.and(s.hook_health_at);
         let members = s.peers.iter().filter(|p| !p.is_self).take(MAX_MEMBERS).map(|peer| {
             let path = s.path_diagnostics.peers.iter().find(|p| {
@@ -168,8 +255,25 @@ impl SessionTrends {
                 oldest_ms: p.oldest_ms,
                 failed: p.failed,
             });
+            let mut pair_rtt = [None; 2];
+            let mut pair_generation = [None; 2];
+            if let Some(pair) = s.pairs.iter().find(|p| p.member == peer.client_id)
+                && !pair.failed && now.saturating_duration_since(pair.sampled) <= FRESH
+            {
+                pair_generation = [pair.relay_generation, pair.direct_generation];
+                for (i, ms) in [pair.relay_rtt_ms, pair.direct_rtt_ms].into_iter().enumerate() {
+                    let valid = if i == 0 { !s.relay_recovering && !s.local_only }
+                        else { s.routes.iter().any(|r| r.client_id == peer.client_id && s.direct_available(r)) };
+                    if valid && pair_generation[i].is_some()
+                        && pair.evidence[i].3.is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(10))
+                    {
+                        pair_rtt[i] = ms;
+                    }
+                }
+            }
             MemberPoint {
                 id: peer.client_id, epoch: peer.game_epoch, probe_ms,
+                pair_rtt, pair_generation,
                 timed_out: path.is_some_and(|p| p.probe_timed_out),
                 timeouts: path.map(|p| p.probe_timeouts),
                 gaps: path.map(|p| p.flows.iter().map(|f| f.missing_window).sum()),
@@ -179,11 +283,13 @@ impl SessionTrends {
         points.push(TrendPoint {
             at: now,
             pong_at: s.last_pong_at,
-            relay_ms: s.last_pong_at.filter(|t| now.saturating_duration_since(*t) <= FRESH)
+            relay_recoveries: s.relay_recoveries,
+            relay_ms: s.last_pong_at.filter(|t| !s.local_only && !s.relay_recovering
+                && !s.recovery.awaiting_pong() && now.saturating_duration_since(*t) <= FRESH)
                 .and(s.ping_ms),
             sent_per_sec: rates.map(|(sent, _)| sent),
             received_per_sec: rates.map(|(_, received)| received),
-            members, counters, hook_at,
+            members, counters, hook_at, ipc_recoveries: s.ipc_recoveries,
         });
         Self { segment, points }
     }
@@ -372,7 +478,7 @@ impl MemberBrief {
                 Direction::Idle => (Finding::Info, text!("暂无游戏收发", "No game traffic")),
                 Direction::SendOnly => (Finding::Info, text!("仅本机入队发送", "Outgoing only")),
                 Direction::ReceiveOnly => (Finding::Info, text!("只有来包", "Incoming only")),
-                Direction::Both => (Finding::Activity, text!("双向游戏数据", "Two-way traffic")),
+                Direction::Both => (Finding::Activity, text!("本机有发送入队和来包", "Outgoing queued and incoming data")),
             }
         } else if member.probe_ms.is_some() {
             (Finding::Info, text!("探测有回应", "Probe answered"))
@@ -386,10 +492,28 @@ impl MemberBrief {
 impl SessionBrief {
     pub fn from_snapshot(s: &Snapshot, now: Instant) -> Self {
         let points = s.trend_points(now);
-        let attached = s.phase == Phase::Ready && !s.ipc_recovering && !s.relay_recovering;
+        let current = s.current_traffic(points);
+        let attached = !s.ipc_recovering && (s.phase == Phase::Ready
+            || (s.trusted && s.relay_recovering && s.peers.iter().any(|p| p.is_self && p.game_epoch != 0)));
         let mut peers = s.peers.iter().filter(|p| !p.is_self && s.can_sample());
         let members = peers.by_ref().take(MAX_MEMBERS)
-            .map(|p| MemberBrief::describe(p, points, attached, now)).collect::<Vec<_>>();
+            .map(|p| {
+                let mut brief = MemberBrief::describe(p, current, attached, now);
+                if s.trusted || s.local_only {
+                    brief.probe.clear();
+                    brief.history.clear();
+                    if s.pairs.iter().any(|pair| pair.member == p.client_id && pair.failed) {
+                        brief.finding = Finding::Interrupted;
+                        brief.status = text!("可靠投递中断", "Reliable delivery stopped");
+                    } else if s.routes.iter().any(|r| r.client_id == p.client_id && r.kind == crate::RouteKind::Missing) {
+                        brief.finding = Finding::Attention;
+                        brief.status = text!("路径暂不可用", "Path unavailable");
+                    } else if !p.ready && attached {
+                        brief.status = text!("等待游戏通路就绪", "Waiting for game path");
+                    }
+                }
+                brief
+            }).collect::<Vec<_>>();
         let omitted = peers.count();
         let coverage = if let (Some(first), Some(last)) = (points.first(), points.last()) {
             let span = last.at.duration_since(first.at).as_secs();
@@ -405,15 +529,20 @@ impl SessionBrief {
         let recovery = match (s.relay_recoveries, s.ipc_recoveries) {
             _ if s.phase == Phase::Stopped => String::new(),
             (0, 0) => String::new(),
+            (_, game) if s.local_only => text_format!("本机游戏通信恢复 {game} 次。", "Local game link restored {game} times."),
             (relay, game) => text_format!(
                 "本次启用后恢复过服务器连接 {relay} 次、本机游戏通信 {game} 次。请在游戏中确认进度。",
                 "Since start: {relay} Relay and {game} local game link recoveries. Check progress in the game."
             ),
         };
-        let relay = relay_window(points);
-        let recent = recent_traffic(points);
+        let relay = if s.local_only { String::new() } else { relay_window(current) };
+        let recent = recent_traffic(current);
         let (finding, title, action) = explain(s, now, &members, recent);
         let traffic = match recent {
+            Some((secs, sent, received)) if s.trusted || s.local_only => text_format!(
+                "近 {secs} 秒 · 逻辑发送入队 {sent} 包 · 写入本机游戏通信 {received} 包（不等于游戏已取走）",
+                "Last {secs}s · {sent} game packets queued to send · {received} written to game IPC (not necessarily read)"
+            ),
             Some((secs, sent, received)) => text_format!(
                 "近 {secs} 秒 · 游戏数据发出 {sent} 包，转给本机游戏 {received} 包",
                 "Last {secs}s · Sent {sent} game packets, forwarded {received} to the local game"
@@ -494,7 +623,7 @@ fn explain(s: &Snapshot, now: Instant, members: &[MemberBrief], recent: Option<(
             else { text!("连接已停止", "Connection stopped") },
             text!("请按「连接检查」中的提示处理。", "Follow the instructions in Checks."));
     }
-    if let Some(notice) = s.recovery_notice(now) {
+    if let Some(notice) = s.trusted_recovery_notice(now).or_else(|| s.recovery_notice(now)) {
         return notice;
     }
     if s.ipc_slow {
@@ -502,6 +631,8 @@ fn explain(s: &Snapshot, now: Instant, members: &[MemberBrief], recent: Option<(
             text!("先保留游戏，等待本地通信恢复。若仍卡住，请记录现场。", "Keep the game open while the local link recovers. Capture a freeze if it persists."));
     }
     match s.phase {
+        Phase::Connecting if s.local_only => return (Info, text!("正在建立本地入口", "Opening local entry"),
+            text!("等待本地监听与成员互证。请保持所选网卡在线。", "Waiting for the listener and peer authentication. Keep the selected adapter connected.")),
         Phase::Connecting => return (Info, text!("正在连接服务器", "Connecting to the Relay"),
             text!("正在等待服务器答复，还不能判断成员或游戏状态。", "Waiting for a reply. Peer and game status are not known yet.")),
         Phase::WaitingForGame | Phase::Attaching => return (Info,
@@ -521,19 +652,29 @@ fn explain(s: &Snapshot, now: Instant, members: &[MemberBrief], recent: Option<(
         return (Attention, text!("本机游戏接入端丢弃了部分来包", "Some incoming packets were dropped locally"),
             text!("先记录现场，核对本机取包和待读变化。本地丢弃与公网丢包是两回事。", "Capture the incident and check local reads and pending packets. Local drops are not Internet packet loss."));
     }
+    if s.local_only && s.routes.iter().any(|r| r.kind == crate::RouteKind::Missing) {
+        return (Attention, text!("部分本地路径不可用", "Some local paths are unavailable"),
+            text!("相关双方请核对网卡与路由。其他成员不会转发；需要中继时另建在线组。", "Check adapters and routes at both ends. Peers will not relay traffic. Create a separate online group if relay is needed."));
+    }
     if members.iter().any(|m| m.finding == Attention) {
         return (Attention, text!("部分成员的连接需要核对", "Check individual peer links"),
             text!("查看下方异常，请对应好友也记录现场。探测超时或窗口缺号不能单独证明丢包。", "Check the affected peers below and ask them to capture the incident. Probe timeouts or sequence gaps alone do not prove packet loss."));
     }
-    if s.recovery.recently_restored(now) && recent.is_some_and(|(_, sent, received)| sent > 0 && received > 0) {
+    if recent.is_some_and(|(_, sent, received)| s.bidirectional_since_restore(now, sent, received)) {
         return (Activity, text!("已重新观察到双向游戏收发", "Two-way game traffic observed again"),
             text!("请在游戏中确认画面是否继续。", "Check whether gameplay is advancing."));
     }
-    let (quality, reason) = crate::connection_quality(s, now);
-    if matches!(quality, crate::Quality::Abnormal | crate::Quality::Unstable) {
-        return (Attention, reason, text!("请记录现场并对照近期变化。通信恢复后仍需在游戏中确认进度。", "Capture the incident and compare recent samples. Check in-game progress after recovery."));
+    if !s.local_only && !s.trusted {
+        let (quality, reason) = crate::connection_quality(s, now);
+        if matches!(quality, crate::Quality::Abnormal | crate::Quality::Unstable) {
+            return (Attention, reason, text!("请记录现场并对照近期变化。通信恢复后仍需在游戏中确认进度。", "Capture the incident and compare recent samples. Check in-game progress after recovery."));
+        }
     }
     if !s.peers.iter().any(|p| !p.is_self && p.ready) {
+        if s.local_only {
+            return (Info, text!("等待本地伙伴接入", "Waiting for local peers"),
+                text!("请在线成员分享有效邀请。双方确认就绪后在原版大厅邀请。", "Share a valid invitation from a connected member. Invite in the original lobby once both ends are ready."));
+        }
         return (Info, text!("等待好友接入游戏", "Waiting for a friend's game"),
             text!("少了朋友？核对服务器与完整组码；已经同组的朋友还需要启动游戏。", "Check the server and full group code. Friends already in the group still need to launch the game."));
     }
@@ -555,6 +696,9 @@ fn explain(s: &Snapshot, now: Instant, members: &[MemberBrief], recent: Option<(
         Some((secs, 0, _)) | Some((secs, _, 0)) => (if secs < 3 { Info } else { Attention },
             text!("近期只观察到单向游戏数据", "Recent game traffic is one-way"),
             text!("请对照各成员的收发和游戏画面，单向活动不一定是故障。", "Compare individual traffic with what each player sees. One-way activity is not conclusive.")),
+        Some(_) if s.trusted || s.local_only => (Activity,
+            text!("有发送入队和本机来包", "Outgoing queued and incoming data"),
+            text!("入队不代表已写出或送达。请核对下方各成员的路径和游戏取包。", "Queueing is not a write or delivery. Check each peer’s path and game reads below.")),
         Some(_) => (Activity, text!("近期有游戏数据收发", "Game traffic observed in both directions"),
             text!("这是本机的收发总量，不代表每位好友均已进房或画面同步。", "These are local totals, not proof that every friend joined or that gameplay is in sync.")),
     }

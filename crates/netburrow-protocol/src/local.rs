@@ -82,18 +82,60 @@ impl Frames {
     pub fn usage(&self, peer: Option<(u64, u64)>) -> (usize, usize) {
         match peer {
             None => (self.packets, self.bytes),
-            Some(key) => self
-                .messages
-                .iter()
-                .filter_map(|m| match &m.message {
-                    Message::Data(p) if self.key(p) == key => Some(p.payload.len()),
-                    _ => None,
-                })
-                .fold((0, 0), |(n, b), v| (n + 1, b + v)),
+            Some(key) => self.matching_usage(|k| k == key),
         }
+    }
+    /// IPC 和旧协议用不同的远端代次。跨队列按同一账号合计，以免投影绕开单人上限。
+    pub fn account_usage(&self, account: u64) -> (usize, usize) {
+        self.matching_usage(|k| k.0 == account)
+    }
+    fn matching_usage(&self, matches: impl Fn((u64, u64)) -> bool) -> (usize, usize) {
+        self.messages.iter().filter_map(|m| match &m.message {
+            Message::Data(p) if matches(self.key(p)) => Some(p.payload.len()),
+            _ => None,
+        }).fold((0, 0), |(n, b), v| (n + 1, b + v))
     }
     pub fn packet_key(&self, p: &Packet) -> (u64, u64) {
         self.key(p)
+    }
+    /// 旧套接字上的实时消息只适用于当时，不随一次原会话恢复补送。
+    pub fn discard_lossy(&mut self) {
+        let before = self.packets;
+        self.messages.retain(|m| !matches!(&m.message, Message::Data(p) if p.send_type <= 1));
+        self.recount();
+        self.dropped += (before - self.packets) as u64;
+    }
+    /// 仅处理还没编号的 IPC 数据。已编号的旧窗口仍需在新名单屏障前按序消费。
+    pub fn retain_bindings(&mut self, peers: &[crate::Peer]) {
+        let current = |&(id, epoch): &(u64, u64)| {
+            peers.iter().any(|p| (p.steam_id, p.epoch) == (id, epoch))
+        };
+        let incoming = self.incoming;
+        self.messages.retain(|m| match &m.message {
+            Message::Data(p) => current(&if incoming { (p.from, p.source_epoch) } else { (p.to, p.target_epoch) }),
+            _ => true,
+        });
+        self.failed.retain(current);
+        self.faults.retain(current);
+        self.recount();
+    }
+    /// 只有新投递层仍保有完整消息，才能在 IPC 前等待。按来源限额而不从总量
+    /// 重复扣减预留：两个新版各占 512 条 / 2 MiB，仍容得下一个兼容端的完整
+    /// 3072 条 / 4 MiB 配额；三对新版也都能完成大包。旧调用仍用原满队列语义。
+    /// 调用方在同一把队列锁内立即 push_limited，不能以此代替最终接纳结果。
+    pub fn can_stage(&self, packet: &Packet, limits: Limits) -> bool {
+        let key = self.key(packet);
+        let epoch = if self.incoming { packet.target_epoch } else { packet.source_epoch };
+        if self.failed.contains(&key) || self.local_epoch.is_some_and(|e| e == 0 || e != epoch) {
+            // 隔离或过期交给正常入口拒绝，不能误当暂满。
+            return true;
+        }
+        let bytes = packet.payload.len();
+        let (n, b) = self.usage(Some(key));
+        self.packets < limits.packets
+            && self.bytes + bytes <= limits.bytes
+            && n < limits.peer_packets.min((DATA_PACKETS - PEER_PACKETS) / 2)
+            && b + bytes <= limits.peer_bytes.min((DATA_BYTES - PEER_BYTES) / 2)
     }
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
@@ -165,6 +207,11 @@ impl Frames {
         udp: bool,
         limits: Limits,
     ) -> Result<Admission, &'static str> {
+        // 逐对载荷、回执、授权及临时信令必须进入可撤销的独立出口，
+        // 既不能挤占旧的控制队列，也不能进入 IPC 或原会话重放窗口。
+        if matches!(message, Message::Online(_)) {
+            return Err("online frame outside protected transport");
+        }
         if let Message::Members(peers) = &message {
             self.failed
                 .retain(|(id, epoch)| peers.iter().any(|p| p.steam_id == *id && p.epoch == *epoch));

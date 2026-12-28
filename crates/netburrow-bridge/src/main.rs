@@ -1,14 +1,17 @@
 //! Run only by NetBurrow.app inside the selected CrossOver bottle.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #[cfg(windows)]
-#[path = "../mac_bridge/component.rs"]
+#[path = "../../netburrow-core/src/mac_bridge/component.rs"]
 mod component;
 #[cfg(windows)]
-#[path = "../mac_bridge/wire.rs"]
+#[path = "../../netburrow-core/src/mac_bridge/wire.rs"]
 mod wire;
 
 #[cfg(windows)]
-use netburrow_core::process::{self, GameProcess, ProcessMonitor, ProcessState};
+#[path = "../../netburrow-core/src/process.rs"]
+mod process;
+#[cfg(windows)]
+use process::{GameProcess, ProcessMonitor, ProcessState};
 #[cfg(windows)]
 use std::{
     io,

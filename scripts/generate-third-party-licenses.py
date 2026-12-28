@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Collect notices for every registry package in Cargo.lock (Python 3.11+).
 
-Uses local Cargo sources. Missing crate-level licenses are read from the upstream
-repository at the commit recorded in .cargo_vcs_info.json, never from HEAD.
+Uses local Cargo sources. Missing crate-level licenses are read from upstream
+at the crate VCS commit or the version-specific pins below, never from HEAD.
 Run from any directory; --check compares without changing the checked-in report.
 """
 
@@ -42,9 +42,18 @@ UPSTREAM_FILES = {
     "madsmtm/objc2": ("LICENSE.txt", "LICENSE.md"),
     "aclysma/profiling": ("LICENSE-APACHE", "LICENSE-MIT"),
     "velopack/velopack": ("LICENSE",),
+    "sancane/precis": ("LICENSE",),
+    "retep998/winapi-rs": ("LICENSE-APACHE", "LICENSE-MIT"),
 }
-# This crate omits .cargo_vcs_info.json; the official 1.2.161 tag resolves here.
-UPSTREAM_COMMITS = {("velopack", "1.2.161"): "92d6a1c91716729d449034df5c50307dcce39493"}
+UPSTREAM_COMMITS = {
+    ("velopack", "1.2.161"): "92d6a1c91716729d449034df5c50307dcce39493",
+    # 两份 GNU 导入库缺少 VCS 记录；该上游提交把两份清单都设为 0.4.0。
+    ("winapi-i686-pc-windows-gnu", "0.4.0"): "9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa",
+    ("winapi-x86_64-pc-windows-gnu", "0.4.0"): "9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa",
+    # 发布包内 VCS 提交在上游不可读，固定到各自版本声明的提交，仅用于取仓库根许可。
+    ("precis-core", "0.1.11"): "8b3739983d6865319512cf8b8e864432933975ea",
+    ("precis-profiles", "0.1.13"): "6edd1e5423f593f75e89a3da87bd1e9e80b003ed",
+}
 
 
 def fetch(url):
@@ -239,7 +248,7 @@ def generate(registry):
         "Apple target supplement: locked registry sources and the SPDX terms noted below.",
         f"Cargo.lock SHA256: {hashlib.sha256(lock).hexdigest()}",
         f"Inventory: {len(packages)} locked third-party packages; {len(documents)} distinct notice texts.",
-        f"Upstream supplement: {upstream_packages} packages, using recorded source commits.",
+        f"Upstream supplement: {upstream_packages} packages, using pinned upstream commits.",
         f"Embedded Khronos XML notices: {embedded_notices} occurrences (identical texts deduplicated).",
         "",
         "SCOPE",
@@ -248,14 +257,14 @@ def generate(registry):
         "binary links it. NetBurrow workspace crates are covered by LICENSE separately.",
         "Notices are copied from downloaded crate sources and, where omitted by crate",
         "packaging, official upstream repositories at .cargo_vcs_info.json commits",
-        "or the exact release-tag commits pinned in the generator.",
+        "or version-specific commits pinned in the generator for license retrieval.",
         "Embedded default font notices and Khronos registry notices are included.",
         "SPDX expressions below are upstream declarations, not replacement license text.",
         "Alternative licenses remain alternatives; copying all supplied texts does not",
         "elect every alternative. In particular, r-efi offers MIT/Apache-2.0 as",
         "alternatives to LGPL, and r-efi or other optional packages need not be linked.",
         "Font licenses and Unicode data licenses are separate from Rust code licenses.",
-        "Two packages do not ship standalone notices: dispatch 0.2.0 (MIT) and",
+        "Two packages use supplemental standard terms: dispatch 0.2.0 (MIT) and",
         "hexf-parse 0.2.1 (CC0-1.0). For these entries the standard license terms",
         "are supplied from SPDX License List Data v3.27.0, not attributed to upstream.",
         "This document does not grant rights to Steam, game assets, user-selected fonts,",

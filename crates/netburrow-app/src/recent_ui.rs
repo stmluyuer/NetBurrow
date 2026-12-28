@@ -8,6 +8,21 @@ fn generated_group_notice() -> &'static str {
 }
 
 impl NetBurrowApp {
+    fn misplaced_group(&mut self, input: &str) -> bool {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if let Some(hint) = netburrow_core::p2p_settings::misplaced(input) {
+                self.settings.group.clear();
+                self.preflight_report = None;
+                self.notice = Some(hint.to_owned());
+                return true;
+            }
+            false
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        { self.try_lan_invite(input) }
+    }
+
     fn edit_group_code(&mut self, group: String) {
         self.settings.group = group;
         // 编辑或粘贴后，不能把本机生成的提示当作新输入的授权状态。
@@ -25,8 +40,10 @@ impl NetBurrowApp {
         if !self.connection_editable() {
             return;
         }
-        let changed_server = self.settings.server != recent.server;
-        self.settings.server = recent.server.clone();
+        #[cfg(any(windows, target_os = "macos"))]
+        if !self.p2p.recent_visible(recent) { return; }
+        let changed_server = !self.trusted_online() && self.settings.server != recent.server;
+        if !self.trusted_online() { self.settings.server = recent.server.clone(); }
         self.settings.group = recent.group.clone();
         self.view.history_open = false;
         self.notice = Some(if changed_server {
@@ -60,6 +77,9 @@ impl NetBurrowApp {
     }
 
     fn group_status(&self) -> &'static str {
+        if self.client.is_some() && self.last_snapshot.trusted && self.last_snapshot.relay_recovering {
+            return netburrow_core::text!("正在恢复中继", "Restoring relay");
+        }
         if self.preflight.as_ref().is_some_and(|pending| pending.settings.same_connection(&self.settings)) {
             return netburrow_core::text!("检查中…", "Checking…");
         }
@@ -143,12 +163,16 @@ impl NetBurrowApp {
                     // Leave exactly enough room for the three 34 px icon buttons that follow.
                     let icons_width = 3.0 * (34.0 + ui.spacing().item_spacing.x);
                     let mut input = self.settings.group.clone();
+                    #[cfg(any(windows, target_os = "macos"))]
+                    let editor_id = egui::Id::new(("group-code", self.p2p.editor_generation));
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    let editor_id = egui::Id::new("group-code");
                     let response = ui
                         .add_enabled_ui(enabled, |ui| {
                             ui.add_sized(
                                 [ui.available_width() - icons_width, 36.0],
                                 egui::TextEdit::singleline(&mut input)
-                                    .id(egui::Id::new("group-code"))
+                                    .id(editor_id)
                                     .font(egui::FontId::proportional(16.0))
                                     .frame(egui::Frame::NONE)
                                     .vertical_align(egui::Align::Center)
@@ -163,7 +187,7 @@ impl NetBurrowApp {
                     }
                     if response.changed() {
                         let pasted = lan_ui::pasted_invite(ui, &response);
-                        if self.try_lan_invite(pasted.as_deref().unwrap_or(&input)) {
+                        if self.misplaced_group(pasted.as_deref().unwrap_or(&input)) {
                             response.surrender_focus();
                             self.view.history_open = false;
                         } else {
@@ -183,7 +207,7 @@ impl NetBurrowApp {
                         if widgets::icon_button(ui, icons::Action::Paste, netburrow_core::text!("粘贴组码", "Paste group code")).clicked() {
                             match clipboard::read_text() {
                                 Ok(group) => {
-                                    if !self.try_lan_invite(&group) {
+                                    if !self.misplaced_group(&group) {
                                         self.edit_group_code(group);
                                     }
                                     self.view.history_open = false;
@@ -223,6 +247,8 @@ impl NetBurrowApp {
             .iter()
             .enumerate()
             .filter(|(_, r)| {
+                #[cfg(any(windows, target_os = "macos"))]
+                if !self.p2p.recent_visible(r) { return false; }
                 r.group.to_lowercase().contains(&filter)
                     || r.server.to_lowercase().contains(&filter)
             })
@@ -266,7 +292,7 @@ impl NetBurrowApp {
                 ui.set_width(field.response.rect.width() - 16.0);
                 ui.label(RichText::new(netburrow_core::text!("最近使用", "Recent groups")).font(bold(15.0)));
                 if records.is_empty() {
-                    ui.small(if self.settings.recent_connections.is_empty() {
+                    ui.small(if self.settings.recent_connections.is_empty() || filter.is_empty() {
                         netburrow_core::text!("暂无记录", "No recent groups")
                     } else {
                         netburrow_core::text!("无匹配记录", "No matching groups")
@@ -278,17 +304,21 @@ impl NetBurrowApp {
                         for (position, (index, recent)) in records.iter().enumerate() {
                             ui.push_id(index, |ui| {
                                 let selected = self.view.history_selection == Some(position);
+                                #[cfg(any(windows, target_os = "macos"))]
+                                let server = self.p2p.recent_label(recent);
+                                #[cfg(not(any(windows, target_os = "macos")))]
+                                let server = &recent.server;
                                 let label = format!(
                                     "{}{}\n{}",
                                     if recent.group == self.settings.group
-                                        && recent.server == self.settings.server
+                                        && server == self.settings.server.as_str()
                                     {
                                         netburrow_core::text!("当前 · ", "Current · ")
                                     } else {
                                         ""
                                     },
                                     recent.group,
-                                    recent.server
+                                    server
                                 );
                                 let response = ui.add_sized(
                                     [ui.available_width(), 48.0],

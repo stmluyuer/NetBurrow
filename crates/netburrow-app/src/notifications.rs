@@ -14,11 +14,19 @@ pub struct Notifications {
     previous: Phase,
     last_ready: Option<Instant>,
     last_warning: Option<Instant>,
+    original_recovery: Option<netburrow_core::Finding>,
     lan: LanFacts,
     lan_warning: Option<Instant>,
 }
 
 impl Notifications {
+    pub fn reset_original(&mut self) {
+        self.previous = Phase::Stopped;
+        self.original_recovery = None;
+        self.last_ready = None;
+        self.last_warning = None;
+    }
+
     pub fn reset_lan(&mut self) {
         self.lan = LanFacts::default();
         self.lan_warning = None;
@@ -91,7 +99,46 @@ impl Notifications {
         Some(Notification { title: netburrow_core::text!("NetBurrow LAN 扩展", "NetBurrow LAN extension"), body, warning })
     }
 
+    pub fn update_original(&mut self, phase: Phase, snapshot: &netburrow_core::Snapshot, enabled: bool, now: Instant) -> Option<Notification> {
+        if phase != Phase::Stopped && let Some((finding, title, body)) = snapshot.trusted_recovery_notice(now) {
+            // 游戏可一直处于 Ready。独立观察中继失联和最后一条短授权直连的失效，
+            // 避免反复提示或恢复后再弹一次“本机游戏已接入”。
+            self.previous = phase;
+            let previous = self.original_recovery.replace(finding);
+            if !enabled || previous == Some(finding) { return None; }
+            let escalated = previous == Some(netburrow_core::Finding::Attention)
+                && finding == netburrow_core::Finding::Interrupted;
+            if !escalated && self.last_warning.is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(30)) {
+                return None;
+            }
+            self.last_warning = Some(now);
+            return Some(Notification { title, body, warning: true });
+        }
+        if self.original_recovery.is_some() && snapshot.trusted
+            && matches!(phase, Phase::Ready | Phase::WaitingForGame | Phase::Attaching)
+        {
+            // 确认重新入组和实际收到新心跳是两步；都不能直接宣告对局恢复。
+            self.previous = phase;
+            if snapshot.recovery.awaiting_pong() || snapshot.relay_recovering { return None; }
+            self.original_recovery = None;
+            if enabled && snapshot.last_pong_at.is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(3)) {
+                return Some(Notification {
+                    title: netburrow_core::text!("NetBurrow · 安全中继已恢复", "NetBurrow · Secure relay restored"),
+                    body: if snapshot.ipc_recovering {
+                        netburrow_core::text!("本机游戏通信仍在恢复，请先保留游戏。", "Your local game link is still recovering. Keep the game open.")
+                    } else {
+                        netburrow_core::text!("请在工具中核对各成员的路径，再在游戏内确认进度。", "Check each peer’s path in NetBurrow and confirm progress in the game.")
+                    },
+                    warning: false,
+                });
+            }
+            return None;
+        }
+        self.update(phase, enabled, now)
+    }
+
     pub fn update(&mut self, phase: Phase, enabled: bool, now: Instant) -> Option<Notification> {
+        self.original_recovery = None;
         let previous = std::mem::replace(&mut self.previous, phase);
         if !enabled || previous == phase {
             return None;

@@ -21,6 +21,14 @@ pub fn choose_lan_config() -> Result<Option<String>, String> {
     )
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+pub fn choose_trusted_config() -> Result<Option<String>, String> {
+    choose_file(
+        "NetBurrow (*.txt; *.json)\0*.txt;*.json\0\0",
+        netburrow_core::text!("导入 steam-server.txt 或可信 JSON 配置", "Import steam-server.txt or trusted JSON configuration"),
+    )
+}
+
 #[cfg(windows)]
 fn choose_file(filter: &str, title: &str) -> Result<Option<String>, String> {
     use windows_sys::Win32::UI::{Controls::Dialogs::*, WindowsAndMessaging::GetForegroundWindow};

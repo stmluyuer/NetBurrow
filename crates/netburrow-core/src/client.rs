@@ -8,6 +8,44 @@ use std::{
 pub(crate) mod client_log;
 pub(crate) use client_log::peer_diagnostic_lines;
 
+#[cfg(any(windows, target_os = "macos"))]
+mod request;
+#[cfg(any(windows, target_os = "macos"))]
+pub use request::{StartRequest, Room, Cancellation};
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use request::probe_request;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteKind {
+    Legacy, Compatible, Relay, Lan, VirtualLan, Internet, Direct, Checking, Missing,
+}
+
+impl RouteKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => crate::text!("原中继 · 未加密", "Legacy relay · unencrypted"),
+            Self::Compatible => crate::text!("兼容中继 · 旧段未加密", "Compatible relay · legacy leg unencrypted"),
+            Self::Relay => crate::text!("安全中继", "TLS relay"),
+            Self::Lan => crate::text!("局域网直连", "LAN direct"),
+            Self::VirtualLan => crate::text!("经虚拟网卡直连", "Virtual adapter direct"),
+            Self::Internet => crate::text!("公网直连", "Internet direct"),
+            Self::Direct => crate::text!("直连", "Direct"),
+            Self::Checking => crate::text!("正在尝试直连", "Checking direct path"),
+            Self::Missing => crate::text!("暂无可用路径", "No path available"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MemberRoute {
+    pub client_id: u64,
+    /// 可用的候选类型。实际游戏收发方向以 PairSnapshot 为准。
+    pub kind: RouteKind,
+    pub allowed: bool,
+    pub ready: bool,
+    pub note: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
     #[default]
@@ -41,6 +79,16 @@ impl PeerInfo {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub mode: ConnectionMode,
+    pub batch: u64,
+    pub trusted: bool,
+    pub local_only: bool,
+    pub smart: bool,
+    pub policy_revision: u64,
+    pub room_notice: Option<String>,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub local_invite: Option<crate::LocalInvitation>,
+    pub routes: Vec<MemberRoute>,
+    pub pairs: Vec<crate::pairs::PairSnapshot>,
     pub relay_recovering: bool,
     /// 只在当前会话收到恢复邀请后确认；未收到不代表服务器不支持。
     pub relay_recovery_negotiated: bool,
@@ -114,6 +162,11 @@ impl Snapshot {
     fn clear_relay(&mut self) {
         self.clear_latency();
         self.peers.clear();
+        self.routes.clear();
+        self.pairs.clear();
+        self.room_notice = None;
+        #[cfg(any(windows, target_os = "macos"))]
+        { self.local_invite = None; }
         self.path_diagnostics = Default::default();
         self.relay_recovering = false;
         self.relay_recovery_negotiated = false;
@@ -129,13 +182,13 @@ pub(crate) fn probe_relay(settings: &Settings) -> Result<(), String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|error| crate::text_format!("无法启动自检：{error}", "Cannot start checks: {error}"))?;
+            .map_err(|_| crate::text!("无法启动连接自检。请检查系统资源并重试。", "Cannot start connection checks. Check available system resources and retry.").to_owned())?;
         runtime.block_on(runtime::probe(settings))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = settings;
-        Err(crate::text!("自检仅支持 Windows", "Checks require Windows").into())
+        Err(crate::text!("此平台不支持桌面连接自检。", "Desktop connection checks are not supported on this platform.").into())
     }
 }
 fn change(shared: &Shared, update: impl FnOnce(&mut Snapshot)) {
@@ -166,6 +219,10 @@ fn status(shared: &Shared, phase: Phase, detail: impl Into<String>) {
 
 pub struct Client {
     stop: tokio::sync::watch::Sender<bool>,
+    #[cfg(any(windows, target_os = "macos"))]
+    policy: tokio::sync::watch::Sender<crate::mesh::Policy>,
+    #[cfg(any(windows, target_os = "macos"))]
+    renew: tokio::sync::mpsc::Sender<()>,
     state: Shared,
     worker: Option<JoinHandle<()>>,
 }
@@ -179,6 +236,14 @@ impl Client {
     }
 
     pub fn start(settings: Settings) -> Result<Self, String> {
+        Self::start_inner(settings, #[cfg(any(windows, target_os = "macos"))] None)
+    }
+
+    fn start_inner(settings: Settings, #[cfg(any(windows, target_os = "macos"))] request: Option<StartRequest>) -> Result<Self, String> {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(request) = &request { request.validate()?; } else { settings.validate()?; }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        settings.validate()?;
         client_log::record(
             "INFO",
             "enable",
@@ -187,13 +252,12 @@ impl Client {
                 settings.transport, settings.allow_late_hook
             ),
         );
-        settings.validate()?;
         #[cfg(not(any(windows, target_os = "macos")))]
-        return Err(crate::text!("NetBurrow 客户端仅支持 Windows", "NetBurrow client requires Windows").into());
+        return Err(crate::text!("此平台不支持 NetBurrow 桌面客户端。", "NetBurrow Desktop is not supported on this platform.").into());
         #[cfg(any(windows, target_os = "macos"))]
         {
             let directory = std::env::current_exe()
-                .map_err(|e| e.to_string())?
+                .map_err(|_| crate::text!("无法定位程序目录，请重新解压完整应用。", "Cannot locate the application folder. Extract the full package again."))?
                 .parent()
                 .ok_or(crate::text!("程序目录不可用", "Application folder is unavailable"))?
                 .to_owned();
@@ -210,6 +274,24 @@ impl Client {
             }
             let (stop, stopped) = tokio::sync::watch::channel(false);
             let state = Arc::new(Mutex::new(Snapshot::default()));
+            #[cfg(any(windows, target_os = "macos"))]
+            let (policy, changes, renew) = {
+                let initial = request.as_ref().map_or(
+                    crate::mesh::Policy { revision: 1, smart: false }, StartRequest::policy);
+                let (policy, rx) = tokio::sync::watch::channel(initial);
+                let (renew, invitations) = tokio::sync::mpsc::channel(1);
+                if let Some(r) = &request {
+                    change(&state, |s| {
+                        s.batch = r.batch;
+                        s.local_only = matches!(r.room, Room::Local { .. });
+                        s.trusted = matches!(r.room, Room::Trusted { .. });
+                        s.smart = initial.smart;
+                        s.policy_revision = initial.revision;
+                        s.phase = Phase::Connecting;
+                    });
+                }
+                (policy, request::Changes { policy: rx, renew: invitations }, renew)
+            };
             let shared = state.clone();
             let worker = std::thread::Builder::new()
                 .name("netburrow-client".into())
@@ -219,18 +301,23 @@ impl Client {
                         .enable_all()
                         .build()
                     {
-                        Ok(runtime) => runtime.block_on(runtime::run(
-                            settings,
-                            directory,
-                            stopped,
-                            shared.clone(),
-                        )),
+                        Ok(runtime) => runtime.block_on(async {
+                            #[cfg(any(windows, target_os = "macos"))]
+                            if let Some(request) = request.filter(|r| !matches!(r.room, Room::Legacy)) {
+                                return runtime::mesh_session::run(request, directory, changes, stopped, shared).await;
+                            }
+                            runtime::run(settings, directory, stopped, shared).await
+                        }),
                         Err(_) => status(&shared, Phase::Failed, crate::text!("无法启动客户端运行环境", "Cannot start the client runtime")),
                     }
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| crate::text!("无法启动联机线程，请检查系统资源并重新启用联机。", "Cannot start the connection worker. Check system resources and enable the connection again."))?;
             Ok(Self {
                 stop,
+                #[cfg(any(windows, target_os = "macos"))]
+                policy,
+                #[cfg(any(windows, target_os = "macos"))]
+                renew,
                 state,
                 worker: Some(worker),
             })
@@ -242,7 +329,14 @@ impl Client {
         if matches!(snapshot.phase, Phase::Stopped | Phase::Failed | Phase::RestartRequired) {
             return snapshot;
         }
-        if snapshot.relay_recovering {
+        if snapshot.relay_recovering && snapshot.trusted {
+            snapshot.detail = if snapshot.ipc_recovering {
+                crate::text!("正在分别恢复安全中继和本机游戏接入。", "Restoring TLS relay and local game access independently.")
+            } else {
+                crate::text!("正在恢复安全中继。只有原许可尚有效的既有直连可暂时继续。", "Restoring TLS relay. Only established direct paths with valid leases can continue briefly.")
+            }.into();
+            if snapshot.ipc_recovering { snapshot.phase = Phase::Attaching; }
+        } else if snapshot.relay_recovering {
             snapshot.phase = Phase::Connecting;
             snapshot.detail = if snapshot.recovery.waiting_for_release() {
                 crate::text!("已联系到服务器，正在恢复原连接。请先保留游戏。", "Server reached. Restoring the original connection. Keep the game open.")
@@ -294,6 +388,8 @@ mod component;
 #[cfg(any(windows, target_os = "macos"))]
 mod runtime {
     use super::*;
+    pub(super) mod mesh_session;
+    mod legacy;
     use crate::client_io::{Budget, Mailbox, Writer as SocketWriter, reader_resumable as socket_reader};
     use super::client_log::{NetworkNote, note, record as log};
     use crate::{
@@ -333,7 +429,7 @@ mod runtime {
         local::{IPC_TIMEOUT, IPC_WARNING},
     };
     #[cfg(windows)]
-    use {crate::process::ProcessMonitor, std::{io::Read, process::{Child, Stdio}}};
+    use {crate::process::ProcessMonitor, std::process::{Child, Stdio}};
     #[cfg(target_os = "macos")]
     use crate::mac_bridge::{Bridge, ProcessMonitor};
 
@@ -347,6 +443,29 @@ mod runtime {
         NoGame,
     }
     impl GameSource {
+        fn open(settings: &Settings, directory: PathBuf, _stop: &watch::Receiver<bool>, _state: &Shared) -> Result<Self, String> {
+            #[cfg(windows)]
+            { Ok(Self::Local { path: PathBuf::from(settings.game_path.trim()), directory }) }
+            #[cfg(target_os = "macos")]
+            {
+                status(_state, Phase::Connecting, crate::text!(
+                    "正在检查 CrossOver 游戏环境…", "Checking the CrossOver game environment…"
+                ));
+                Bridge::open(settings, &directory, _stop).map(Self::Bottle)
+            }
+        }
+
+        fn check(&self) -> Result<(), &'static str> {
+            match self {
+                #[cfg(target_os = "macos")]
+                Self::Bottle(bridge) => bridge.check(),
+                #[cfg(windows)]
+                Self::Local { .. } => Ok(()),
+                #[cfg(test)]
+                Self::NoGame => Ok(()),
+            }
+        }
+
         fn find(&self) -> io::Result<Vec<GameProcess>> {
             match self {
                 #[cfg(windows)]
@@ -987,8 +1106,10 @@ mod runtime {
             if let Some(h)=hook.as_mut() {
                 h.bound=false;
                 h.acknowledged=false;
-                self.send(&Message::Bind {steam_id:h.steam_id,epoch:h.epoch}).await?;
-                // Rejoining the Relay does not reset failed peers in the same game instance.
+                if h.ready {
+                    self.send(&Message::Bind {steam_id:h.steam_id,epoch:h.epoch}).await?;
+                }
+                // 已公布的旧关系由调用方在交接前撤下；不要让尚未解除隔离的包入队。
                 for &(peer,epoch) in &h.failed {
                     for queue in [&self.writer.queue,&self.events.tcp,&self.events.udp] {queue.fail_peer(peer,epoch);}
                 }
@@ -1016,7 +1137,7 @@ mod runtime {
             match self.process_monitor.exit_code() {
                 Ok(Some(code)) => log("INFO", "game process exited", &format!("pid={} exit_code=0x{code:08X}", self.game.pid)),
                 Ok(None) => {},
-                Err(error) => log("WARN", "game process exit status", &format!("pid={} unavailable: {error}", self.game.pid)),
+                Err(error) => log("WARN", "game process exit status", &format!("unavailable: {:?}", error.kind())),
             }
             #[cfg(target_os = "macos")]
             self.process_monitor.stop_helper();
@@ -1155,14 +1276,7 @@ mod runtime {
     }
 
     fn launch(game: GameProcess, source: &GameSource, port: u16) -> io::Result<Launch> {
-        log(
-            "INFO",
-            "inject",
-            &format!(
-                "launch helper for pid={} created={}",
-                game.pid, game.created
-            ),
-        );
+        log("INFO", "inject", "starting the game helper");
         let nonce = random_token()?;
         let epoch = random_epoch()?;
         #[cfg(windows)]
@@ -1171,7 +1285,7 @@ mod runtime {
             #[cfg(windows)]
             GameSource::Local {directory, ..} => {
                 let monitor = ProcessMonitor::open(&game)?;
-                helper = Some(component::start(directory, &game, port, epoch, &nonce, Stdio::piped())?);
+                helper = Some(component::start(directory, &game, port, epoch, &nonce, Stdio::null())?);
                 monitor
             }
             #[cfg(target_os = "macos")]
@@ -1268,22 +1382,28 @@ mod runtime {
         stop: watch::Receiver<bool>,
         state: Shared,
     ) {
-        #[cfg(windows)]
-        let source = GameSource::Local {path: PathBuf::from(settings.game_path.trim()), directory};
-        #[cfg(target_os = "macos")]
-        let source = {
-            status(&state, Phase::Connecting, crate::text!(
-                "正在检查 CrossOver 游戏环境…", "Checking the CrossOver game environment…"
-            ));
-            match Bridge::open(&settings, &directory, &stop) {
-                Ok(bridge) => GameSource::Bottle(bridge),
-                Err(error) => {
-                    status(&state, if *stop.borrow() { Phase::Stopped } else { Phase::Failed }, error);
-                    return;
-                }
+        let source = match GameSource::open(&settings, directory, &stop, &state) {
+            Ok(source) => source,
+            Err(error) => {
+                status(&state, if *stop.borrow() { Phase::Stopped } else { Phase::Failed }, error);
+                return;
             }
         };
         run_session(settings, source, stop, state).await;
+    }
+
+    fn game_baseline(settings: &Settings, source: &GameSource) -> Result<HashSet<(u32, u64)>, String> {
+        // 停止联机并不卸载已接入的组件。不要在切房后再次初始化仍存活的进程。
+        let allow_late_hook = settings.allow_late_hook && !steam_hooked_game_running();
+        let games = source.find().map_err(|_| crate::text!(
+            "无法读取当前用户的游戏进程", "Cannot list the current user's game processes"
+        ).to_owned())?;
+        let seen: HashSet<_> = games.into_iter().filter(|_| !allow_late_hook)
+            .map(|g| (g.pid, g.created)).collect();
+        log("INFO", "process baseline", &format!(
+            "excluded_running_processes={} allow_late_hook={allow_late_hook}", seen.len()
+        ));
+        Ok(seen)
     }
 
     async fn run_session(
@@ -1308,38 +1428,20 @@ mod runtime {
             }
         };
         let port = listener.local_addr().unwrap().port();
-        // 停止联机并不卸载同瓶中已接入的组件。实验性接入也不得重复启动它。
-        let allow_late_hook = settings.allow_late_hook
-            && !(cfg!(target_os = "macos") && steam_hooked_game_running());
-        let mut seen: HashSet<(u32, u64)> = match source.find() {
-            // Opt-in changes only the initial baseline. Every attempted process is still
-            // recorded below, so reconnects cannot reinitialize the same loaded Hook.
-            Ok(games) => games
-                .into_iter()
-                .filter(|_| !allow_late_hook)
-                .map(|g| (g.pid, g.created))
-                .collect(),
-            Err(_) => {
-                status(&state, Phase::Failed, crate::text!("无法读取当前用户的游戏进程", "Cannot list the current user's game processes"));
+        let mut seen = match game_baseline(&settings, &source) {
+            Ok(seen) => seen,
+            Err(reason) => {
+                status(&state, Phase::Failed, reason);
                 return;
             }
         };
-        log(
-            "INFO",
-            "process baseline",
-            &format!(
-                "excluded_running_processes={} allow_late_hook={}",
-                seen.len(),
-                allow_late_hook
-            ),
-        );
         status(&state, Phase::Connecting, crate::text!("正在连接服务器…", "Connecting to server…"));
         while !*stop.borrow() {
             let result = tokio::select! { biased; _ = stop.changed() => break, result = Network::connect(settings.server.trim(), group, settings.transport) => result };
             let mut network = match result {
                 Ok(n) => n,
                 Err(error) => {
-                    log("WARN", "relay connect", &error.to_string());
+                    log("WARN", "relay connect", &format!("kind={:?} os_error={:?}", error.kind(), error.raw_os_error()));
                     if let Some(failure) = RelayFailure::from_error(&error) {
                         change(&state, Snapshot::clear_relay);
                         let hint = failure.hint();
@@ -1380,7 +1482,7 @@ mod runtime {
                 let _ = network.writer.drain().await;
             }
             if let Err(error) = &result {
-                log("ERROR", "connection ended", &error.to_string());
+                log("ERROR", "connection ended", &format!("kind={:?} os_error={:?}", error.kind(), error.raw_os_error()));
             }
             if *stop.borrow() {
                 break;
@@ -1438,6 +1540,7 @@ mod runtime {
         let mut pending: Option<Launch> = None;
         let mut hook: Option<Hook> = None;
         let mut peers = Vec::<Peer>::new();
+        let mut legacy = legacy::Projection::default();
         let mut clock = interval(Duration::from_millis(250));
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let since = Instant::now();
@@ -1472,7 +1575,13 @@ mod runtime {
                             disconnect_hook(&mut hook, &mut pending, network).await;
                             status(state, Phase::WaitingForGame, crate::text!("游戏已退出，等待从 Steam 启动", "Game exited. Start it again from Steam"));
                         }
+                        if matches!(&recovery, RelayRecovery::Rejoined(_)) && let Some(h) = &mut hook {
+                            legacy.retire(h)?;
+                        }
                         let rejoined=network.finish_recovery(recovery,&mut hook).await?;
+                        if hook.as_ref().is_some_and(|h| h.ready && !h.bound) {
+                            legacy.waiting_for_bind();
+                        }
                         let mut local_failure = false;
                         change(state, |s| {
                             s.relay_recoveries += 1;
@@ -1515,7 +1624,7 @@ mod runtime {
                                 peers = members;
                                 // 原会话可能先重放旧成员屏障。仍按原顺序交给下游，但本机观测不能把
                                 // 已退出游戏的通路重新算到当前窗口，也不能在旧代上启动新探测。
-                                let current_binding = hook.as_ref().is_some_and(|h| peers.iter().any(|p|
+                                let current_binding = hook.as_ref().is_some_and(|h| h.ready && peers.iter().any(|p|
                                     p.client_id == network.client_id && p.steam_id == h.steam_id && p.epoch == h.epoch
                                 ));
                                 network.diagnostics.members(network.client_id, if current_binding { &peers } else { &[] });
@@ -1531,13 +1640,25 @@ mod runtime {
                                         PeerInfo { client_id:p.client_id, game_epoch, steam_id, ready:steam_id != 0, is_self,
                                             status:previous.and_then(|p| p.status.clone()), status_updated:previous.and_then(|p| p.status_updated) }
                                     }).collect();
+                                    s.routes = s.peers.iter().filter(|p| !p.is_self).map(|p| MemberRoute {
+                                        client_id: p.client_id, kind: RouteKind::Legacy, ready: p.ready, allowed: false,
+                                        note: crate::text!("原服务器不支持新版逐对投递和直连。", "Legacy server: no pair delivery or direct paths.").into(),
+                                    }).collect();
                                 });
                                 if let Some(h) = hook.as_mut() {
                                     let was_bound = h.bound;
                                     h.bound = current_binding;
                                     if h.bound && !was_bound { network.udp_bound = false; network.bind_udp().await?; }
-                                    h.send(&Message::Members(peers.clone())).await?;
-                                    if h.ready && h.bound && !h.acknowledged { h.send(&Message::IpcReady).await?; h.acknowledged = true; status(state, Phase::Ready, crate::text!("本机游戏已接入。等好友也接入后，再在游戏中邀请。", "Your game is connected. Once your friends are connected too, invite them in-game.")); }
+                                    if h.bound {
+                                        legacy.bound(h, &peers)?;
+                                        if !h.acknowledged {
+                                            if !matches!(h.writer.send(Message::IpcReady)?, netburrow_protocol::local::Admission::Queued) {
+                                                return Err(io::Error::other("IPC readiness barrier rejected"));
+                                            }
+                                            h.acknowledged = true;
+                                            status(state, Phase::Ready, crate::text!("本机游戏已接入。等好友也接入后，再在游戏中邀请。", "Your game is connected. Once your friends are connected too, invite them in-game."));
+                                        }
+                                    }
                                     if !h.bound && h.acknowledged { return Err(io::Error::other("Relay unbound current game")); }
                                 }
                             }
@@ -1568,11 +1689,11 @@ mod runtime {
                             }
                             Some(NetworkEvent::Tcp(Message::Data(packet))) => {
                                 network.diagnostics.receive(&packet, false);
-                                deliver(packet, false, &peers, &mut hook, state).await?;
+                                legacy.incoming(packet, false, &mut hook)?;
                             }
                             Some(NetworkEvent::Udp(packet)) => {
                                 network.diagnostics.receive(&packet, true);
-                                deliver(packet, true, &peers, &mut hook, state).await?;
+                                legacy.incoming(packet, true, &mut hook)?;
                             }
                             Some(NetworkEvent::Tcp(Message::Pong(FAST_RESUME_OFFER))) => {
                                 if !network.fast_resume {
@@ -1604,7 +1725,7 @@ mod runtime {
                             Some(NetworkEvent::UdpBound) if network.udp.is_some() => { network.udp_bound = true; log("INFO", "udp", "endpoint bound; unreliable packets may use UDP"); }
                             Some(NetworkEvent::UdpBound)=>{},
                             Some(NetworkEvent::Tcp(Message::IpcPeerFault {peer,epoch})) => {
-                                if peers.iter().any(|p|p.steam_id==peer && p.epoch==epoch) {
+                                if let Some(epoch) = legacy.to_hook(peer, epoch) {
                                     if let Some(h)=hook.as_mut() { h.fail_peer(peer,epoch)?; }
                                 }
                             }
@@ -1672,10 +1793,10 @@ mod runtime {
                             candidate=None;
                             if let Some(Ok(Ok(mut h))) = accepted {
                                 if hook.is_some() || pending.as_ref().is_none_or(|p|p.epoch!=h.epoch) {continue;}
-                                log("INFO", "ipc", "Hook hello identity verified; requesting Relay game binding");
+                            log("INFO", "ipc", "Hook hello verified; waiting for game readiness");
                                 h.received_base=state.lock().unwrap_or_else(|p|p.into_inner()).received;
                                 h.udp_received_base=state.lock().unwrap_or_else(|p|p.into_inner()).udp_received;
-                                network.send(&Message::Bind { steam_id: h.steam_id, epoch: h.epoch }).await?;
+                            legacy = legacy::Projection::default();
                                 change(state, Snapshot::clear_game);
                                 hook = Some(h);
                             } else {
@@ -1703,20 +1824,28 @@ mod runtime {
                         match message {
                             Some(Ok(Message::IpcReady)) => {
                                 log("INFO", "hook ready", "received adapter readiness; awaiting/confirming Relay binding");
-                                if let Some(h) = hook.as_mut() {
+                                if let Some(h) = hook.as_mut() && !h.ready {
+                                    // 即使旧 Relay 会立即公布绑定，也只能在本机可收后才请求公布。
                                     h.ready = true;
-                                    if h.bound && !h.acknowledged { h.send(&Message::IpcReady).await?; h.acknowledged = true; status(state, Phase::Ready, crate::text!("本机游戏已接入。等好友也接入后，再在游戏中邀请。", "Your game is connected. Once your friends are connected too, invite them in-game.")); }
+                                    network.send(&Message::Bind { steam_id: h.steam_id, epoch: h.epoch }).await?;
+                                    legacy.waiting_for_bind();
                                 }
                             }
-                            Some(Ok(Message::Data(packet))) => {
+                            Some(Ok(Message::Data(mut packet))) => {
                                 if let Some(h) = hook.as_ref() {
-                                    if h.acknowledged && !h.failed.contains(&(packet.to,packet.target_epoch)) && packet.from == h.steam_id && packet.source_epoch == h.epoch && peers.iter().any(|p| p.steam_id == packet.to && p.epoch == packet.target_epoch && p.steam_id != 0) {
+                                    if h.acknowledged && !h.failed.contains(&(packet.to,packet.target_epoch)) && packet.from == h.steam_id && packet.source_epoch == h.epoch
+                                        && let Some(epoch) = legacy.to_wire(packet.to, packet.target_epoch) {
+                                        packet.target_epoch = epoch;
                                         network.packet(packet).await?;
                                     }
                                 }
                             }
                             Some(Ok(Message::IpcHealth(mut health))) => {
-                                health.peers.retain(|h|peers.iter().any(|p|p.steam_id==h.peer && p.epoch==h.epoch));
+                                health.peers.retain_mut(|item| {
+                                    let Some(epoch) = legacy.to_wire(item.peer, item.epoch) else { return false };
+                                    item.epoch = epoch;
+                                    true
+                                });
                                 let now = std::time::Instant::now();
                                 change(state, |s| {
                                     if let Some(previous_at) = s.hook_health_at
@@ -1729,19 +1858,19 @@ mod runtime {
                                 });
                             }
                             Some(Ok(Message::IpcPeerFault {peer,epoch})) => {
-                                if peers.iter().any(|p|p.steam_id==peer && p.epoch==epoch) {
+                                if let Some(wire_epoch) = legacy.to_wire(peer, epoch) {
                                     if let Some(h)=hook.as_mut() {h.fail_peer(peer,epoch)?;}
-                                    network.writer.queue.fail_peer(peer,epoch);
-                                    network.events.tcp.fail_peer(peer,epoch);
-                                    network.events.udp.fail_peer(peer,epoch);
+                                    network.writer.queue.fail_peer(peer,wire_epoch);
+                                    network.events.tcp.fail_peer(peer,wire_epoch);
+                                    network.events.udp.fail_peer(peer,wire_epoch);
                                     log("WARN","peer fault","one peer session failed; other peers and Relay remain active");
                                 }
                             }
-                            Some(Ok(Message::Diagnostic(text))) => { log("INFO", "hook", &text); change(state, |s| { s.logs.push(text); if s.logs.len() > 64 { s.logs.remove(0); } }); },
+                            Some(Ok(Message::Diagnostic(_))) => log("INFO", "hook", "component diagnostic received"),
                             Some(Ok(Message::Ping(value))) => { if let Some(h) = hook.as_mut() { h.send(&Message::Pong(value)).await?; } }
                             ended @ (Some(Ok(Message::Stop)) | Some(Err(_)) | None) => {
                                 let recover=match &ended {Some(Ok(Message::Stop))=>false,Some(Err(e))=>recoverable(e),_=>true};
-                                if let Some(Err(error)) = ended { log("ERROR", "ipc disconnected", &error.to_string()); }
+                                if let Some(Err(error)) = ended { log("ERROR", "ipc disconnected", &format!("kind={:?}", error.kind())); }
                                 else { log("INFO", "ipc disconnected", "Hook stopped or reader channel closed"); }
                                 if recover {
                                     network.sample(hook.as_ref());
@@ -1772,10 +1901,14 @@ mod runtime {
                                 ).await?);
                             }
                         }
-                        while let Some((peer,epoch))=network.writer.queue.fault() { if let Some(h)=hook.as_mut() {h.fail_peer(peer,epoch)?;} }
+                        while let Some((peer,epoch))=network.writer.queue.fault() {
+                            if let Some(h) = hook.as_mut() && let Some(epoch) = legacy.to_hook(peer, epoch) {
+                                h.fail_peer(peer, epoch)?;
+                            }
+                        }
                         let ipc_error=hook.as_ref().filter(|h|h.recovering_since.is_none()).and_then(|h|h.writer.check().err().or_else(||(h.input.age()>=IPC_TIMEOUT).then(||io::Error::new(io::ErrorKind::TimedOut,"IPC liveness deadline"))));
                         if let Some(error)=ipc_error {
-                            log("ERROR","ipc interrupted",&error.to_string());
+                            log("ERROR","ipc interrupted",&format!("kind={:?}", error.kind()));
                             if recoverable(&error) {if let Some(h)=hook.as_mut(){h.interrupt(state).await;}}
                             else {disconnect_hook(&mut hook,&mut pending,network).await;status(state,Phase::RestartRequired,crate::text!("游戏接入无法恢复，请重开游戏", "Game connection cannot recover. Restart the game"));}
                         }
@@ -1828,11 +1961,7 @@ mod runtime {
                             continue;
                         }
                         #[cfg(target_os = "macos")]
-                        if let Err(error) = match source {
-                            GameSource::Bottle(bridge) => bridge.check(),
-                            #[cfg(test)]
-                            GameSource::NoGame => Ok(()),
-                        } {
+                    if let Err(error) = source.check() {
                             status(state, Phase::Failed, error);
                             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "CrossOver observer failed"));
                         }
@@ -1870,19 +1999,19 @@ mod runtime {
                             if let Some(child) = p.helper.as_mut() {
                                 if let Some(exit) = child.try_wait()? {
                                     log("INFO", "helper exit", &format!("code={:?} elapsed_ms={}", exit.code(), p.since.elapsed().as_millis()));
-                                    let mut child = p.helper.take().unwrap();
+                                    p.helper = None;
                                     if !exit.success() {
-                                        let mut diagnostic = String::new();
-                                        if let Some(stderr) = child.stderr.take() { let _ = stderr.take(2048).read_to_string(&mut diagnostic); }
-                                        log("ERROR", "helper", &diagnostic);
-                                        change(state, |s| { s.logs.push(diagnostic.trim().to_owned()); if s.logs.len()>64 {s.logs.remove(0);} });
+                                    log("ERROR", "helper", "game helper reported a failure; see local component diagnostics");
                                         disconnect_hook(&mut hook, &mut pending, network).await;
                                         status(state, Phase::RestartRequired, crate::text!("Hook 加载失败。请完整解压程序、检查安全软件拦截及日志，再从 Steam 重开游戏。", "Hook failed to load. Extract the complete package, check security software and logs, then restart the game from Steam."));
                                         continue;
                                     }
                                 }
                             }
-                            if p.since.elapsed() > Duration::from_secs(35) && !hook.as_ref().is_some_and(|h| h.acknowledged) {
+                        if relay_recovery.is_none() && hook.as_ref().is_some_and(|h| h.ready && !h.bound) && legacy.timed_out() {
+                            disconnect_hook(&mut hook, &mut pending, network).await;
+                            status(state, Phase::RestartRequired, crate::text!("旧服务器未确认本次游戏绑定，请检查服务器并重开游戏。", "The legacy server did not confirm this game binding. Check the server and restart the game."));
+                        } else if p.since.elapsed() > Duration::from_secs(35) && !hook.as_ref().is_some_and(|h| h.ready) {
                                 disconnect_hook(&mut hook, &mut pending, network).await;
                                 status(state, Phase::RestartRequired, crate::text!("游戏接入超时。请确认使用受支持的忏悔+版本，查看日志并从 Steam 重开。", "Game connection timed out. Check that your Repentance+ version is supported, review the logs, and restart from Steam."));
                             }
@@ -1894,7 +2023,7 @@ mod runtime {
                                 seen.insert(key);
                                 match launch(game, source, port) {
                                     Ok(value) => { pending = Some(value); status(state, Phase::Attaching, crate::text!("已检测到游戏，正在接入…", "Game detected. Connecting…")); }
-                                    Err(error) => { log("ERROR", "helper launch", &error.to_string()); status(state, Phase::RestartRequired, crate::text!("无法启动注入器，请检查文件权限并重开游戏", "Cannot start the injector. Check file permissions and restart the game")); },
+                                    Err(error) => { log("ERROR", "helper launch", &format!("kind={:?}", error.kind())); status(state, Phase::RestartRequired, crate::text!("无法启动注入器，请检查文件权限并重开游戏", "Cannot start the injector. Check file permissions and restart the game")); },
                                 }
                             }
                         } else if seen.is_empty() && hook.is_none() {
@@ -1980,30 +2109,58 @@ mod runtime {
         }
     }
 
-    async fn deliver(
+    enum Handoff {
+        Legacy { udp: bool },
+        #[cfg(any(windows, target_os = "macos"))]
+        Compatible,
+        #[cfg(any(windows, target_os = "macos"))]
+        Pair,
+    }
+
+    /// 调用方持有会话循环唯一的 &mut Hook。接纳结果与逐对水位在同一轮同步提交。
+    fn admit_to_hook(
         mut packet: Packet,
-        udp: bool,
+        origin: Handoff,
         peers: &[Peer],
         hook: &mut Option<Hook>,
-        state: &Shared,
-    ) -> io::Result<()> {
-        if let Some(h) = hook.as_mut() {
-            if h.acknowledged
-                && !h.failed.contains(&(packet.from, packet.source_epoch))
-                && packet.to == h.steam_id
-                && packet.target_epoch == h.epoch
-                && peers.iter().any(|p| {
-                    p.steam_id == packet.from && p.epoch == packet.source_epoch && p.steam_id != 0
-                })
-            {
-                packet.delivery = None;
-                if let Err(error) = h.writer.send_data(Message::Data(packet), udp) {
-                    h.writer.report_failure(error);
+    ) -> crate::pairs::Acceptance {
+        use crate::pairs::Acceptance;
+        use netburrow_protocol::local::Admission;
+        let Some(h) = hook.as_mut() else { return Acceptance::Expired; };
+        if packet.to != h.steam_id || packet.target_epoch != h.epoch ||
+            !peers.iter().any(|p| p.steam_id != 0 && p.steam_id == packet.from && p.epoch == packet.source_epoch)
+        {
+            return Acceptance::Expired;
+        }
+        if h.failed.contains(&(packet.from, packet.source_epoch)) { return Acceptance::Failed; }
+        if !h.acknowledged { return Acceptance::Deferred; }
+        packet.delivery = None;
+        let result = match origin {
+            Handoff::Legacy { udp } => h.writer.send_data(Message::Data(packet), udp).map(Some),
+            #[cfg(any(windows, target_os = "macos"))]
+            Handoff::Compatible => h.writer.stage_compat(packet).map(Some),
+            #[cfg(any(windows, target_os = "macos"))]
+            Handoff::Pair => {
+                if h.recovering_since.is_some() || h.writer.check().is_err() {
+                    return Acceptance::Deferred;
                 }
-                let _ = state; // Actual socket completion is counted by the writer task.
+                h.writer.stage(packet)
+            }
+        };
+        match result {
+            Ok(Some(Admission::Queued)) => Acceptance::Queued,
+            Ok(Some(Admission::Dropped)) => Acceptance::Dropped,
+            Ok(Some(Admission::PeerFailed(peer, epoch))) => {
+                let _ = h.fail_peer(peer, epoch);
+                Acceptance::Failed
+            }
+            Ok(None) => Acceptance::Deferred,
+            Err(error) => {
+                let transient = recoverable(&error);
+                h.writer.report_failure(error);
+                if transient { Acceptance::Deferred } else { Acceptance::Failed }
             }
         }
-        Ok(())
     }
 
     #[cfg(test)]

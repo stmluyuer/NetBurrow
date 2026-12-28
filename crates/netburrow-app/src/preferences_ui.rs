@@ -67,13 +67,19 @@ impl NetBurrowApp {
                 }
             });
             widgets::section(ui, netburrow_core::text!("网络", "Network"), |ui| {
-                ui.label(RichText::new(netburrow_core::text!("传输方式", "Transport")).size(13.0).color(pal().muted));
+                ui.label(RichText::new(if cfg!(any(windows, target_os = "macos")) {
+                    netburrow_core::text!("原有服务器 · 中继传输偏好", "Legacy server · Relay transport")
+                } else {
+                    netburrow_core::text!("传输方式", "Transport")
+                }).size(13.0).color(pal().muted));
                 widgets::segmented(ui, &mut draft.transport, &[
                     (Transport::Tcp, netburrow_core::text!("TCP（推荐）", "TCP (recommended)")),
                     (Transport::Udp, netburrow_core::text!("UDP 优先", "Prefer UDP")),
                 ]);
                 ui.label(
-                    RichText::new(if draft.transport == Transport::Udp {
+                    RichText::new(if cfg!(any(windows, target_os = "macos")) {
+                        netburrow_core::text!("只影响旧中继，可靠消息始终用 TCP。可信入口使用 TLS；直连许可在首页设置。", "Only affects legacy relay. Reliable traffic uses TCP. Trusted entries use TLS. Set direct permission on Home.")
+                    } else if draft.transport == Transport::Udp {
                         netburrow_core::text!("可靠消息仍使用 TCP", "Reliable messages still use TCP")
                     } else {
                         netburrow_core::text!("兼容性最好，适合大多数网络", "Most compatible; works on most networks")

@@ -6,6 +6,8 @@ param(
     [switch]$CrossOver,
     [switch]$KeepVersion,
     [switch]$Offline,
+    [ValidatePattern('^[0-9a-f]{8}$')]
+    [string]$BuildTag,
     [ValidatePattern('^[a-z0-9][a-z0-9-]{0,31}$')]
     [string]$PackageLabel,
     [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')]
@@ -69,6 +71,17 @@ if (-not $cargo) {
 if (-not $cargo) { throw 'Rust not found. Install Rust with the MSVC toolchain; see README.md.' }
 $distRoot = Join-Path $repoRoot '.local\dist'
 $targetRoot = Join-Path $repoRoot '.local\target'
+$base = 'local'
+if ((Test-Path -LiteralPath (Join-Path $repoRoot '.git')) -and (Get-Command git.exe -ErrorAction SilentlyContinue)) {
+    $base = git.exe rev-parse --short=8 HEAD
+    if ($LASTEXITCODE -ne 0 -or $base -notmatch '^[0-9a-f]{8,40}$') { throw '无法读取当前构建基线。' }
+}
+if ($BuildTag) {
+    if ($SkipBuild) { throw '新的构建批次不能复用旧二进制。' }
+    # 同版本返工也隔离暂存区、更新包和独立 Relay 目录，不挪走或替换前一批。
+    $distRoot = Join-Path $distRoot ($base + '+' + $BuildTag)
+    if (Test-Path -LiteralPath $distRoot) { throw '本地构建批次已存在，请指定新的 BuildTag。' }
+}
 $clientBuildArgs = @()
 if ($CrossOver) {
     # 试用包和正式包不能共用 -SkipBuild 记录，否则同版本可能打错渲染后端。
@@ -241,6 +254,7 @@ $signBinary = Join-Path $targetRoot 'x86_64-pc-windows-msvc\release\sign-update.
 $injectorBinary = Join-Path $targetRoot 'i686-pc-windows-msvc\release\netburrow-injector.exe'
 $hookDll = Join-Path $targetRoot 'i686-pc-windows-msvc\release\netburrow_hook.dll'
 $buildRecord = Join-Path $targetRoot 'package-build.json'
+if ($BuildTag) { $buildRecord = Join-Path $distRoot 'package-build.json' }
 if ($null -ne $releaseManifestJson) {
     # Validate the signing pair before changing versions or replacing release files.
     Invoke-Cargo build --release --locked --target-dir $targetRoot --target x86_64-pc-windows-msvc -p netburrow-app --bin sign-update
@@ -262,12 +276,8 @@ if (-not $SkipBuild) {
     # Refresh workspace package versions in Cargo.lock without updating dependencies.
     Invoke-Cargo metadata --format-version 1 | Out-Null
     # 同一源码基线下也可能多次试打包。不要把尚未提交的工作树冒充成纯提交版本。
-    $base = 'local'
-    if ((Test-Path -LiteralPath (Join-Path $repoRoot '.git')) -and (Get-Command git.exe -ErrorAction SilentlyContinue)) {
-        $base = git.exe rev-parse --short=8 HEAD
-        if ($LASTEXITCODE -ne 0) { throw '无法读取当前构建基线。' }
-    }
-    $buildId = $base + '+' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $suffix = if ($BuildTag) { $BuildTag } else { [Guid]::NewGuid().ToString('N').Substring(0, 8) }
+    $buildId = $base + '+' + $suffix
     $previousBuildId = $env:NETBURROW_BUILD_ID
     try {
         $env:NETBURROW_BUILD_ID = $buildId
@@ -349,6 +359,7 @@ if ($ClientOnly) {
 Remove-DistItem $relayStage
 Remove-DistItem $relayZip
 New-Item -ItemType Directory -Force -Path $relayStage | Out-Null
+[IO.File]::WriteAllText((Join-Path $relayStage 'BUILD.txt'), "NetBurrow Relay source $Version`nBuild: $buildId`n", [Text.UTF8Encoding]::new($false))
 $relayManifest = @'
 [workspace]
 resolver = "3"
@@ -369,6 +380,7 @@ serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.150"
 quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring"] }
 rcgen = { version = "=0.14.8", default-features = false, features = ["ring"] }
 base64 = "=0.23.1"
 subtle = "=2.6.1"

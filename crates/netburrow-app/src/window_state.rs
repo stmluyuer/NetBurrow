@@ -66,9 +66,7 @@ mod native {
         // Keep workspace coordinates end-to-end. Windows relocates a saved window
         // that is off-screen after a resolution or monitor configuration change.
         if unsafe { SetWindowPlacement(hwnd, &placement) } == 0 {
-            return Err(netburrow_core::text_format!("无法恢复窗口位置：{}", "Could not restore window position: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(netburrow_core::text!("无法恢复窗口位置。请手动调整窗口。", "Could not restore the window position. Reposition the window manually.").into());
         }
         Ok(())
     }

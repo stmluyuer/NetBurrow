@@ -36,6 +36,8 @@ impl Session {
 
 struct State {
     frames: Frames,
+    barriers: (usize, usize),
+    handoff: Charge,
     closed: bool,
     error: Option<io::Error>,
     active: Instant,
@@ -43,6 +45,63 @@ struct State {
     replay_since: Option<Instant>,
     sample: IoSample,
 }
+
+#[derive(Default, Clone, Copy)]
+struct Charge {
+    bytes: usize,
+    source: Option<((u64, u64), usize)>,
+}
+
+impl Charge {
+    fn of(message: &Message) -> Self {
+        if !netburrow_protocol::replayable(message) { return Self::default(); }
+        match message {
+            Message::Data(p) => Self {
+                bytes: netburrow_protocol::tcp_data_len(p),
+                source: Some(((p.from, p.source_epoch), p.payload.len())),
+            },
+            _ => Self { bytes: encode(message).map_or(MAX_FRAME, |b| b.len()), source: None },
+        }
+    }
+}
+
+struct Staging {
+    total: (usize, usize),
+    peer: (usize, usize),
+    compatible: bool,
+}
+
+impl Staging {
+    fn adjust(&self, state: &State, p: &netburrow_protocol::Packet, limits: &mut Limits) {
+        use netburrow_protocol::local::{DATA_BYTES, DATA_PACKETS, PEER_BYTES, PEER_PACKETS};
+        // 未确认、已排队和出队尚未编号三段共用 4096 帧 / 8 MiB；屏障按实际内帧
+        // 计量，另保留一轮控制槽。投递给 Hook 的所有游戏包都已经移除 Delivery。
+        const CONTROLS: usize = 64;
+        const CONTROL_BYTES: usize = 128 * 1024;
+        let header = netburrow_protocol::tcp_data_len(p) - p.payload.len();
+        let headers = (state.frames.usage(None).0 + 1) * header;
+        let other_frames = self.total.0 + state.barriers.0 + usize::from(state.handoff.bytes != 0) + CONTROLS;
+        let other_bytes = self.total.1 + state.barriers.1 + state.handoff.bytes + CONTROL_BYTES + headers;
+        limits.packets = limits.packets.saturating_sub(other_frames);
+        if other_bytes > limits.bytes { limits.packets = 0; }
+        limits.bytes = limits.bytes.saturating_sub(other_bytes);
+        let mut peer = self.peer;
+        if let Some((id, bytes)) = state.handoff.source && id == (p.from, p.source_epoch) {
+            peer.0 += 1;
+            peer.1 += bytes;
+        }
+        if !self.compatible {
+            // 最多两个新版来源与一个旧来源共存时，旧来源仍有自己原来的预算。
+            limits.peer_packets = limits.peer_packets.min((DATA_PACKETS - PEER_PACKETS - CONTROLS) / 2);
+            limits.peer_bytes = limits.peer_bytes.min(
+                (DATA_BYTES - PEER_BYTES - CONTROL_BYTES - DATA_PACKETS * header) / 2,
+            );
+        }
+        limits.peer_packets = limits.peer_packets.saturating_sub(peer.0);
+        limits.peer_bytes = limits.peer_bytes.saturating_sub(peer.1);
+    }
+}
+
 impl State {
     fn discarded(&mut self, bytes: usize) {
         self.sample.discarded_packets += 1;
@@ -76,6 +135,7 @@ impl State {
     }
 
     fn finish_write(&mut self, now: Instant) {
+        self.handoff = Charge::default();
         if let Some(start) = self.writing_since.take() {
             self.sample.write_elapsed(start, now);
         }
@@ -107,7 +167,17 @@ pub(crate) struct Mailbox {
 impl Mailbox {
     pub fn reopen(&self) {
         let mut s=self.state.lock().unwrap_or_else(|p|p.into_inner());
+        let before = s.frames.usage(None);
+        s.frames.discard_lossy();
+        s.removed_since(before);
         s.closed=false;s.error=None;s.active=Instant::now();
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn retain_bindings(&self, peers: &[netburrow_protocol::Peer]) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let before = state.frames.usage(None);
+        state.frames.retain_bindings(peers);
+        state.removed_since(before);
     }
     #[cfg(test)]
     pub fn new(by_source: bool) -> Self {
@@ -116,6 +186,8 @@ impl Mailbox {
     pub fn with_budget(by_source: bool, budget: Budget) -> Self {
         let state = Arc::new(Mutex::new(State {
             frames: Frames::new(by_source),
+            barriers: (0, 0),
+            handoff: Charge::default(),
             closed: false,
             error: None,
             active: Instant::now(),
@@ -138,6 +210,11 @@ impl Mailbox {
         self.post_tagged(message, false)
     }
     fn post_tagged(&self, message: Message, udp: bool) -> io::Result<Admission> {
+        self.post_inner(message, udp, None).map(|v| v.expect("ordinary admission"))
+    }
+    fn post_inner(
+        &self, message: Message, udp: bool, staging: Option<Staging>,
+    ) -> io::Result<Option<Admission>> {
         let queues = self.budget.0.lock().unwrap_or_else(|p| p.into_inner());
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed {
@@ -159,26 +236,37 @@ impl Mailbox {
             {
                 let other = queue.lock().unwrap_or_else(|p| p.into_inner());
                 let (count, bytes) = other.frames.usage(None);
-                let (peer_count, peer_bytes) = other.frames.usage(Some(key));
+                let (peer_count, peer_bytes) = other.frames.account_usage(key.0);
                 limits.packets = limits.packets.saturating_sub(count);
                 limits.bytes = limits.bytes.saturating_sub(bytes);
                 limits.peer_packets = limits.peer_packets.saturating_sub(peer_count);
                 limits.peer_bytes = limits.peer_bytes.saturating_sub(peer_bytes);
             }
+            // 新版可靠记录仍在逐对层，给旧端留出空间；检查和接纳共用同一预算锁。
+            if let Some(staging) = staging {
+                staging.adjust(&state, p, &mut limits);
+                if !staging.compatible && !state.frames.can_stage(p, limits) {
+                    return Ok(None);
+                }
+            }
             Some((p.payload.len(), state.frames.usage(None), state.frames.dropped))
         } else {
             None
         };
+        let charge = Charge::of(&message);
         let result = state
             .frames
             .push_limited(message, udp, limits)
             .map_err(io::Error::other);
         if let (Some((bytes, before, drops)), Ok(admission)) = (game, &result) {
             state.admission(*admission, bytes, before, drops);
+        } else if charge.bytes != 0 && matches!(result, Ok(Admission::Queued)) {
+            state.barriers.0 += 1;
+            state.barriers.1 += charge.bytes;
         }
         drop(state);
         self.notify.notify_one();
-        result
+        result.map(Some)
     }
     fn observed(&self) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).active = Instant::now();
@@ -289,11 +377,17 @@ impl Mailbox {
                 }
                 if let Some((message, udp, queued_at)) = state.frames.pop_timed() {
                     let now = Instant::now();
+                    let charge = Charge::of(&message);
+                    if charge.bytes != 0 && charge.source.is_none() {
+                        state.barriers.0 -= 1;
+                        state.barriers.1 -= charge.bytes;
+                    }
                     // 入口交给主循环、出口开始写都在这里计一次；心跳和控制帧不稀释游戏包分布。
                     if matches!(message, Message::Data(_)) {
                         state.sample.dequeued(queued_at, now);
                     }
                     if !faults {
+                        state.handoff = charge;
                         state.writing_since = Some(now);
                     }
                     return Some(Ok((message, udp)));
@@ -346,6 +440,27 @@ impl Writer {
     }
     pub fn send(&self, message: Message) -> io::Result<Admission> {
         self.send_data(message, false)
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn stage(&self, packet: netburrow_protocol::Packet) -> io::Result<Option<Admission>> {
+        self.check()?;
+        self.stage_ipc(packet, false)
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn stage_compat(&self, packet: netburrow_protocol::Packet) -> io::Result<Admission> {
+        if !self.session.enabled() { self.check()?; }
+        self.stage_ipc(packet, true).map(|v| v.expect("compatibility admission"))
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    fn stage_ipc(&self, packet: netburrow_protocol::Packet, compatible: bool) -> io::Result<Option<Admission>> {
+        // 与 completed / take_sample 保持同一锁序，窗口确认与队列接纳只能二选一先发生。
+        let window = self.session.window.lock().unwrap_or_else(|p| p.into_inner());
+        let usage = Staging {
+            total: (window.pending_len(), window.pending_bytes()),
+            peer: window.pending_for((packet.from, packet.source_epoch)),
+            compatible,
+        };
+        self.queue.post_inner(Message::Data(packet), false, Some(usage))
     }
     pub fn take_sample(&self) -> IoSample {
         let mut window = self.session.window.lock().unwrap_or_else(|p| p.into_inner());
@@ -424,9 +539,15 @@ fn spawn_writer(mut socket:OwnedWriteHalf,input:Mailbox,done:Arc<AtomicU64>,udp_
                 };
                 let (bytes, sequence) = if session.enabled() && netburrow_protocol::replayable(&message) {
                     let body = encode(&message)?;
-                    let sequence = session.window.lock().unwrap_or_else(|p| p.into_inner())
-                        .retain(body.clone())
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("resume buffer exhausted: {e}")))?;
+                    let retained = body.clone();
+                    let sequence = {
+                        let mut window = session.window.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut state = input.state.lock().unwrap_or_else(|p| p.into_inner());
+                        let sequence = window.retain_tagged(retained, state.handoff.source)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("resume buffer exhausted: {e}")))?;
+                        state.handoff = Charge::default();
+                        sequence
+                    };
                     (encode(&Message::SessionFrame { sequence, body })?, Some(sequence))
                 } else {
                     (encode(&message)?, None)
@@ -495,6 +616,10 @@ fn reader_inner(mut socket:impl AsyncRead+Unpin+Send+'static,queue:Mailbox,ipc:b
                             Ok(true)
                         })();
                         match result {Ok(false)=>continue,Ok(true)=>{},Err(e)=>{queue.close(Some(e));return;}}
+                    }
+                    if matches!(message, Message::Online(_)) {
+                        queue.close(Some(io::Error::other("secure session frame on incompatible stream")));
+                        return;
                     }
                     if !ipc
                         && matches!(
