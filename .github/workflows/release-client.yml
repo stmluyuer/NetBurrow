@@ -75,10 +75,7 @@ jobs:
           rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check signed updates, cache integrity, and game guard
-        run: cargo test --locked --target x86_64-pc-windows-msvc -p netburrow-app --bin NetBurrow update_package::tests
-      - name: Install pinned Velopack CLI
-        if: steps.signing.outputs.available == 'true'
-        run: dotnet tool install vpk --version 1.2.161 --tool-path .local/tools/velopack
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p netburrow-app --bin NetBurrow -- update_package::tests install::archive::
       - name: Prepare release notes
         if: steps.signing.outputs.available == 'true'
         run: python scripts/github-release.py notes

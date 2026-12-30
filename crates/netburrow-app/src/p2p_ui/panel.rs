@@ -89,8 +89,8 @@ impl NetBurrowApp {
             note(
                 ui,
                 tr!(
-                    "每人运行新版 NetBurrow。只使用所选物理或虚拟网卡的合规私网地址，不走公网中继或 STUN。仍从 Steam 原版大厅加入，无需 Isaac LAN。",
-                    "Everyone needs this version of NetBurrow. Local only uses eligible private addresses on the selected LAN or VPN, without a public relay or STUN. Join through the original Steam lobby, not Isaac LAN."
+                    "每人运行新版 NetBurrow。只使用所选物理或虚拟网卡的合规私网地址，不走公网中继或 STUN。仍从 Steam 原版大厅加入。",
+                    "Everyone needs this version of NetBurrow. Local only uses eligible private addresses on the selected LAN or VPN, without a public relay or STUN. Join through the original Steam lobby."
                 ),
             );
         }

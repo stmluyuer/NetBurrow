@@ -27,6 +27,8 @@ enum Completed {
     Restored(Option<CheckedRelease>),
     #[cfg(windows)]
     Prepared(super::update_package::PreparedUpdate),
+    #[cfg(windows)]
+    RedownloadRequired(String),
 }
 #[derive(Default, PartialEq, Eq)]
 pub enum Activity { #[default] Idle, Checking, Restoring, Downloading, Preparing }
@@ -40,6 +42,9 @@ pub struct UpdateCheck {
     pub result: Option<Result<CheckedRelease, String>>,
     pub action_error: Option<String>,
     pub downloaded: bool,
+    // 新检查结果与已下载包可以不同；网络失败或再检查不能丢失原包身份。
+    #[cfg(windows)]
+    cached: Option<super::update_package::SignedRelease>,
     #[cfg(windows)]
     prepared: Option<super::update_package::PreparedUpdate>,
 }
@@ -85,11 +90,14 @@ impl UpdateCheck {
         });
     }
     #[cfg(windows)]
-    pub fn prepare_install(&mut self) {
+    pub fn prepare_install(&mut self, cancel: crate::install::CancelInstall) {
         if self.is_busy() || !self.downloaded { return; }
         let Some(checked) = self.checked() else { return; };
-        self.work(Activity::Preparing, move || {
-            super::update_package::prepare(&checked).map(Completed::Prepared)
+        use super::update_package::PrepareError;
+        self.work(Activity::Preparing, move || match super::update_package::prepare(&checked, cancel) {
+            Ok(prepared) => Ok(Completed::Prepared(prepared)),
+            Err(PrepareError::Redownload(error)) => Ok(Completed::RedownloadRequired(error)),
+            Err(PrepareError::Retry(error)) => Err(error),
         });
     }
     #[cfg(windows)]
@@ -106,20 +114,41 @@ impl UpdateCheck {
         self.progress = None;
         match result {
             Ok(Completed::Checked(checked)) => {
-                if cfg!(target_os = "macos") || !self.downloaded || self.newer_release().is_none_or(|old| old.version != checked.release.version) { self.downloaded = false; }
+                #[cfg(windows)]
+                {
+                    self.downloaded = checked.comparison == Ordering::Greater
+                        && self.cached.as_ref().is_some_and(|cached| cached.same_package(&checked.signed));
+                }
+                #[cfg(not(windows))]
+                { self.downloaded = false; }
                 self.result = Some(Ok(checked));
             }
             #[cfg(not(target_os = "macos"))]
-            Ok(Completed::Restored(Some(checked))) => { self.result = Some(Ok(checked)); self.downloaded = true; }
+            Ok(Completed::Restored(Some(checked))) => {
+                #[cfg(windows)]
+                { self.cached = Some(checked.signed.clone()); }
+                self.result = Some(Ok(checked));
+                self.downloaded = true;
+            }
             #[cfg(not(target_os = "macos"))]
             Ok(Completed::Restored(None)) => {}
-            Ok(Completed::Downloaded) => { self.downloaded = true; self.percent = 100; }
+            Ok(Completed::Downloaded) => {
+                #[cfg(windows)]
+                { self.cached = self.result.as_ref().and_then(|r| r.as_ref().ok()).map(|checked| checked.signed.clone()); }
+                self.downloaded = true;
+                self.percent = 100;
+            }
             #[cfg(windows)]
             Ok(Completed::Prepared(prepared)) => self.prepared = Some(prepared),
+            #[cfg(windows)]
+            Ok(Completed::RedownloadRequired(error)) => {
+                self.cached = None;
+                self.downloaded = false;
+                self.action_error = Some(error);
+            }
             Err(error) => {
                 if self.activity == Activity::Checking && self.result.is_none() { self.result = Some(Err(error)); }
                 else { self.action_error = Some(error); }
-                if self.activity == Activity::Preparing { self.downloaded = false; }
             }
         }
         self.activity = Activity::Idle;

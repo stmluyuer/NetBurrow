@@ -63,8 +63,10 @@ impl NetBurrowApp {
 
     fn home_content(&mut self, ui: &mut egui::Ui) {
         self.header_ui(ui);
-        ui.add_space(12.0);
-        self.mode_switch_ui(ui);
+        if lan_ui::SHOW_LAN_EXTENSION {
+            ui.add_space(12.0);
+            self.mode_switch_ui(ui);
+        }
         ui.add_space(16.0);
         if self.lan_selected() {
             self.lan_status_card(ui);
@@ -295,6 +297,12 @@ impl NetBurrowApp {
                 ui.add_space(4.0);
                 widgets::banner(ui, Tone::Danger, error, false);
             }
+            #[cfg(windows)]
+            if let Some(error) = &self.startup.problem {
+                ui.add_space(4.0);
+                widgets::banner(ui, Tone::Warn, error, false);
+                ui.hyperlink_to(netburrow_core::text!("下载完整包 ↗", "Download the full archive ↗"), update_check::RELEASES);
+            }
             ui.add_space(10.0);
             #[cfg(target_os = "macos")]
             if !active && !checking && !self.mac_ready() {
@@ -310,7 +318,11 @@ impl NetBurrowApp {
                 #[cfg(not(any(windows, target_os = "macos")))]
                 { netburrow_core::text!("启用联机", "Go online") }
             };
-            if ui.add_enabled_ui(active || checking || !self.lan_prompt_open(), |ui| {
+            #[cfg(windows)]
+            let ready = self.startup.runtime_ready();
+            #[cfg(not(windows))]
+            let ready = true;
+            if ui.add_enabled_ui(active || checking || (ready && !self.lan_prompt_open()), |ui| {
                 widgets::button(
                     ui,
                     if active || checking { widgets::Kind::Secondary } else { widgets::Kind::Primary },

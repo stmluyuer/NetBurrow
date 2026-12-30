@@ -256,6 +256,9 @@ impl Client {
         return Err(crate::text!("此平台不支持 NetBurrow 桌面客户端。", "NetBurrow Desktop is not supported on this platform.").into());
         #[cfg(any(windows, target_os = "macos"))]
         {
+            #[cfg(windows)]
+            let directory = crate::windows_runtime::directory()?;
+            #[cfg(target_os = "macos")]
             let directory = std::env::current_exe()
                 .map_err(|_| crate::text!("无法定位程序目录，请重新解压完整应用。", "Cannot locate the application folder. Extract the full package again."))?
                 .parent()
@@ -267,6 +270,7 @@ impl Client {
             if !directory.join("netburrow-bridge.exe").is_file() {
                 return Err(crate::text!("缺少 CrossOver 检测组件，请重新解压完整 Mac 应用。", "Missing CrossOver observer. Extract the complete Mac app again.").into());
             }
+            #[cfg(target_os = "macos")]
             if !directory.join("netburrow-injector.exe").is_file()
                 || !directory.join("netburrow_hook.dll").is_file()
             {
@@ -296,6 +300,14 @@ impl Client {
             let worker = std::thread::Builder::new()
                 .name("netburrow-client".into())
                 .spawn(move || {
+                    #[cfg(windows)]
+                    {
+                        if let Err(error) = crate::windows_runtime::validate(&directory) {
+                            status(&shared, Phase::Failed, error);
+                            return;
+                        }
+                        if *stopped.borrow() { return; }
+                    }
                     match tokio::runtime::Builder::new_multi_thread()
                         .worker_threads(2)
                         .enable_all()

@@ -1,6 +1,23 @@
 //! Current-user autorun. Launching the app only reads the current registration.
 #[cfg(windows)]
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
+
+// 更新后进程可能保留扩展前缀。只转换有常规写法的盘符和 UNC 路径，
+// 不对注册表中的路径做 canonicalize，以免访问其他副本或触发网络连接。
+#[cfg(windows)]
+fn run_path(path: &str) -> Cow<'_, str> {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if let [drive, b':', b'\\', ..] = rest.as_bytes()
+            && drive.is_ascii_alphabetic()
+        {
+            return Cow::Borrowed(rest);
+        }
+        if rest.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\")) {
+            return Cow::Owned(format!(r"\\{}", &rest[4..]));
+        }
+    }
+    Cow::Borrowed(path)
+}
 
 #[cfg(windows)]
 fn command_line(exe: &Path) -> Result<String, String> {
@@ -8,7 +25,7 @@ fn command_line(exe: &Path) -> Result<String, String> {
     if path.contains(['"', '\0']) {
         return Err(netburrow_core::text!("程序路径无效", "Invalid application path").into());
     }
-    let command = format!("\"{path}\"");
+    let command = format!("\"{}\"", run_path(path));
     if command.encode_utf16().count() + 1 > 260 {
         return Err(netburrow_core::text!("程序路径过长，请移至较短路径后重试", "Application path is too long. Move the app to a shorter path and try again.").into());
     }
@@ -19,7 +36,7 @@ fn command_line(exe: &Path) -> Result<String, String> {
 mod native {
     use super::*;
     use windows_sys::Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS},
         System::Registry::*,
     };
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -33,26 +50,59 @@ mod native {
         )
     }
 
-    pub fn is_enabled() -> Result<bool, String> {
-        let key = wide(KEY);
+    enum Registration {
+        Disabled,
+        Current,
+        Elsewhere,
+    }
+
+    fn registration(root: HKEY, subkey: *const u16) -> Result<Registration, String> {
         let name = wide(NAME);
-        let mut size = 0;
+        // 只认单一路径。其他命令行或超出 Run 长度上限的值都不归本副本。
+        let mut value = [0u16; 260];
+        let mut size = std::mem::size_of_val(&value) as u32;
         let status = unsafe {
             RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
+                root,
+                subkey,
                 name.as_ptr(),
                 RRF_RT_REG_SZ,
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                value.as_mut_ptr().cast(),
                 &mut size,
             )
         };
         match status {
-            ERROR_SUCCESS => Ok(size > 2),
-            ERROR_FILE_NOT_FOUND => Ok(false),
-            _ => Err(error(status)),
+            ERROR_FILE_NOT_FOUND => return Ok(Registration::Disabled),
+            ERROR_MORE_DATA => return Ok(Registration::Elsewhere),
+            ERROR_SUCCESS => {}
+            _ => return Err(error(status)),
         }
+        let Ok(command) = String::from_utf16(&value[..size as usize / 2]) else {
+            return Ok(Registration::Elsewhere);
+        };
+        let command = command.strip_suffix('\0').unwrap_or(&command).trim_matches([' ', '\t']);
+        if command.is_empty() { return Ok(Registration::Disabled); }
+        let target = match command.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            Some(path) => path,
+            None if !command.contains([' ', '\t']) => command,
+            None => return Ok(Registration::Elsewhere),
+        };
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let target = run_path(target);
+        Ok(if exe.to_str().is_some_and(|path| run_path(path).eq_ignore_ascii_case(&target)) {
+            Registration::Current
+        } else {
+            Registration::Elsewhere
+        })
+    }
+
+    pub fn is_enabled() -> Result<bool, String> {
+        Ok(matches!(registration(HKEY_CURRENT_USER, wide(KEY).as_ptr())?, Registration::Current))
+    }
+
+    pub fn points_elsewhere() -> Result<bool, String> {
+        Ok(matches!(registration(HKEY_CURRENT_USER, wide(KEY).as_ptr())?, Registration::Elsewhere))
     }
 
     pub fn set_enabled(enabled: bool) -> Result<(), String> {
@@ -84,7 +134,7 @@ mod native {
                     HKEY_CURRENT_USER,
                     key.as_ptr(),
                     0,
-                    KEY_SET_VALUE,
+                    KEY_SET_VALUE | KEY_QUERY_VALUE,
                     &mut handle,
                 )
             }
@@ -95,8 +145,8 @@ mod native {
         if status != ERROR_SUCCESS {
             return Err(error(status));
         }
-        let result = unsafe {
-            let result = if let Some(command) = command {
+        let result = if let Some(command) = command {
+            Ok(unsafe {
                 RegSetValueExW(
                     handle,
                     name.as_ptr(),
@@ -105,12 +155,16 @@ mod native {
                     command.as_ptr().cast(),
                     (command.len() * 2) as u32,
                 )
-            } else {
-                RegDeleteValueW(handle, name.as_ptr())
-            };
-            RegCloseKey(handle);
-            result
+            })
+        } else {
+            // 登录项可能已在界面打开后被其他副本改写，删除前重新确认实际目标。
+            registration(handle, std::ptr::null()).map(|target| match target {
+                Registration::Current => unsafe { RegDeleteValueW(handle, name.as_ptr()) },
+                Registration::Disabled | Registration::Elsewhere => ERROR_SUCCESS,
+            })
         };
+        unsafe { RegCloseKey(handle); }
+        let result = result?;
         if result == ERROR_SUCCESS || (!enabled && result == ERROR_FILE_NOT_FOUND) {
             Ok(())
         } else {
@@ -223,6 +277,8 @@ mod native {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub use native::{is_enabled, set_enabled};
+#[cfg(windows)]
+pub use native::points_elsewhere;
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_enabled() -> Result<bool, String> {
     Ok(false)

@@ -1,5 +1,5 @@
 //! Bounded HTTPS transport using the system proxy and certificate validation.
-use std::{ffi::c_void, fs::File, io::Write, path::Path, ptr, sync::mpsc, time::{Duration, Instant}};
+use std::{ffi::c_void, ptr, sync::mpsc, time::{Duration, Instant}};
 use windows_sys::Win32::{Foundation::GetLastError, Networking::WinHttp::*};
 
 struct Handle(*mut c_void);
@@ -24,7 +24,7 @@ fn last_error() -> String {
 fn succeeded(result: i32) -> Result<(), String> { if result == 0 { Err(last_error()) } else { Ok(()) } }
 fn wide(value: &str) -> Vec<u16> { value.encode_utf16().chain(Some(0)).collect() }
 
-fn transfer(path: &str, limit: u64, budget: Duration, mut consume: impl FnMut(&[u8]) -> Result<(), String>) -> Result<u64, String> {
+fn transfer(path: &str, limit: u64, budget: Duration, too_large: &str, mut consume: impl FnMut(&[u8]) -> Result<(), String>) -> Result<u64, String> {
     let started = Instant::now();
     let deadline = || {
         if started.elapsed() >= budget { Err(netburrow_core::text!("更新请求超时，请重试", "Update request timed out; try again").to_owned()) } else { Ok(()) }
@@ -61,7 +61,7 @@ fn transfer(path: &str, limit: u64, budget: Duration, mut consume: impl FnMut(&[
             if count == 0 { return Ok(total); }
             total += u64::from(count);
             if total > limit || count as usize > buffer.len() {
-                return Err(netburrow_core::text!("更新文件超过声明大小，已停止下载", "Update exceeds its declared size; download stopped").into());
+                return Err(too_large.into());
             }
             consume(&buffer[..count as usize])?;
         }
@@ -70,24 +70,29 @@ fn transfer(path: &str, limit: u64, budget: Duration, mut consume: impl FnMut(&[
 
 pub fn get(path: &str, max: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    transfer(path, max as u64, Duration::from_secs(30), |chunk| { bytes.extend_from_slice(chunk); Ok(()) })?;
+    let too_large = netburrow_core::text!("更新清单或签名过大，已拒绝更新", "Update manifest or signature too large; update rejected");
+    transfer(path, max as u64, Duration::from_secs(30), too_large, |chunk| { bytes.extend_from_slice(chunk); Ok(()) })?;
     Ok(bytes)
 }
 
-pub fn download(path: &str, destination: &Path, size: u64, progress: Option<mpsc::Sender<i16>>) -> Result<(), String> {
-    let mut file = File::create(destination).map_err(|e| e.to_string())?;
+pub fn download(
+    path: &str, size: u64, progress: mpsc::Sender<i16>,
+    mut write: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     let mut downloaded = 0u64;
-    let mut previous = -1;
-    let total = transfer(path, size, Duration::from_secs(15 * 60), |chunk| {
-        file.write_all(chunk).map_err(|e| e.to_string())?;
+    let mut previous = 0;
+    let too_large = netburrow_core::text!("更新包超过清单声明的大小，已停止下载", "Update exceeds its declared size; download stopped");
+    let total = transfer(path, size, Duration::from_secs(15 * 60), too_large, |chunk| {
+        write(chunk)?;
         downloaded += chunk.len() as u64;
-        let percent = (downloaded * 100 / size.max(1)) as i16;
+        // 缓存写完且通过哈希校验后才显示 100%。
+        let percent = (downloaded * 100 / size).min(99) as i16;
         if percent != previous {
             previous = percent;
-            if let Some(sender) = &progress { let _ = sender.send(percent); }
+            progress.send(percent).map_err(|_| netburrow_core::text!("已取消下载", "Download cancelled").to_owned())?;
         }
         Ok(())
     })?;
     if total != size { return Err(netburrow_core::text!("下载未完成，请重试", "Download incomplete; try again").into()); }
-    file.sync_all().map_err(|e| e.to_string())
+    Ok(())
 }

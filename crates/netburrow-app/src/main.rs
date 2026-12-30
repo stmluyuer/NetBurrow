@@ -28,6 +28,8 @@ mod mac_ui;
 mod mac_update;
 mod update_check;
 #[cfg(windows)]
+mod install;
+#[cfg(windows)]
 mod update_package;
 #[cfg(windows)]
 mod update_transport;
@@ -49,14 +51,27 @@ const CROSSOVER: bool = cfg!(all(windows, feature = "crossover"));
 const WINDOW_TITLE: &str = if CROSSOVER { "NetBurrow · CrossOver" } else { "NetBurrow" };
 
 fn main() {
+    let smoke_test = std::env::args_os().any(|argument| argument == "--smoke-test");
     #[cfg(windows)]
-    velopack::VelopackApp::build().set_auto_apply_on_startup(false).run();
-    let smoke_test = std::env::args().any(|argument| argument == "--smoke-test");
+    let (instance, startup) = match install::boot(smoke_test) {
+        Ok(Some(boot)) => boot,
+        Ok(None) => return,
+        Err(error) => {
+            show_error(&error);
+            return;
+        }
+    };
+    #[cfg(windows)]
+    let controlled = startup.confirming();
+    #[cfg(not(windows))]
+    let controlled = false;
+    #[cfg(not(windows))]
     if !smoke_test {
         if let Ok(settings) = netburrow_core::load_settings() {
             netburrow_core::i18n::set_language(settings.language);
         }
     }
+    #[cfg(not(windows))]
     let instance = match if smoke_test {
         Ok(None)
     } else {
@@ -81,7 +96,7 @@ fn main() {
         }
     };
 
-    if !smoke_test {
+    if !smoke_test && !controlled {
         netburrow_core::diagnostics::init("client");
     }
     let viewport = egui::ViewportBuilder::default()
@@ -90,7 +105,11 @@ fn main() {
         .with_title(WINDOW_TITLE).with_icon(icons::window_icon());
     let create_app = move |context: egui::Context| {
         configure_style(&context);
-        NetBurrowApp::new(context, smoke_test, instance)
+        let mut app = NetBurrowApp::new(context.clone(), smoke_test, instance);
+        #[cfg(windows)]
+        { app.startup = startup; }
+        if !controlled { app.begin_session(context); }
+        app
     };
 
     #[cfg(all(windows, feature = "crossover"))]
@@ -109,6 +128,8 @@ fn main() {
         }),
     );
     if let Err(error) = result {
+        // 试启动失败由仍在等待的安装进程处理。这里阻塞弹窗会妨碍确认退出和回退。
+        if controlled { return; }
         if smoke_test {
             eprintln!("NetBurrow startup failed: {error}");
             std::process::exit(1);
@@ -136,7 +157,13 @@ struct NetBurrowApp {
     update_check: update_check::UpdateCheck,
     update_check_at: Option<Instant>,
     #[cfg(windows)]
-    installing_update: Option<update_package::PreparedUpdate>,
+    install_progress: install::Progress,
+    #[cfg(windows)]
+    startup: install::Startup,
+    #[cfg(windows)]
+    startup_elsewhere: bool,
+    #[cfg(windows)]
+    confirm_restart: bool,
     client: Option<Client>,
     lan: lan_ui::LanUi,
     last_snapshot: Snapshot,
@@ -203,17 +230,6 @@ impl NetBurrowApp {
         };
         let stop_requested = Arc::new(AtomicBool::new(false));
         let quit_requested = Arc::new(AtomicBool::new(false));
-        // 正式更新通道只有 OpenGL 版，兼容包也不能恢复以前缓存的正式更新。
-        let updates_enabled = !CROSSOVER && !smoke_test && !cfg!(test);
-        let update_check_at = (updates_enabled && settings.auto_check_updates)
-            .then(|| Instant::now() + Duration::from_millis(500));
-        let update_check = update_check::UpdateCheck::default();
-        #[cfg(not(target_os = "macos"))]
-        let update_check = {
-            let mut state = update_check;
-            if updates_enabled { state.restore(); }
-            state
-        };
         let mut app = Self {
             #[cfg(target_os = "macos")]
             mac: mac_ui::MacUi::default(),
@@ -226,10 +242,16 @@ impl NetBurrowApp {
             preflight: None,
             preflight_report: None,
             startup_enabled: false,
-            update_check,
-            update_check_at,
+            update_check: update_check::UpdateCheck::default(),
+            update_check_at: None,
             #[cfg(windows)]
-            installing_update: None,
+            install_progress: install::Progress::default(),
+            #[cfg(windows)]
+            startup: install::Startup::default(),
+            #[cfg(windows)]
+            startup_elsewhere: false,
+            #[cfg(windows)]
+            confirm_restart: false,
             client: None,
             lan: lan_ui::LanUi::load(smoke_test),
             last_snapshot: Snapshot::default(),
@@ -254,21 +276,6 @@ impl NetBurrowApp {
             quit_requested,
             smoke_test: smoke_test.then(Instant::now),
         };
-        if !smoke_test {
-            match startup::is_enabled() {
-                Ok(enabled) => app.startup_enabled = enabled,
-                Err(error) => app.notice = Some(error),
-            }
-        }
-        if !smoke_test || preview::desktop_check() {
-            if let Err(error) = tray::install(
-                context,
-                Arc::clone(&app.stop_requested),
-                Arc::clone(&app.quit_requested),
-            ) {
-                app.notice = Some(netburrow_core::text_format!("托盘不可用：{error}", "System tray unavailable: {error}"));
-            }
-        }
         // Explicit, network-free fixture for inspecting member rows in renderer screenshots.
         if smoke_test && std::env::args().any(|arg| arg == "--preview-members") {
             app.notice = Some(netburrow_core::text!("预览 · 模拟数据", "Preview · Sample data").into());
@@ -302,8 +309,50 @@ impl NetBurrowApp {
         app
     }
 
+    /// 受控启动只有在安装进程确认后才可恢复托盘、缓存及自动检查。
+    fn begin_session(&mut self, context: egui::Context) {
+        let smoke = self.smoke_test.is_some();
+        if !smoke {
+            match startup::is_enabled() {
+                Ok(enabled) => self.startup_enabled = enabled,
+                Err(error) => self.notice = Some(error),
+            }
+            #[cfg(windows)]
+            if !self.startup_enabled {
+                match startup::points_elsewhere() {
+                    Ok(other) => self.startup_elsewhere = other,
+                    Err(error) => self.notice = Some(error),
+                }
+            }
+        }
+        if !smoke || preview::desktop_check() {
+            if let Err(error) = tray::install(
+                context, Arc::clone(&self.stop_requested), Arc::clone(&self.quit_requested),
+            ) {
+                self.notice = Some(netburrow_core::text_format!("托盘不可用：{error}", "System tray unavailable: {error}"));
+            }
+        }
+        if smoke || cfg!(test) { return; }
+        #[cfg(windows)]
+        {
+            if !update_package::standard_channel() { return; }
+            self.update_check.restore();
+            if self.startup.restored { return; }
+        }
+        if self.settings.auto_check_updates {
+            self.update_check_at = Some(Instant::now() + Duration::from_millis(500));
+        }
+    }
+
     fn start(&mut self) {
         if self.update_check.activity == update_check::Activity::Preparing { return; }
+        #[cfg(windows)]
+        if !self.startup.runtime_ready() {
+            self.notice = Some(self.startup.problem.clone().unwrap_or_else(|| netburrow_core::text!(
+                "正在检查运行组件，请稍后再试。", "Checking runtime components. Please try again shortly."
+            ).into()));
+            return;
+        }
         self.begin_preflight(true);
     }
 
@@ -403,7 +452,7 @@ impl NetBurrowApp {
         {
             return;
         }
-        if self.preflight.is_some() {
+        if self.preflight.is_some() && self.update_check.activity != update_check::Activity::Preparing {
             self.poll_preflight();
             if self.preflight.is_none() { context.request_repaint(); }
         }
@@ -538,9 +587,17 @@ impl eframe::App for NetBurrowApp {
 
 impl NetBurrowApp {
     fn shutdown_ui(&mut self) {
+        #[cfg(windows)]
+        if self.startup.confirming() { return; }
+        #[cfg(windows)]
+        self.install_progress.cancel();
         self.stop();
         self.wait_for_lan_stop();
-        if self.smoke_test.is_none() {
+        #[cfg(windows)]
+        let save_placement = !self.install_progress.committed() && !self.requires_explicit_save;
+        #[cfg(not(windows))]
+        let save_placement = true;
+        if self.smoke_test.is_none() && save_placement {
             if let Some(placement) = window_state::capture() {
                 if let Err(error) = netburrow_core::save_window_placement(placement) {
                     netburrow_core::diagnostics::record("WARN", "window placement", &error);
@@ -552,6 +609,8 @@ impl NetBurrowApp {
         }
     }
     fn tick(&mut self, context: &egui::Context) {
+        #[cfg(windows)]
+        if !self.desktop_ready(context) { return; }
         if std::mem::take(&mut self.restore_window_pending) {
             netburrow_core::diagnostics::record("INFO", "window", "restoring saved placement");
             if let Some(placement) = &self.settings.window_placement {
@@ -581,32 +640,15 @@ impl NetBurrowApp {
         self.poll_mac(context);
         self.poll_diagnostic_bundle();
         self.poll_crash_capture(context);
-        if !self.local_only() && self.update_check_at.is_some_and(|at| Instant::now() >= at) && !self.update_check.is_busy() {
+        if !self.local_only() && self.update_check_at.is_some_and(|at| Instant::now() >= at)
+            && !self.update_check.is_busy() && self.update_check.activity != update_check::Activity::Preparing
+        {
             self.update_check_at = None;
             self.update_check.begin();
         }
         self.update_check.poll();
         #[cfg(windows)]
-        if let Some(prepared) = self.update_check.take_prepared() {
-            let result = (|| {
-                update_package::ensure_game_exited()?;
-                self.stop();
-                self.wait_for_lan_stop();
-                update_package::ensure_game_exited()?;
-                if let Some(placement) = window_state::capture() {
-                    netburrow_core::save_window_placement(placement)?;
-                }
-                prepared.launch()
-            })();
-            match result {
-                Ok(()) => {
-                    self.installing_update = Some(prepared);
-                    self.quit_requested.store(true, Ordering::Release);
-                    context.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Err(error) => self.update_check.action_error = Some(error),
-            }
-        }
+        self.advance_install(context);
         self.preview_tick(context);
 
         if self
@@ -636,13 +678,19 @@ impl NetBurrowApp {
     }
 
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
+        #[cfg(windows)]
+        if self.install_progress_ui(ui) { return; }
         self.main_ui(ui);
+        #[cfg(windows)]
+        self.confirm_restart_ui(ui.ctx());
         self.lan_prompts_ui(ui.ctx());
         #[cfg(any(windows, target_os = "macos"))]
         self.original_prompt(ui.ctx());
         #[cfg(target_os = "macos")]
         self.mac_import_prompt(ui.ctx());
         self.finish_original_frame(ui.ctx());
+        #[cfg(windows)]
+        self.startup.painted(ui.ctx());
     }
 }
 

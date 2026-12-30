@@ -96,19 +96,10 @@ if ($CrossOver) {
 } elseif ($PackageLabel -eq 'crossover') {
     throw '请用 -CrossOver 编译兼容版，不能只修改包名。'
 }
-$vpkVersion = '1.2.161'
-$vpk = Join-Path $repoRoot '.local\tools\velopack\vpk.exe'
-if (-not (Test-Path -LiteralPath $vpk -PathType Leaf)) {
-    $vpkCommand = Get-Command vpk.exe -ErrorAction SilentlyContinue
-    if ($vpkCommand) { $vpk = $vpkCommand.Source }
-}
-if (-not (Test-Path -LiteralPath $vpk -PathType Leaf)) {
-    throw "缺少 Velopack CLI $vpkVersion。请先运行：dotnet tool install vpk --version $vpkVersion --tool-path .local\tools\velopack"
-}
-$actualVpkVersion = (Get-Item -LiteralPath $vpk).VersionInfo.ProductVersion
-if (-not $actualVpkVersion -or $actualVpkVersion.Split('+')[0] -ne $vpkVersion) {
-    throw "打包必须使用 Velopack CLI $vpkVersion，当前工具版本为 $actualVpkVersion。"
-}
+$layout = 'windows-portable-v1'
+$channel = if ($PackageLabel) { 'special' } else { 'win-x64' }
+$variant = if ($PackageLabel) { $PackageLabel } else { '' }
+$maxPackageSize = 512MB
 $publicKey = Join-Path $repoRoot 'crates\netburrow-app\assets\update-public-key.bin'
 if (-not (Test-Path -LiteralPath $publicKey -PathType Leaf) -or (Get-Item -LiteralPath $publicKey).Length -ne 32) {
     throw '缺少有效的更新公钥（32 字节）。请按 README 的首次配置步骤生成密钥；不要替换已有发行版本的公钥。'
@@ -139,24 +130,25 @@ if ($PackageLabel) {
 }
 $appZip = Join-Path $distRoot "$appName-win-x64.zip"
 $relayZip = Join-Path $distRoot "NetBurrow-$Version-relay-source.zip"
-$appStage = Join-Path $distRoot "$appName-win-x64-input"
 $relayStage = Join-Path $distRoot "NetBurrow-$Version-relay-source"
 $updateDirectory = Join-Path $distRoot "updates\$Version"
 if ($PackageLabel) { $updateDirectory += "-$PackageLabel" }
-$feedPath = Join-Path $updateDirectory 'releases.win.json'
+$feedName = 'releases.win-x64.json'
+$feedPath = Join-Path $updateDirectory $feedName
 $signaturePath = "$feedPath.sig"
 
-function New-ReleaseManifestJson {
-    param([string]$NotesPath, [string]$ReleaseVersion)
+function Read-ReleaseNotes {
+    param([string]$NotesPath)
 
     if (-not (Test-Path -LiteralPath $NotesPath -PathType Leaf)) {
         throw "更新说明文件不存在：$NotesPath"
     }
-    if ((Get-Item -LiteralPath $NotesPath).Length -gt 65536) {
-        throw '更新说明文件超过 64 KiB，请缩短说明。'
+    if ((Get-Item -LiteralPath $NotesPath).Length -gt 1MB) {
+        throw '更新说明文件超过 1 MiB，请缩短说明。'
     }
     $strictUtf8 = [Text.UTF8Encoding]::new($false, $true)
-    $notes = [IO.File]::ReadAllText($NotesPath, $strictUtf8)
+    $notes = [IO.File]::ReadAllText($NotesPath, $strictUtf8).Trim() -replace '\r\n?', "`n"
+    # 与 Rust chars()、Python len() 一致，UTF-16 代理对只计一个字符。
     $characterCount = 0
     for ($i = 0; $i -lt $notes.Length; $i++) {
         $characterCount++
@@ -165,17 +157,13 @@ function New-ReleaseManifestJson {
     if ([string]::IsNullOrWhiteSpace($notes) -or $characterCount -gt 12000) {
         throw '更新说明不能为空，且不能超过 12000 个字符。'
     }
-    $json = ([ordered]@{ version = $ReleaseVersion; notes = $notes } | ConvertTo-Json) + "`n"
-    if ($strictUtf8.GetByteCount($json) -gt 65536) {
-        throw '生成的更新清单超过 64 KiB，请缩短说明。'
-    }
-    return $json
+    return $notes
 }
 
 # Validate before builds, version changes, or replacing existing package files.
-$releaseManifestJson = $null
+$releaseNotes = $null
 if ($PSBoundParameters.ContainsKey('ReleaseNotesPath')) {
-    $releaseManifestJson = New-ReleaseManifestJson -NotesPath $ReleaseNotesPath -ReleaseVersion $Version
+    $releaseNotes = Read-ReleaseNotes -NotesPath $ReleaseNotesPath
     if (-not $SigningKeyPath) {
         if ($env:NETBURROW_UPDATE_SIGNING_KEY) {
             $SigningKeyPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:NETBURROW_UPDATE_SIGNING_KEY)
@@ -194,18 +182,13 @@ foreach ($name in $licenseFiles) {
     }
 }
 
-function Write-UpdateManifest {
-    if ($null -eq $releaseManifestJson) { return }
-    $updateManifestPath = Join-Path $updateDirectory 'latest.json'
-    [IO.File]::WriteAllText($updateManifestPath, $releaseManifestJson, [Text.UTF8Encoding]::new($false))
-    Write-Output "已生成：$updateManifestPath"
+function Write-ReleaseInstructions {
+    if ($null -eq $releaseNotes) { return }
     Write-Output '公开发行仓库：https://github.com/stmluyuer/NetBurrow/releases'
-    Write-Output "创建标签 v$Version 的 Draft Release，仅上传以下五个文件，确认附件齐全后发布为 Latest："
+    Write-Output "创建标签 v$Version 的 Draft Release，Windows 只上传以下三个文件，确认附件齐全后发布为 Latest："
     Write-Output "  $appZip"
-    Write-Output "  $($fullPackages[0].FullName)"
     Write-Output "  $feedPath"
     Write-Output "  $signaturePath"
-    Write-Output "  $updateManifestPath"
     Write-Output '不要修改已签名清单，不要上传私钥、relay-source.zip、配置、日志或整个 dist 目录。'
 }
 
@@ -247,6 +230,49 @@ function Write-PortableZip {
     }
 }
 
+function Confirm-ClientZip {
+    param([string]$Path, [string[]]$BinaryHashes, [string]$ReadmeHash)
+
+    # 只检查 Windows 客户端；Relay 源码包不使用这份文件表。
+    $expected = @{
+        'NetBurrow.exe' = $BinaryHashes[0]
+        'runtime/netburrow-injector.exe' = $BinaryHashes[1]
+        'runtime/netburrow_hook.dll' = $BinaryHashes[2]
+        'README.txt' = $ReadmeHash
+    }
+    $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        if ($archive.Entries.Count -ne $expected.Count) { throw '客户端 ZIP 必须恰好有四个文件。' }
+        $total = 0L
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName
+            # 不使用 GetEntry：同名条目必须逐项拒绝，大小写也应精确匹配。
+            # 高位是 Unix 文件类型；低位排除卷标、目录、设备和重解析点。
+            $unixType = ($entry.ExternalAttributes -shr 16) -band 0xF000
+            if ($expected.Keys -cnotcontains $name -or ($entry.ExternalAttributes -band 0x458) -ne 0 -or
+                $unixType -notin @(0, 0x8000)) {
+                throw "客户端 ZIP 有重复、非普通文件或未知路径：$name"
+            }
+            $total += $entry.Length
+            if ($entry.Length -le 0 -or $total -gt $maxPackageSize -or
+                ($name -like 'runtime/*' -and $entry.Length -gt 64MB) -or
+                ($name -eq 'README.txt' -and $entry.Length -gt 64KB)) {
+                throw "客户端 ZIP 内的文件大小不符合限制：$name"
+            }
+            $stream = $entry.Open()
+            try {
+                $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+            } finally {
+                $stream.Dispose()
+            }
+            if ($hash -ne $expected[$name]) { throw "客户端 ZIP 内容与构建产物不一致：$name" }
+            $expected.Remove($name)
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
 
 $appBinary = Join-Path $targetRoot 'x86_64-pc-windows-msvc\release\NetBurrow.exe'
@@ -255,7 +281,7 @@ $injectorBinary = Join-Path $targetRoot 'i686-pc-windows-msvc\release\netburrow-
 $hookDll = Join-Path $targetRoot 'i686-pc-windows-msvc\release\netburrow_hook.dll'
 $buildRecord = Join-Path $targetRoot 'package-build.json'
 if ($BuildTag) { $buildRecord = Join-Path $distRoot 'package-build.json' }
-if ($null -ne $releaseManifestJson) {
+if ($null -ne $releaseNotes) {
     # Validate the signing pair before changing versions or replacing release files.
     Invoke-Cargo build --release --locked --target-dir $targetRoot --target x86_64-pc-windows-msvc -p netburrow-app --bin sign-update
     $keyCheckSignature = [IO.Path]::GetTempFileName()
@@ -278,24 +304,50 @@ if (-not $SkipBuild) {
     # 同一源码基线下也可能多次试打包。不要把尚未提交的工作树冒充成纯提交版本。
     $suffix = if ($BuildTag) { $BuildTag } else { [Guid]::NewGuid().ToString('N').Substring(0, 8) }
     $buildId = $base + '+' + $suffix
-    $previousBuildId = $env:NETBURROW_BUILD_ID
+    # 先固定两件 x86 文件，再把这次构建的身份交给 x64；压缩后仍使用同一组摘要核对。
+    Invoke-Cargo build --release --locked --target-dir $targetRoot --target i686-pc-windows-msvc -p netburrow-injector -p netburrow-hook
+    $injectorHash = (Get-FileHash -LiteralPath $injectorBinary -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hookHash = (Get-FileHash -LiteralPath $hookDll -Algorithm SHA256).Hash.ToLowerInvariant()
+    $buildEnvironment = @{
+        NETBURROW_BUILD_ID = $buildId
+        NETBURROW_WINDOWS_CHANNEL = $channel
+        NETBURROW_INJECTOR_SHA256 = $injectorHash
+        NETBURROW_HOOK_SHA256 = $hookHash
+        NETBURROW_INJECTOR_SIZE = (Get-Item -LiteralPath $injectorBinary).Length.ToString([Globalization.CultureInfo]::InvariantCulture)
+        NETBURROW_HOOK_SIZE = (Get-Item -LiteralPath $hookDll).Length.ToString([Globalization.CultureInfo]::InvariantCulture)
+    }
+    $previousEnvironment = @{}
     try {
-        $env:NETBURROW_BUILD_ID = $buildId
+        foreach ($name in $buildEnvironment.Keys) {
+            $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
+            [Environment]::SetEnvironmentVariable($name, $buildEnvironment[$name])
+        }
         Invoke-Cargo build --release --locked --target-dir $targetRoot --target x86_64-pc-windows-msvc -p netburrow-app --bin NetBurrow @clientBuildArgs
     } finally {
-        $env:NETBURROW_BUILD_ID = $previousBuildId
+        foreach ($name in $previousEnvironment.Keys) {
+            if ($null -eq $previousEnvironment[$name]) {
+                Remove-Item -LiteralPath "Env:$name"
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name])
+            }
+        }
     }
-    Invoke-Cargo build --release --locked --target-dir $targetRoot --target i686-pc-windows-msvc -p netburrow-injector -p netburrow-hook
-    $hashes = @($appBinary, $injectorBinary, $hookDll | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash })
-    @{ version = $Version; buildId = $buildId; hashes = $hashes; velopack = $vpkVersion; publicKeyHash = $publicKeyHash } | ConvertTo-Json | Set-Content -LiteralPath $buildRecord -Encoding UTF8
+    $appHash = (Get-FileHash -LiteralPath $appBinary -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hashes = @($appHash, $injectorHash, $hookHash)
+    @{
+        layout = $layout; target = 'win-x64'; channel = $channel; variant = $variant
+        version = $Version; buildId = $buildId; hashes = $hashes; publicKeyHash = $publicKeyHash
+    } | ConvertTo-Json | Set-Content -LiteralPath $buildRecord -Encoding UTF8
 } else {
     if (-not (Test-Path -LiteralPath $buildRecord)) { throw '请先正常打包一次，再使用 -SkipBuild。' }
     $record = Get-Content -LiteralPath $buildRecord -Raw -Encoding UTF8 | ConvertFrom-Json
     $buildId = $record.buildId
     $hashes = @($appBinary, $injectorBinary, $hookDll | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash })
-    if ($record.version -ne $Version -or ($record.hashes -join ',') -ne ($hashes -join ',') -or
-        $record.velopack -ne $vpkVersion -or $record.publicKeyHash -ne $publicKeyHash) {
-        throw '现有产物与版本、Velopack 或更新公钥记录不一致，请使用 -KeepVersion 重新构建。'
+    if ($record.layout -cne $layout -or $record.target -cne 'win-x64' -or
+        $record.channel -cne $channel -or $record.variant -cne $variant -or
+        $buildId -cnotmatch "^$base\+[0-9a-f]{8}$" -or $record.version -ne $Version -or
+        ($record.hashes -join ',') -ne ($hashes -join ',') -or $record.publicKeyHash -ne $publicKeyHash) {
+        throw '现有产物与便携布局、构建批次、版本、变体或更新公钥记录不一致，请使用 -KeepVersion 重新构建。'
     }
 }
 
@@ -305,54 +357,78 @@ foreach ($artifact in @($appBinary, $injectorBinary, $hookDll)) {
     }
 }
 
-Remove-DistItem $appStage
-New-Item -ItemType Directory -Force -Path $appStage | Out-Null
-Copy-Item -LiteralPath $appBinary -Destination (Join-Path $appStage 'NetBurrow.exe') -Force
-Copy-Item -LiteralPath $injectorBinary -Destination (Join-Path $appStage 'netburrow-injector.exe') -Force
-Copy-Item -LiteralPath $hookDll -Destination (Join-Path $appStage 'netburrow_hook.dll') -Force
-# Velopack places these three runtime files together under current/.
-Get-ChildItem -LiteralPath $appStage -File -Recurse | Where-Object { $_.LastWriteTime.Year -lt 1980 -or $_.LastWriteTime.Year -gt 2107 } | ForEach-Object { $_.LastWriteTime = Get-Date }
-Remove-DistItem $updateDirectory
-New-Item -ItemType Directory -Force -Path $updateDirectory | Out-Null
-$temporaryNotes = $null
-$packageNotes = $ReleaseNotesPath
-if (-not $packageNotes) {
-    $temporaryNotes = [IO.Path]::GetTempFileName()
-    [IO.File]::WriteAllText($temporaryNotes, "NetBurrow $Version", [Text.UTF8Encoding]::new($false))
-    $packageNotes = $temporaryNotes
-}
+$scratch = Join-Path $distRoot ('.package-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $scratch | Out-Null
 try {
-    & $vpk --skip-updates --legacyConsole --yes pack --packId NetBurrow --packTitle NetBurrow --packVersion $Version `
-        --packDir $appStage --mainExe NetBurrow.exe --runtime win-x64 --channel win --delta None --noInst `
-        --icon (Join-Path $repoRoot 'crates\netburrow-app\assets\netburrow.ico') --releaseNotes $packageNotes --outputDir $updateDirectory
-    if ($LASTEXITCODE -ne 0) { throw 'Velopack 打包失败；请保留上方错误信息。' }
+    $appStage = Join-Path $scratch 'client'
+    $runtime = Join-Path $appStage 'runtime'
+    New-Item -ItemType Directory -Path $runtime -Force | Out-Null
+    Copy-Item -LiteralPath $appBinary -Destination (Join-Path $appStage 'NetBurrow.exe')
+    Copy-Item -LiteralPath $injectorBinary -Destination (Join-Path $runtime 'netburrow-injector.exe')
+    Copy-Item -LiteralPath $hookDll -Destination (Join-Path $runtime 'netburrow_hook.dll')
+    $updateHint = if ($PackageLabel) {
+        '此试用包不使用正式版应用内更新。请完整解压新包，不要混用不同版本的文件。'
+    } else {
+        '在“设置 → 关于”下载更新。完全退出游戏后，点击“重启并更新”。准备就绪后，工具会自动断开联机并重启。'
+    }
+    $readme = @"
+将压缩包完整解压到单独的文件夹，双击 NetBurrow.exe。请保留 runtime 文件夹。
+
+设置、日志和诊断保存在当前用户的 %LOCALAPPDATA%\NetBurrow。可在资源管理器地址栏输入此路径。删除程序文件夹不会删除这些数据。请勿分享配置、组码或完整内存转储。
+
+$updateHint
+
+如果新版无法启动，请退出工具和游戏，从发行页重新下载并完整解压到新文件夹。无需复制设置。移动程序后如需登录时启动，请在新位置重新指定。
+
+发行页：https://github.com/stmluyuer/NetBurrow/releases
+"@
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $readmePath = Join-Path $appStage 'README.txt'
+    [IO.File]::WriteAllText($readmePath, $readme, $utf8)
+    $readmeHash = (Get-FileHash -LiteralPath $readmePath -Algorithm SHA256).Hash
+    Get-ChildItem -LiteralPath $appStage -File -Recurse | Where-Object { $_.LastWriteTime.Year -lt 1980 -or $_.LastWriteTime.Year -gt 2107 } | ForEach-Object { $_.LastWriteTime = Get-Date }
+    $stagedZip = Join-Path $scratch ([IO.Path]::GetFileName($appZip))
+    Write-PortableZip -Source $appStage -Destination $stagedZip
+    $zipFile = Get-Item -LiteralPath $stagedZip
+    if ($zipFile.Length -le 0 -or $zipFile.Length -gt $maxPackageSize) { throw '客户端 ZIP 为空或超过 512 MiB。' }
+    Confirm-ClientZip -Path $stagedZip -BinaryHashes $hashes -ReadmeHash $readmeHash
+    $digest = (Get-FileHash -LiteralPath $stagedZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    $receiptPath = [IO.Path]::ChangeExtension($stagedZip, '.build.txt')
+    $receipt = "$($zipFile.Name)`nBuild: $buildId`nBytes: $($zipFile.Length)`nSHA256: $digest`n"
+    [IO.File]::WriteAllText($receiptPath, $receipt, $utf8)
+
+    if ($null -ne $releaseNotes) {
+        $stagedUpdates = Join-Path $scratch 'updates'
+        New-Item -ItemType Directory -Path $stagedUpdates | Out-Null
+        $stagedFeed = Join-Path $stagedUpdates $feedName
+        $json = [ordered]@{
+            platform = 'win-x64'; version = $Version; notes = $releaseNotes
+            filename = $zipFile.Name; size = $zipFile.Length; sha256 = $digest
+        } | ConvertTo-Json
+        [IO.File]::WriteAllText($stagedFeed, $json + "`n", $utf8)
+        if ((Get-Item -LiteralPath $stagedFeed).Length -gt 1MB) { throw '生成的更新清单超过 1 MiB。' }
+        & $signBinary sign $SigningKeyPath $publicKey $stagedFeed "$stagedFeed.sig"
+        if ($LASTEXITCODE -ne 0) { throw '更新清单签名失败，禁止发布本次产物。' }
+        & $signBinary verify $publicKey $stagedFeed "$stagedFeed.sig"
+        if ($LASTEXITCODE -ne 0) { throw '更新清单签名验证失败，禁止发布本次产物。' }
+    }
+
+    # 全部定稿后才替换。未签名重打同版本也要撤下原清单，避免配给另一份 ZIP。
+    Remove-DistItem $updateDirectory
+    Move-Item -LiteralPath $stagedZip -Destination $appZip -Force
+    Move-Item -LiteralPath $receiptPath -Destination ([IO.Path]::ChangeExtension($appZip, '.build.txt')) -Force
+    if ($null -ne $releaseNotes) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $updateDirectory) -Force | Out-Null
+        Move-Item -LiteralPath $stagedUpdates -Destination $updateDirectory
+    }
 } finally {
-    if ($temporaryNotes) { Remove-Item -LiteralPath $temporaryNotes -Force -ErrorAction SilentlyContinue }
+    Remove-DistItem $scratch
 }
-$portablePackages = @(Get-ChildItem -LiteralPath $updateDirectory -File -Filter '*-Portable.zip')
-$fullPackages = @(Get-ChildItem -LiteralPath $updateDirectory -File -Filter '*-full.nupkg')
-if ($portablePackages.Count -ne 1 -or $fullPackages.Count -ne 1 -or -not (Test-Path -LiteralPath $feedPath -PathType Leaf)) {
-    throw 'Velopack 产物不完整：需要一个便携 ZIP、一个全量更新包和 releases.win.json。'
-}
-if ($null -ne $releaseManifestJson) {
-    & $signBinary sign $SigningKeyPath $publicKey $feedPath $signaturePath
-    if ($LASTEXITCODE -ne 0) { throw '更新清单签名失败，禁止发布本次产物。' }
-    & $signBinary verify $publicKey $feedPath $signaturePath
-    if ($LASTEXITCODE -ne 0) { throw '更新清单签名验证失败，禁止发布本次产物。' }
-}
-# Keep the download name understood by clients released before in-app updates.
-Copy-Item -LiteralPath $portablePackages[0].FullName -Destination $appZip -Force
-# 试用分发只需搭配同名记录，不改变 ZIP 或正式更新清单的内容。
-$zipFile = Get-Item -LiteralPath $appZip
-$digest = (Get-FileHash -LiteralPath $appZip -Algorithm SHA256).Hash.ToLowerInvariant()
-if (-not $buildId) { $buildId = 'unrecorded' }
-$receipt = "$($zipFile.Name)`nBuild: $buildId`nBytes: $($zipFile.Length)`nSHA256: $digest`n"
-[IO.File]::WriteAllText([IO.Path]::ChangeExtension($appZip, '.build.txt'), $receipt, [Text.UTF8Encoding]::new($false))
 Write-Output "已生成：$appZip"
 Write-Output "Build: $buildId"
 Write-Output "SHA256 $digest"
 if ($ClientOnly) {
-    Write-UpdateManifest
+    Write-ReleaseInstructions
     return
 }
 
@@ -406,4 +482,4 @@ Get-ChildItem -LiteralPath $relayStage -File -Recurse | Where-Object { $_.LastWr
 Write-PortableZip -Source $relayStage -Destination $relayZip
 
 Write-Output "已生成：$relayZip"
-Write-UpdateManifest
+Write-ReleaseInstructions

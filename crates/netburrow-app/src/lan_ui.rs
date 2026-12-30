@@ -3,6 +3,8 @@ use netburrow_core::{CheckLevel, PreflightReport, text as tr, text_format as trf
 use netburrow_core::lan::{LanAction, LanClient, LanCommand, LanError, LanPhase, LanRole, LanSnapshot, LanStartRequest, RoomState};
 use netburrow_core::lan_settings::{ConnectionMode, LanInvite, LanServerConfig, LanSettings, load_lan_settings, save_lan_settings};
 
+// 暂时收起独立扩展，不影响原版的「仅局域网」。恢复入口时沿用原来的设置。
+pub(super) const SHOW_LAN_EXTENSION: bool = false;
 const EXTENSION_GUIDE: &str = "https://github.com/BMingSY/isaac-lan/blob/1ad729ad5b93efe510c91b26fa3a97ae2eaf0f35/README.md";
 const SERVER_CONFIG_LIMIT: u64 = 24 * 1024;
 
@@ -34,8 +36,16 @@ enum LanPrompt {
 }
 
 impl LanUi {
+    #[cfg(windows)]
+    pub(super) fn temporary_settings(&self) -> bool { self.config_error.is_some() }
+
     pub(super) fn load(preview: bool) -> Self {
-        let (mut settings, config_error) = match if preview { Ok(LanSettings::default()) } else { load_lan_settings() } {
+        let stored = if SHOW_LAN_EXTENSION && !preview {
+            load_lan_settings()
+        } else {
+            Ok(LanSettings::default())
+        };
+        let (mut settings, config_error) = match stored {
             Ok(settings) => (settings, None),
             Err(error) => (LanSettings::default(), Some(error)),
         };
@@ -58,7 +68,7 @@ impl LanUi {
 
 impl NetBurrowApp {
     pub(super) fn lan_selected(&self) -> bool {
-        self.lan.settings.mode == ConnectionMode::Lan
+        SHOW_LAN_EXTENSION && self.lan.settings.mode == ConnectionMode::Lan
     }
 
     pub(super) fn lan_busy(&self) -> bool {
@@ -334,6 +344,10 @@ impl NetBurrowApp {
     pub(super) fn try_lan_invite(&mut self, input: &str) -> bool {
         if !input.trim().starts_with("nbl1:") || !self.connection_editable() {
             return false;
+        }
+        if !SHOW_LAN_EXTENSION {
+            self.notice = Some(tr!("房主授权不能用作联机组码。", "Host access cannot be used as a group code.").into());
+            return true;
         }
         match LanInvite::decode(input) {
             Ok(invite) => self.offer_lan_import(LanImport { server: invite.server, group: Some(invite.group) }),

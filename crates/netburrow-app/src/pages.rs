@@ -96,6 +96,8 @@ impl NetBurrowApp {
         }
     }
     pub(super) fn connection_editable(&self) -> bool {
+        #[cfg(windows)]
+        if self.startup.confirming() { return false; }
         self.client.is_none()
             && self.preflight.is_none()
             && !self.lan_busy()
@@ -808,7 +810,25 @@ impl NetBurrowApp {
                 ));
                 return;
             }
+            #[cfg(windows)]
+            if !update_package::standard_channel() && self.smoke_test.is_none() {
+                ui.label(netburrow_core::text!(
+                    "开发版和特殊构建不安装标准版更新。",
+                    "Development and special builds do not install standard updates."
+                ));
+                ui.hyperlink_to(netburrow_core::text!("查看发行版 ↗", "View releases ↗"), update_check::RELEASES);
+                return;
+            }
+            #[cfg(windows)]
+            if let Some(error) = self.startup.problem.as_ref().or(self.startup.install_problem.as_ref()) {
+                widgets::banner(ui, Tone::Warn, error, false);
+                ui.hyperlink_to(netburrow_core::text!("手动下载完整包 ↗", "Download the full archive ↗"), update_check::RELEASES);
+            }
             let live = self.smoke_test.is_none() && !cfg!(test);
+            #[cfg(windows)]
+            let installable = self.startup.can_install();
+            #[cfg(not(windows))]
+            let installable = true;
             let mut auto_check = self.settings.auto_check_updates;
             if widgets::switch_row(
                 ui,
@@ -862,13 +882,13 @@ impl NetBurrowApp {
                         if checked.comparison == std::cmp::Ordering::Greater {
                             ui.horizontal(|ui| {
                                 if self.update_check.downloaded {
-                                    install_clicked = ui.add_enabled_ui(live && !self.update_check.is_busy(), |ui| {
+                                    install_clicked = ui.add_enabled_ui(live && installable && !self.update_check.is_busy(), |ui| {
                                         widgets::button(ui, widgets::Kind::Primary, None, if cfg!(target_os = "macos") {
                                             netburrow_core::text!("在 Finder 中显示", "Show in Finder")
                                         } else { netburrow_core::text!("重启并更新", "Restart and update") }, Vec2::new(0.0, 32.0))
                                     }).inner.clicked();
                                 } else {
-                                    download_clicked = ui.add_enabled_ui(live && !self.update_check.is_busy(), |ui| {
+                                    download_clicked = ui.add_enabled_ui(live && installable && !self.update_check.is_busy(), |ui| {
                                         widgets::button(ui, widgets::Kind::Primary, None, netburrow_core::text!("下载更新", "Download update"), Vec2::new(0.0, 32.0))
                                     }).inner.clicked();
                                 }
@@ -890,7 +910,7 @@ impl NetBurrowApp {
                 ui.add(egui::ProgressBar::new(self.update_check.percent as f32 / 100.0).show_percentage());
             } else if self.update_check.activity == update_check::Activity::Preparing || self.update_check.activity == update_check::Activity::Restoring {
                 ui.horizontal(|ui| { ui.spinner(); ui.label(netburrow_core::text!("正在校验更新包…", "Verifying update package…")); });
-            } else if self.update_check.downloaded {
+            } else if self.update_check.downloaded && installable {
                 ui.small(if cfg!(target_os = "macos") { netburrow_core::text!("Mac 完整包已校验。", "Mac archive verified.") } else { netburrow_core::text!("更新已下载，可重启安装。", "Update downloaded and ready to install.") });
             }
             if let Some(error) = &self.update_check.action_error {
@@ -911,10 +931,7 @@ impl NetBurrowApp {
                     }
                 }
                 #[cfg(windows)]
-                match update_package::ensure_game_exited() {
-                    Ok(()) => self.update_check.prepare_install(),
-                    Err(error) => self.update_check.action_error = Some(error),
-                }
+                self.request_install(false);
             }
         });
         widgets::section(ui, netburrow_core::text!("开源许可", "Open source licenses"), |ui| {

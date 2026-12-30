@@ -41,12 +41,10 @@ UPSTREAM_FILES = {
     "rust-windowing/android-ndk-rs": ("LICENSE-APACHE", "LICENSE-MIT"),
     "madsmtm/objc2": ("LICENSE.txt", "LICENSE.md"),
     "aclysma/profiling": ("LICENSE-APACHE", "LICENSE-MIT"),
-    "velopack/velopack": ("LICENSE",),
     "sancane/precis": ("LICENSE",),
     "retep998/winapi-rs": ("LICENSE-APACHE", "LICENSE-MIT"),
 }
 UPSTREAM_COMMITS = {
-    ("velopack", "1.2.161"): "92d6a1c91716729d449034df5c50307dcce39493",
     # 两份 GNU 导入库缺少 VCS 记录；该上游提交把两份清单都设为 0.4.0。
     ("winapi-i686-pc-windows-gnu", "0.4.0"): "9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa",
     ("winapi-x86_64-pc-windows-gnu", "0.4.0"): "9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa",

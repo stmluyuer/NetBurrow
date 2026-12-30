@@ -64,6 +64,25 @@ impl Rooms {
         self.prefs.entry == Entry::Trusted
     }
 
+    #[cfg(windows)]
+    pub(super) fn unsaved_input(&self, current: &Settings, saved: &Settings) -> bool {
+        if !self.invitation.is_empty() || self.stored_error.is_some()
+            || current.display_name != saved.display_name
+        {
+            return true;
+        }
+        // 可信入口会把原有服务器和组码临时收进 legacy。不能拿可信服务器地址
+        // 直接与 settings.json 中保留的旧地址比较，否则每次更新都误报未保存。
+        if let Some((server, group)) = &self.legacy {
+            if *server != saved.server || *group != saved.group { return true; }
+            let remembered = self.prefs.server.as_ref().and_then(|s| s.history_key().ok())
+                .and_then(|key| current.recent_connections.iter().find(|entry| entry.server == key))
+                .map(|entry| entry.group.as_str()).unwrap_or_default();
+            return current.group != remembered;
+        }
+        current.server != saved.server || current.group != saved.group
+    }
+
     pub(super) fn entry_selected(&self) -> bool {
         self.prefs.entry != Entry::Choose
     }
@@ -295,6 +314,8 @@ impl NetBurrowApp {
                 tr!("已入组，最近记录未能保存。", "Joined the group, but recent history could not be saved.")
                     .into(),
             );
+        } else if self.p2p.trusted() {
+            self.saved_settings.display_name.clone_from(&self.settings.display_name);
         }
     }
 

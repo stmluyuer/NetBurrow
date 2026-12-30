@@ -48,13 +48,18 @@ fn location(ui: &mut egui::Ui, label: &str, value: impl std::fmt::Display) {
 
 fn prior_settings(found: &Discovery) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    let files: &[&str] = if lan_ui::SHOW_LAN_EXTENSION {
+        &["settings.json", "lan-settings.json"]
+    } else {
+        &["settings.json"]
+    };
     for bottle in &found.bottles {
         let Ok(users) = fs::read_dir(bottle.join("drive_c/users")) else {
             continue;
         };
         for user in users.flatten().take(64) {
             let root = user.path().join("AppData/Local/NetBurrow");
-            for file in ["settings.json", "lan-settings.json"] {
+            for &file in files {
                 let path = root.join(file);
                 if path.is_file() {
                     paths.push(path);
@@ -534,8 +539,8 @@ impl NetBurrowApp {
             tr!("导入 Windows 版设置", "Import Windows settings"),
             |ui| {
                 ui.small(tr!(
-                    "从原来的 NetBurrow 读取。原版和 LAN 分开确认，原文件不变。",
-                    "Import Steam and LAN settings separately. The original files are unchanged."
+                    "从原来的 NetBurrow 读取设置，确认后导入，原文件不变。",
+                    "Review settings from your previous installation before importing. The original file is unchanged."
                 ));
                 if !self.connection_editable() || self.game_dirty() || self.smoke_test.is_some() {
                     ui.small(tr!(
@@ -568,10 +573,12 @@ impl NetBurrowApp {
                         .button(tr!("选择设置文件…", "Choose settings file…"))
                         .clicked()
                     {
-                        match file_picker::pick_mac_file(tr!(
-                            "选择 settings.json 或 lan-settings.json",
-                            "Choose settings.json or lan-settings.json"
-                        )) {
+                        let title = if lan_ui::SHOW_LAN_EXTENSION {
+                            tr!("选择 settings.json 或 lan-settings.json", "Choose settings.json or lan-settings.json")
+                        } else {
+                            tr!("选择 settings.json", "Choose settings.json")
+                        };
+                        match file_picker::pick_mac_file(title) {
                             Ok(path) => chosen = path,
                             Err(error) => self.notice = Some(error),
                         }
@@ -598,12 +605,15 @@ impl NetBurrowApp {
             return Err(tr!("请选择本地设置文件。", "Choose a local settings file.").into());
         }
         if short_name(path).eq_ignore_ascii_case("lan-settings.json") {
+            if !lan_ui::SHOW_LAN_EXTENSION {
+                return Err(tr!("请选择原版联机的 settings.json。", "Choose settings.json for Steam multiplayer.").into());
+            }
             self.offer_lan_settings_import(netburrow_core::lan_settings::read_lan_import(path)?);
             return Ok(());
         }
         let invalid = tr!(
-            "无法读取旧设置。请选择原版 settings.json 或 LAN 的 lan-settings.json。",
-            "Choose the original settings.json or lan-settings.json file."
+            "无法读取旧设置。请选择有效的 NetBurrow 设置文件。",
+            "Cannot read the previous settings. Choose a valid NetBurrow settings file."
         );
         let file = fs::File::open(path).map_err(|_| invalid)?;
         let mut bytes = Vec::new();
@@ -631,7 +641,7 @@ impl NetBurrowApp {
             ui.set_max_width(390.0);
             ui.heading(tr!("导入原版联机设置？", "Import Steam multiplayer settings?"));
             ui.label(trf!("服务器：{}", "Server: {}", incoming.server));
-            ui.label(tr!("将替换本机原版服务器、组码、显示名、最近记录和传输方式。保留 Mac 游戏环境、实验选项和通用偏好，不改 LAN。", "Replaces Steam server, group, display name, recent groups and transport. Keeps Mac game, experimental options, preferences and LAN."));
+            ui.label(tr!("将替换本机原版服务器、组码、显示名、最近记录和传输方式。保留 Mac 游戏环境、实验选项和通用偏好。", "Replaces Steam server, group, display name, recent groups and transport. Keeps Mac game, experimental options and preferences."));
             if self.requires_explicit_save {
                 ui.label(tr!("将先备份损坏的原版设置，再用本次导入值与当前 Mac 设置重建文件。取消则保留原文件。", "The unreadable file will be backed up, then replaced with the import and current Mac settings. Cancel to keep it unchanged."));
                 if let Some(env) = &self.settings.crossover {

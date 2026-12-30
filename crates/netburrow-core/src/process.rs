@@ -6,7 +6,10 @@ use std::{
 };
 
 pub fn validate_x86_image(path: &Path) -> io::Result<()> {
-    let mut file = File::open(path)?;
+    validate_x86_file(&mut File::open(path)?)
+}
+
+pub(crate) fn validate_x86_file(file: &mut File) -> io::Result<()> {
     let mut dos = [0u8; 64];
     file.read_exact(&mut dos)?;
     if &dos[..2] != b"MZ" {
@@ -241,9 +244,45 @@ mod windows {
         Ok(unsafe { EqualSid(a.User.Sid, b.User.Sid) } != 0)
     }
 
-    pub fn describe_process(pid: u32) -> io::Result<GameProcess> {
-        let process =
-            Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+    /// 桌面窗口唤回和更新交接只认当前会话、当前用户的程序，不受游戏 x86 约束。
+    pub fn desktop_image(pid: u32) -> io::Result<PathBuf> {
+        let handle = Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+        check_user_session(&handle, pid)?;
+        image_path(&handle, 0)
+    }
+
+    fn image_path(handle: &Handle, format: u32) -> io::Result<PathBuf> {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        let mut path = vec![0u16; 32768];
+        let mut count = path.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(handle.0, format, path.as_mut_ptr(), &mut count) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(PathBuf::from(OsString::from_wide(&path[..count as usize])))
+    }
+
+    /// 占用判断包括其他用户和会话。只把进程映像与本次目标的 NT 路径比较，
+    /// 不访问另一个用户的目录，也不因不同会话里的盘符映射不同而误认副本。
+    pub fn uses_desktop_exe(pid: u32, exe: &Path) -> io::Result<bool> {
+        use std::{ffi::OsString, os::windows::{ffi::OsStringExt, io::AsRawHandle}};
+        use windows_sys::Win32::{
+            Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT},
+            System::Threading::PROCESS_NAME_NATIVE,
+        };
+        let handle = Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+        let other = image_path(&handle, PROCESS_NAME_NATIVE)?;
+        let target = File::open(exe)?;
+        let mut path = vec![0u16; 32768];
+        let count = unsafe {
+            GetFinalPathNameByHandleW(target.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_NT)
+        } as usize;
+        if count == 0 || count >= path.len() {
+            return Err(io::Error::other("cannot identify the app image"));
+        }
+        Ok(other.as_os_str().eq_ignore_ascii_case(OsString::from_wide(&path[..count])))
+    }
+
+    fn check_user_session(process: &Handle, pid: u32) -> io::Result<()> {
         let mut our_session = 0;
         let mut their_session = 0;
         if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut our_session) } == 0
@@ -254,6 +293,13 @@ mod windows {
         if our_session != their_session || !same_owner(process.0)? {
             return Err(io::Error::other("target belongs to another user/session"));
         }
+        Ok(())
+    }
+
+    pub fn describe_process(pid: u32) -> io::Result<GameProcess> {
+        let process =
+            Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+        check_user_session(&process, pid)?;
         let (mut machine, mut native_machine) = (0, 0);
         if unsafe { IsWow64Process2(process.0, &mut machine, &mut native_machine) } == 0 {
             return Err(io::Error::last_os_error());

@@ -30,13 +30,13 @@ pub fn misplaced(input: &str) -> Option<&'static str> {
 fn misplaced_lower(input: &str) -> Option<&'static str> {
     if input.starts_with(LOCAL_PREFIX) {
         Some(tr!(
-            "这是本地邀请。请选择「原版联机 → 仅局域网 → 加入」。",
-            "This is a local invitation. Choose Original → Local only → Join."
+            "这是本地邀请。请选择「仅局域网 → 加入」。",
+            "This is a local invitation. Choose Local only → Join."
         ))
     } else if input.starts_with("nbl1:") {
         Some(tr!(
-            "这是 Isaac LAN 房主授权。请到「LAN 扩展 → 设置」导入。",
-            "Import this Isaac LAN host invitation under LAN extension → Settings."
+            "这是房主授权，不能用作原版联机的组码或本地邀请。",
+            "This host access code is not a group code or a local invitation for Steam multiplayer."
         ))
     } else if input.starts_with(TRUST_PREFIX) {
         Some(tr!(

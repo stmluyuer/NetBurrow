@@ -82,13 +82,22 @@ pub fn preflight_lan(request: &LanStartRequest, steam_hook_still_present: bool) 
     report
 }
 
+fn component_directory() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    { crate::windows_runtime::directory().ok() }
+    #[cfg(not(windows))]
+    {
+        let exe = std::env::current_exe().ok()?;
+        #[cfg(target_os = "macos")]
+        { Some(crate::mac_bridge::directory(exe.parent()?)) }
+        #[cfg(not(target_os = "macos"))]
+        { Some(exe.parent()?.to_owned()) }
+    }
+}
+
 /// Runs on the caller's background worker. Does not launch the game or inject a DLL.
 pub fn preflight(settings: &Settings) -> PreflightReport {
-    let directory = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_owned));
-    #[cfg(target_os = "macos")]
-    let directory = directory.as_deref().map(crate::mac_bridge::directory);
+    let directory = component_directory();
     let mut report = local_checks(settings, directory.as_deref());
     if !report.can_start() {
         return report;
@@ -113,9 +122,7 @@ pub fn preflight_request(request: &crate::StartRequest, cancel: &crate::Cancella
     let mut report = PreflightReport::default();
     if cancel.is_cancelled() { return report; }
     let local = matches!(&request.room, Room::Local { .. });
-    let directory = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
-    #[cfg(target_os = "macos")]
-    let directory = directory.as_deref().map(crate::mac_bridge::directory);
+    let directory = component_directory();
     report = check_environment(&request.settings, directory.as_deref(), local);
     if cancel.is_cancelled() { return PreflightReport::default(); }
     if !report.can_start() { return report; }
@@ -201,8 +208,11 @@ fn check_environment(settings: &Settings, directory: Option<&Path>, local: bool)
         )),
         Err(error) => report.add("CrossOver", CheckLevel::Failed, error),
     }
-    for name in ["netburrow-injector.exe", "netburrow_hook.dll",
-        #[cfg(target_os = "macos")] "netburrow-bridge.exe"] {
+    #[cfg(windows)]
+    let components = crate::windows_runtime::checks(directory);
+    #[cfg(not(windows))]
+    let components = ["netburrow-injector.exe", "netburrow_hook.dll",
+        #[cfg(target_os = "macos")] "netburrow-bridge.exe"].into_iter().map(|name| {
         let result = directory
             .ok_or_else(|| crate::text!("无法确定程序目录", "Cannot locate the application folder").to_owned())
             .and_then(|directory| {
@@ -210,6 +220,9 @@ fn check_environment(settings: &Settings, directory: Option<&Path>, local: bool)
                     crate::text_format!("{name} 缺失、不可读或非 32 位，请完整解压程序包。", "{name} is missing, unreadable, or not 32-bit. Extract the complete package again.")
                 })
             });
+        (name, result)
+    });
+    for (name, result) in components {
         match result {
             Ok(()) => report.add(name, CheckLevel::Passed, crate::text!("文件与架构正常。", "File and architecture are valid.")),
             Err(error) => report.add(name, CheckLevel::Failed, error),

@@ -6,7 +6,7 @@
 
 **[v0.5.0 Preview 2（Windows x64）](https://github.com/stmluyuer/NetBurrow/releases/tag/v0.5.0-preview.2) 需手动下载。** 下方“下载客户端”指向最新正式版。预发行版尚未实测多人对局、穿透成功率或换线体验，服务器由管理员另行更新。
 
-以下下载和更新步骤面向 Windows。[Apple 芯片 Mac 试用说明与构建](docs/macos.md)对应单独的 `macos-arm64.zip`，不使用 Windows 安装包。Mac 真机接入和跨平台实战尚待确认。
+以下下载和更新步骤面向 Windows，描述的是当前源码生成的免安装包。已发布的试用包请以对应发行说明为准。[Apple 芯片 Mac 试用说明与构建](docs/macos.md)对应单独的 `macos-arm64.zip`。Mac 真机接入和跨平台实战尚待确认。
 
 [下载客户端](https://github.com/stmluyuer/NetBurrow/releases/latest) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/stmluyuer/NetBurrow/issues) · [部署服务器](docs/server-ai-handoff.md) · [项目架构](docs/architecture.md)
 
@@ -22,7 +22,17 @@
 
 需要 **64 位 Windows** 或 [Apple 芯片 Mac + CrossOver](docs/macos.md)，游戏都使用 **Windows 32 位 `isaac-ng.exe`**。每位玩家都要运行兼容的 NetBurrow，不用安装 Isaac LAN、虚拟网卡或手工映射公网端口。
 
-**Windows** 完整解压 `NetBurrow-0.5.0-win-x64.zip` 到可写的新文件夹，保留根目录的启动器和更新组件。`current` 中的主程序、`netburrow-injector.exe` 和 `netburrow_hook.dll` 必须来自同一包。打开**根目录**的 `NetBurrow.exe`，确认“设置”中的游戏路径，再在首页选“原版联机”。开源许可见“设置 → 关于 → 开源许可”。
+**Windows** 将 `NetBurrow-<版本>-win-x64.zip` 完整解压到单独的文件夹，双击根目录的 `NetBurrow.exe`。不要从压缩包里单独运行 EXE，也不要混用不同包的组件。解压后应有以下文件：
+
+```text
+NetBurrow.exe
+runtime/
+  netburrow-injector.exe
+  netburrow_hook.dll
+README.txt
+```
+
+确认“设置”中的游戏路径，再在首页选“原版联机”。开源许可见“设置 → 关于 → 开源许可”。
 
 **Mac** 用 Finder 解压 `NetBurrow-0.5.0-macos-arm64.zip`，在 macOS 中打开 `NetBurrow.app`，不要在容器里运行它。先选好运行 Windows Steam 的 CrossOver 容器和游戏，随后按下表选入口。该包仅有本地临时签名，未经公证。
 
@@ -72,7 +82,7 @@ LAN 模式只需要房主运行 NetBurrow；朋友在游戏里填写房主提供
 
 连接失效后最多自动尝试 3 次、总窗口 30 秒，凭仅存内存的恢复凭据保留身份与角色，并尽量保持两端 UDP 端点。恢复只提示“通道已恢复”，不保证游戏无感续局；游戏仍掉线时使用扩展的“重连游戏”，提示原玩家仍在线时稍后重试。主动断开、恢复窗口过期、工具退出或 Relay 重启后不能保证恢复原席位。LAN 没有 TCP 回退，UDP 不可用时会明确失败。
 
-同一游戏进程本次已被原版联机注入 Hook 时，切换到 LAN 前需完全退出游戏。LAN 内断开不会关闭游戏，也不要求为了卸载 LAN 组件而重启游戏。更新程序仍要求完全退出游戏。
+同一游戏进程本次已被原版联机注入 Hook 时，切换到 LAN 前需完全退出游戏。LAN 内断开不会关闭游戏，也不要求为了卸载 LAN 组件而重启游戏。安装客户端更新前仍需完全退出游戏。
 
 ## 使用时要知道
 
@@ -83,9 +93,13 @@ LAN 模式只需要房主运行 NetBurrow；朋友在游戏里填写房主提供
 - “设置 → 原有服务器”的 TCP / UDP 偏好只影响旧中继，可靠消息仍用 TCP。可信入口的中继使用 TLS。玩家对可各自选择不同路径，甚至发送与接收方向也不同。单机最多看到四人中的三对，不据此推断其余三对。
 - “日志与诊断 → 联机质量”区分服务器心跳、逐对同路往返、发送选路及实际接收。低延迟不一定更稳，持续抖动和积压也影响切换。可靠消息的接纳回执表示对端工具交付队列已接纳，不代表游戏已读取或世界同步。旧端 TCP 探测不能代表游戏通路，超时或缺号也不能换算成 UDP 丢包率。
 
-默认启动后自动检查更新，也可在“设置 → 关于”手动检查或关闭自动检查。发现新版后可在程序内下载并查看进度；下载完成后，由你确认安装并重启。安装前需要断开联机并完全退出游戏，工具会再次确认安全状态，避免覆盖仍在使用的接入组件；下载或校验失败时可重试，也可前往发布页手动下载。
+## Windows 更新与换目录
 
-已经使用旧版三文件 ZIP 的用户，需要先手动下载一次新版便携包，退出游戏和工具后完整解压到新文件夹，不要直接覆盖旧目录。以后保留整个便携目录即可使用应用内更新。设置继续保存在本机原位置，首次迁移及后续更新都会保留。服务器更新由管理员在当前对局结束后处理，步骤见[部署说明](docs/server-ai-handoff.md)。
+标准包默认在启动后检查更新，也可在“设置 → 关于”手动检查或关闭自动检查。下载不会断开联机。保存编辑、完全退出游戏后，点击“重启并更新”。安装准备就绪后，工具会自动断开联机并重启。程序只更新你确认时正在运行的那一份。
+
+设置、日志和诊断保存在当前用户的 `%LOCALAPPDATA%\NetBurrow`。同一账号重新解压到别处仍用同一份数据，删除程序文件夹不会删除这些数据。已有客户端在托盘运行时，再打开另一份只会唤回正在运行的窗口。要换版本，先退出原来的客户端。移动程序后，如需“登录时启动”，请在新位置重新指定。
+
+如果程序目录只读、组件缺失或更新后无法启动，请退出工具和游戏，从[发行页](https://github.com/stmluyuer/NetBurrow/releases)下载完整 ZIP，解压到新文件夹，再打开根目录的 `NetBurrow.exe`。无需复制设置，也不要运行 `runtime\update` 里的临时文件。服务器更新由管理员在当前对局结束后处理，步骤见[部署说明](docs/server-ai-handoff.md)。
 
 ## 遇到问题
 
@@ -111,9 +125,15 @@ rustup update stable
 rustup default stable
 rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
 cargo fetch --locked
-cargo build --locked --target x86_64-pc-windows-msvc -p netburrow-app
 cargo build --locked --target i686-pc-windows-msvc -p netburrow-injector -p netburrow-hook
+cargo build --locked --target x86_64-pc-windows-msvc -p netburrow-app
+$x86 = '.local\target\i686-pc-windows-msvc\debug'
+$runtime = '.local\target\x86_64-pc-windows-msvc\debug\runtime'
+New-Item -ItemType Directory -Force -Path $runtime | Out-Null
+Copy-Item -LiteralPath "$x86\netburrow-injector.exe", "$x86\netburrow_hook.dll" -Destination $runtime
 ```
+
+开发构建不需要设置下文的打包变量。每次修改 x86 组件后，把重新编译的两件复制到主程序旁的 `runtime`。开发构建不能安装标准版更新。
 
 按改动选择相关检查：
 
@@ -136,18 +156,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\打包客户端.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
 ```
 
-产物在 `.local\dist`。默认将版本末位加 1；可用 `-Version` 指定版本。同版本返工时用 `-KeepVersion -BuildTag <新的八位小写十六进制数>`，将包、更新目录和构建记录放在独立构建号目录；Mac 用相同的 `--build-tag`。不指定批次只用 `-KeepVersion` 会覆盖同版本产物。已经分发的包有变化时应使用新版本。工具链和依赖缓存齐全时，`scripts\package.ps1` 可加 `-Offline`。`-SkipBuild` 只复用版本、文件哈希、Velopack 版本及内置公钥都匹配的构建记录；旧版构建记录需要先用 `-KeepVersion` 重新构建。
+产物在 `.local\dist`。默认将版本末位加 1；可用 `-Version` 指定版本。同版本返工时给 `scripts\package.ps1` 传入 `-KeepVersion -BuildTag <新的八位小写十六进制数>`，将包、更新目录和构建记录放在独立构建号目录；Mac 用相同的 `--build-tag`。不指定批次只用 `-KeepVersion` 会覆盖同版本产物。已经分发的包有变化时应使用新版本。工具链和依赖缓存齐全时，`scripts\package.ps1` 可加 `-Offline`。`-SkipBuild` 只复用布局、平台和变体、版本、构建号、三件运行文件的摘要及内置公钥都匹配的构建记录。
 
 打包脚本输出的 `Build` 由 Git 基线短号（无仓库时为 `local`）和一次构建编号组成，便于区分同版本的试用包，并不表示源码已提交。试用包旁的同名 `.build.txt` 记录 ZIP 文件名、构建号、字节数和 SHA-256；请一起保留，应用启动前就退出时也能据此认包。该记录不参与正式更新。直接开发构建默认显示 `dev`。
 
-打包使用固定版本的 Velopack CLI `1.2.161`，脚本优先读取 `.local\tools\velopack\vpk.exe`，也可使用 PATH 中同版本的 `vpk.exe`。缺少时先安装 .NET SDK，然后执行一次 `dotnet tool install vpk --version 1.2.161 --tool-path .local\tools\velopack`。脚本不会安装或下载工具，也不会发布到网络。Velopack 使用 `NetBurrow` 包标识、`win` 通道、`win-x64` 目标，生成完整更新包和支持应用内更新的便携 ZIP；当前不生成增量包或安装程序。
+脚本先构建 x86 注入器和 Hook，再把两者的 SHA-256 和字节数分别通过 `NETBURROW_INJECTOR_SHA256`、`NETBURROW_HOOK_SHA256`、`NETBURROW_INJECTOR_SIZE`、`NETBURROW_HOOK_SIZE` 传入 x64 主程序构建。`NETBURROW_WINDOWS_CHANNEL` 由脚本设为 `win-x64`（标准包）或 `special`（`-PackageLabel` 或 `-CrossOver` 试用包）。特别版不安装标准更新。脚本只生成本地产物，不发布到网络。
 
-打包需要根目录的 `LICENSE` 和 `THIRD_PARTY_LICENSES.txt`：客户端构建时把两者压缩内置到 `NetBurrow.exe`（“关于”页可查看），客户端 ZIP 包含运行文件和 Velopack 更新组件；Relay 源码包仍附带这两个许可文件。
+打包需要根目录的 `LICENSE` 和 `THIRD_PARTY_LICENSES.txt`：客户端构建时把两者压缩内置到 `NetBurrow.exe`（“关于”页可查看）。客户端 ZIP 只包含前述四个文件，Relay 源码包仍附带这两个许可文件。
 
 <details>
 <summary>发布客户端更新</summary>
 
-从 0.2.6 起，源码、[客户端下载](https://github.com/stmluyuer/NetBurrow/releases)和问题反馈统一在本仓库，客户端也从本仓库检查更新。正式更新以 Ed25519 签名验证 `releases.win.json` 原始字节，再核对全量包的 SHA-256 和大小。公钥为仓库中的 `crates/netburrow-app/assets/update-public-key.bin`；私钥是 32 字节随机种子，默认只存于 Git 忽略的 `.local/keys/update-signing.key`，也可用 `-SigningKeyPath` 或 `NETBURROW_UPDATE_SIGNING_KEY` 指定外部私钥文件。私钥必须另行安全备份，不要提交、上传到 Release 或放进客户端包。
+Windows 正式更新和[手动下载](https://github.com/stmluyuer/NetBurrow/releases)使用同一份 ZIP。客户端先用 Ed25519 验证 `releases.win-x64.json` 原始字节的签名，再核对 ZIP 的 SHA-256 和大小。公钥为仓库中的 `crates/netburrow-app/assets/update-public-key.bin`；私钥是 32 字节随机种子，默认只存于 Git 忽略的 `.local/keys/update-signing.key`，也可用 `-SigningKeyPath` 或 `NETBURROW_UPDATE_SIGNING_KEY` 指定外部私钥文件。私钥必须另行安全备份，不要提交、上传到 Release 或放进客户端包。
 
 当前发行公钥已经固定。接手构建时从维护者取得匹配的私钥，不要重新生成；首次建立独立发行项目且尚未发布时，才执行下面的密钥初始化命令。工具用 `create_new` 创建文件，已有公钥或私钥时会拒绝覆盖：
 
@@ -163,20 +183,17 @@ cargo run --locked --target x86_64-pc-windows-msvc -p netburrow-app --bin sign-u
 .\打包客户端.ps1 -ReleaseNotesPath .\更新说明.txt
 ```
 
-脚本在变更版本及替换发行文件前检查签名材料，缺私钥或私钥不匹配时停止。未传入更新说明时，仍可生成本地便携包用于验收，但不会签名或生成正式发布所需的 `latest.json`。
+脚本在变更版本及替换发行文件前检查签名材料，缺私钥或私钥不匹配时停止。未传入更新说明时，只生成本地客户端 ZIP 和构建收据，不生成正式更新清单和签名。
 
-在本仓库创建 `v<版本>` 的 Draft Release，标签指向实际构建的源码提交，按脚本提示上传以下五个附件，核对标签、清单和程序版本后再发布并标记 Latest，注明对应的源码提交：
+在本仓库创建 `v<版本>` 的 Draft Release，标签指向实际构建的源码提交。Windows 上传以下三个附件，核对标签、清单和程序版本后再发布并标记 Latest，注明对应的源码提交：
 
-- `NetBurrow-<版本>-win-x64.zip`：保留旧客户端认识的下载名称，内容是新的便携目录。
-- `.local\dist\updates\<版本>` 中唯一的 `*-full.nupkg`：应用内更新使用的全量包。
-- 同目录的 `releases.win.json` 和 `releases.win.json.sig`：原始清单与 64 字节二进制签名。
-- 同目录的 `latest.json`：继续仅包含 `version` / `notes`，供旧版客户端检查更新和读取说明。
+- `NetBurrow-<版本>-win-x64.zip`：完整免安装包。
+- 产物目录下 `updates\<版本>\releases.win-x64.json`：记录 `platform`、`version`、`notes`、`filename`、`size` 和 `sha256` 的 UTF-8 清单。
+- 同目录的 `releases.win-x64.json.sig`：64 字节二进制签名。
 
-不要编辑签名后的 `releases.win.json`，不要把特别版或测试包设为最新正式版。发布后，确认未登录也能下载全部五个附件，再用旧客户端检查和新版便携客户端验证更新。若需要同步更新 Relay，须在更新说明中写明；客户端不会代替管理员更新 Relay，也不自动判断 Relay 协议兼容性。更新清单签名用于客户端校验更新来源，不是 Windows 代码签名证书。
+签名后不要修改清单或重新压缩 ZIP。不要把特别版或测试包设为最新正式版。若需要同步更新 Relay，须在更新说明中写明；客户端不会代替管理员更新 Relay，也不自动判断 Relay 协议兼容性。更新清单签名用于客户端校验更新来源，不是 Windows 代码签名证书。
 
-双平台发布使用本仓库 Actions 中的 [release-client.yml](.github/workflows/release-client.yml)。仓库 Secret NETBURROW_UPDATE_SIGNING_KEY_BASE64 应为上述同一份 32 字节私钥的 Base64 编码；不要重新生成密钥。普通 main 版本提交只验证 Windows，不公开 Release。手动运行时，先在 macOS 15、26 上启动同一份 Apple 芯片版，再打包 Windows（vpk 1.2.161），验证两个平台的更新签名、版本和包哈希。勾选 publish 才会把 Windows 五个附件与 Mac ZIP、`releases.macos-arm64.json` 及其 `.sig` 一起发布；缺少签名密钥时不允许发布，已发布附件不会被覆盖。
-
-**旧版升级过渡：** [NetBurrow-Releases](https://github.com/stmluyuer/NetBurrow-Releases) 保留历史版本及 0.2.6 的 ZIP 和更新清单。0.2.5 及更早版本先升级到 0.2.6，再从本仓库手动下载支持应用内更新的新便携包；旧仓库不再承担后续正式版本发布。历史迁移标签只用于保留下载入口，不代表原包的准确构建源码，详见对应发行说明。
+双平台发布使用本仓库 Actions 中的 [release-client.yml](.github/workflows/release-client.yml)。仓库 Secret `NETBURROW_UPDATE_SIGNING_KEY_BASE64` 应为上述同一份 32 字节私钥的 Base64 编码；不要重新生成密钥。普通 main 版本提交只验证 Windows，不公开 Release。手动运行时，先在 macOS 15、26 上启动同一份 Apple 芯片版，再打包 Windows，验证两个平台的更新签名、版本和包哈希。勾选 `publish` 才会把 Windows 三个附件与 Mac ZIP、`releases.macos-arm64.json` 及其 `.sig` 共六个附件一起发布；缺少签名密钥时不允许发布，已发布附件不会被覆盖。
 
 </details>
 

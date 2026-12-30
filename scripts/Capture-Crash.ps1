@@ -196,7 +196,8 @@ function New-CaptureSession {
     $metadata.package_files = @()
     foreach ($name in 'NetBurrow.exe', 'netburrow-injector.exe', 'netburrow_hook.dll') {
         Assert-NotCancelled
-        $file = Join-Path $PackageDirectory $name
+        $folder = if ($name -eq 'NetBurrow.exe') { $PackageDirectory } else { Join-Path $PackageDirectory 'runtime' }
+        $file = Join-Path $folder $name
         if (Test-Path -LiteralPath $file -PathType Leaf) {
             $metadata.package_files += @{ name = $name; sha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash }
         }

@@ -47,6 +47,8 @@ mod mac_bridge;
 pub mod diagnostics;
 mod diagnostics_report;
 pub mod process;
+#[cfg(windows)]
+pub mod windows_runtime;
 mod settings;
 mod preflight;
 mod quality;
@@ -77,13 +79,18 @@ pub struct SingleInstance {
 #[cfg(windows)]
 impl SingleInstance {
     pub fn acquire() -> Result<Option<Self>, String> {
-        Self::acquire_named(
-            "Local\\NetBurrow.Desktop.1",
-            "Local\\NetBurrow.Desktop.Activate.1",
-        )
+        Self::open(false)
     }
 
-    fn acquire_named(mutex_name: &str, activation_name: &str) -> Result<Option<Self>, String> {
+    /// 交接通道验证后才续持已有对象。互斥量依靠句柄的存活判重，
+    /// 新进程必须在原进程退出前接手，不能在重启时误唤回即将退出的窗口。
+    pub fn continue_update() -> Result<Self, String> {
+        Self::open(true)?.ok_or_else(|| crate::text!(
+            "无法接管正在更新的客户端。", "Cannot take over the updating client."
+        ).to_owned())
+    }
+
+    fn open(handoff: bool) -> Result<Option<Self>, String> {
         use windows_sys::Win32::{
             Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
             System::Threading::{CreateEventW, CreateMutexW, SetEvent},
@@ -91,24 +98,27 @@ impl SingleInstance {
                 AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId,
             },
         };
-        let event_name = process::wide(activation_name);
+        let event_name = process::wide("Local\\NetBurrow.Desktop.Activate.1");
         let activate = process::Handle::new(unsafe {
             CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr())
         })
         .map_err(|e| crate::text_format!("无法初始化窗口唤回：{e}", "Cannot initialize window activation: {e}"))?;
-        let name = process::wide(mutex_name);
+        let name = process::wide("Local\\NetBurrow.Desktop.1");
         let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         let handle = process::Handle::new(raw).map_err(|e| e.to_string())?;
-        if already_exists {
+        if handoff && !already_exists { return Ok(None); }
+        if already_exists && !handoff {
+            let mut pid = 0;
             unsafe {
-                let title = process::wide("NetBurrow");
-                let window = FindWindowW(std::ptr::null(), title.as_ptr());
-                if !window.is_null() {
-                    let mut pid = 0;
-                    GetWindowThreadProcessId(window, &mut pid);
-                    if pid != 0 {
-                        AllowSetForegroundWindow(pid);
+                for title in ["NetBurrow", "NetBurrow · CrossOver"] {
+                    let window = FindWindowW(std::ptr::null(), process::wide(title).as_ptr());
+                    if !window.is_null() {
+                        GetWindowThreadProcessId(window, &mut pid);
+                        if pid != 0 {
+                            AllowSetForegroundWindow(pid);
+                            break;
+                        }
                     }
                 }
                 if SetEvent(activate.0) == 0 {
@@ -116,6 +126,15 @@ impl SingleInstance {
                         std::io::Error::last_os_error()
                     ));
                 }
+            }
+            if pid != 0 && let Ok(active) = process::desktop_image(pid)
+                && let Ok(ours) = std::env::current_exe()
+                && !process::same_path(&active, &ours)
+            {
+                return Err(crate::text!(
+                    "另一位置的 NetBurrow 正在运行。请先从托盘退出，再打开这份程序。",
+                    "NetBurrow is running from another folder. Exit it from the tray before opening this copy."
+                ).into());
             }
             return Ok(None);
         }

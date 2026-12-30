@@ -176,21 +176,39 @@ impl NetBurrowApp {
             ui.label(RichText::new(netburrow_core::text!("重启后生效", "Applies after restart")).size(12.0).color(pal().muted));
         });
         widgets::section(ui, netburrow_core::text!("启动", "Startup"), |ui| {
-            if widgets::switch_row(
-                ui,
-                &mut self.startup_enabled,
-                netburrow_core::text!("登录时启动", "Launch at login"),
-                netburrow_core::text!("启动后需手动启用联机", "Go online manually after launch"),
-            ) && self.smoke_test.is_none()
-            {
-                match startup::set_enabled(self.startup_enabled) {
-                    Ok(()) => self.notice = None,
-                    Err(error) => {
-                        self.startup_enabled = !self.startup_enabled;
-                        self.notice = Some(error);
+            let description = netburrow_core::text!("启动后需手动启用联机", "Go online manually after launch");
+            #[cfg(windows)]
+            let description = if self.startup_elsewhere {
+                netburrow_core::text!("登录时启动的是另一份程序。开启后改用当前副本。", "Login currently starts a different copy. Enable to use this copy instead.")
+            } else { description };
+            #[cfg(windows)]
+            let editable = self.startup_enabled || self.startup.runtime_ready();
+            #[cfg(not(windows))]
+            let editable = true;
+            let mut enabled = self.startup_enabled;
+            if ui.add_enabled_ui(editable, |ui| {
+                widgets::switch_row(ui, &mut enabled, netburrow_core::text!("登录时启动", "Launch at login"), description)
+            }).inner && editable && self.smoke_test.is_none() {
+                let result = (|| {
+                    #[cfg(windows)]
+                    if enabled {
+                        use netburrow_core::windows_runtime;
+                        windows_runtime::validate(&windows_runtime::directory()?)?;
                     }
+                    startup::set_enabled(enabled)
+                })();
+                match result {
+                    Ok(()) => {
+                        self.startup_enabled = enabled;
+                        #[cfg(windows)]
+                        { self.startup_elsewhere = false; }
+                        self.notice = None;
+                    }
+                    Err(error) => self.notice = Some(error),
                 }
             }
+            #[cfg(windows)]
+            if let Some(error) = &self.startup.problem { ui.small(error); }
             ui.separator();
             ui.add_space(4.0);
             if widgets::switch_row(

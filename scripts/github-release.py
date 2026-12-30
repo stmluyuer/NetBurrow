@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -18,12 +19,13 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 import zipfile
-import xml.etree.ElementTree as ET
 
 
 SIGNER = Path(".local/target/x86_64-pc-windows-msvc/release/sign-update.exe")
 PUBLIC_KEY = Path("crates/netburrow-app/assets/update-public-key.bin")
+WIN_FEED = "releases.win-x64.json"
 MAC_FEED = "releases.macos-arm64.json"
+MAX_ZIP_SIZE = 512 * 1024 * 1024
 
 
 def request_bytes(request):
@@ -67,11 +69,13 @@ def validate_version(version):
         raise ValueError(f"Invalid release version: {version}")
 
 
-def validate_assets(version, files, *, legacy=False):
+def validate_assets(version, files, notes, *, legacy=False):
     validate_version(version)
-    expected = {"latest.json", f"NetBurrow-{version}-win-x64.zip"}
-    if not legacy:
-        expected |= {"releases.win.json", "releases.win.json.sig", f"NetBurrow-{version}-full.nupkg"}
+    expected = {f"NetBurrow-{version}-win-x64.zip"}
+    if legacy:
+        expected.add("latest.json")
+    else:
+        expected |= {WIN_FEED, WIN_FEED + ".sig"}
         if MAC_FEED in files:
             expected |= {MAC_FEED, MAC_FEED + ".sig", f"NetBurrow-{version}-macos-arm64.zip"}
     if set(files) != expected:
@@ -79,18 +83,19 @@ def validate_assets(version, files, *, legacy=False):
     for path in files.values():
         if not path.is_file():
             raise ValueError(f"Missing release asset: {path.name}")
+    if not legacy:
+        validate_signed_bundle(version, files, notes)
+        if MAC_FEED in files:
+            verify_feed(files[MAC_FEED], files[MAC_FEED + ".sig"])
+        return
+
+    # 只有历史仓库归档使用旧附件，正式发布不读取这份清单。
     metadata = files["latest.json"].read_bytes()
     manifest = json.loads(metadata.decode("utf-8-sig"))
     if (len(metadata) > 65536 or not isinstance(manifest, dict)
             or manifest.get("version") != version or not isinstance(manifest.get("notes"), str)
-            or not manifest["notes"].strip() or len(manifest["notes"]) > 12000
-            or (not legacy and set(manifest) != {"version", "notes"})):
+            or not manifest["notes"].strip() or len(manifest["notes"]) > 12000):
         raise ValueError("Invalid update manifest")
-    if not legacy:
-        validate_signed_bundle(version, files)
-        if MAC_FEED in files:
-            verify_feed(files[MAC_FEED], files[MAC_FEED + ".sig"])
-        return
     with zipfile.ZipFile(files[f"NetBurrow-{version}-win-x64.zip"]) as archive:
         # Older packages also contained license/readme files; keep them intact.
         names = {Path(name.replace("\\", "/")).name for name in archive.namelist()}
@@ -132,56 +137,50 @@ def macos_assets(version, notes, *, sign=False):
     return {path.name: path for path in (archive, feed, signature)}
 
 
-def validate_signed_bundle(version, files):
-    feed_path = files["releases.win.json"]
-    verify_feed(feed_path, files["releases.win.json.sig"])
-    feed = json.loads(feed_path.read_bytes())
-    assets = feed.get("Assets") if isinstance(feed, dict) else None
-    if not isinstance(assets, list) or len(assets) != 1 or not isinstance(assets[0], dict):
-        raise ValueError("Expected one signed full release asset")
-    asset = assets[0]
-    package_name = f"NetBurrow-{version}-full.nupkg"
-    if (asset.get("PackageId") != "NetBurrow" or asset.get("Version") != version
-            or asset.get("Type") != "Full" or asset.get("FileName") != package_name
-            or type(asset.get("Size")) is not int or not 0 < asset["Size"] <= 512 * 1024 * 1024
-            or not isinstance(asset.get("SHA256"), str)
-            or not re.fullmatch(r"[0-9A-Fa-f]{64}", asset["SHA256"])
-            or not isinstance(asset.get("NotesMarkdown"), str) or len(asset["NotesMarkdown"]) > 12000):
-        raise ValueError("Signed package metadata does not match this release")
-    package_path = files[package_name]
-    if (package_path.stat().st_size != asset["Size"]
-            or hashlib.sha256(package_path.read_bytes()).hexdigest() != asset["SHA256"].lower()):
-        raise ValueError("Full package size or SHA-256 does not match the signed feed")
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate field in signed manifest")
+    return result
 
-    runtime = {"NetBurrow.exe", "netburrow-injector.exe", "netburrow_hook.dll", "sq.version"}
-    portable_names = {".portable", "NetBurrow.exe", "Update.exe"} | {f"current/{name}" for name in runtime}
-    full_names = {"[Content_Types].xml", "NetBurrow.nuspec", "setup.ico", "_rels/.rels",
-                  "lib/app/NetBurrow_ExecutionStub.exe", "lib/app/Squirrel.exe"}
-    full_names |= {f"lib/app/{name}" for name in runtime}
-    with zipfile.ZipFile(files[f"NetBurrow-{version}-win-x64.zip"]) as portable, zipfile.ZipFile(package_path) as full:
-        for archive, expected in [(portable, portable_names), (full, full_names)]:
-            entries = archive.infolist()
-            names = [entry.filename for entry in entries if not entry.is_dir()]
-            if set(names) != expected or len(names) != len(expected):
-                raise ValueError(f"Unexpected Velopack package layout: {archive.filename}")
-            for entry in entries:
-                parts = entry.filename.split("/")
-                if entry.filename.startswith("/") or "\\" in entry.filename or ":" in entry.filename or ".." in parts:
-                    raise ValueError("Unsafe path in release archive")
-            damaged = archive.testzip()
-            if damaged:
-                raise ValueError(f"Corrupt ZIP entry: {damaged}")
-        for name in runtime:
-            if portable.read(f"current/{name}") != full.read(f"lib/app/{name}"):
-                raise ValueError(f"Portable and full package differ: {name}")
-        for portable_name, full_name in [("NetBurrow.exe", "NetBurrow_ExecutionStub.exe"), ("Update.exe", "Squirrel.exe")]:
-            if portable.read(portable_name) != full.read(f"lib/app/{full_name}"):
-                raise ValueError(f"Portable and full package differ: {portable_name}")
-        for data in [portable.read("current/sq.version"), full.read("NetBurrow.nuspec")]:
-            document = ET.fromstring(data)
-            expected = {"id": "NetBurrow", "version": version, "channel": "win", "rid": "win-x64", "mainExe": "NetBurrow.exe"}
-            if any(document.findtext(f"./{{*}}metadata/{{*}}{name}") != value for name, value in expected.items()):
-                raise ValueError("Velopack bundle manifest does not match this release")
+
+def validate_signed_bundle(version, files, notes):
+    feed_path = files[WIN_FEED]
+    verify_feed(feed_path, files[WIN_FEED + ".sig"])
+    feed = json.loads(feed_path.read_bytes().decode("utf-8"), object_pairs_hook=unique_fields)
+    package_name = f"NetBurrow-{version}-win-x64.zip"
+    package_path = files[package_name]
+    size = package_path.stat().st_size
+    notes = notes.strip().replace("\r\n", "\n").replace("\r", "\n")
+    if not 0 < size <= MAX_ZIP_SIZE or not 0 < len(notes) <= 12000:
+        raise ValueError("Invalid Windows ZIP or release notes size")
+    with package_path.open("rb") as source:
+        checksum = hashlib.file_digest(source, "sha256").hexdigest()
+    expected = {"platform": "win-x64", "version": version, "notes": notes,
+                "filename": package_name, "size": size, "sha256": checksum}
+    if feed != expected or type(feed["size"]) is not int:
+        raise ValueError("Signed Windows manifest does not match the ZIP and release notes")
+
+    limits = {"NetBurrow.exe": MAX_ZIP_SIZE, "README.txt": 64 * 1024,
+              "runtime/netburrow-injector.exe": 64 * 1024 * 1024,
+              "runtime/netburrow_hook.dll": 64 * 1024 * 1024}
+    with zipfile.ZipFile(package_path) as archive:
+        # infolist 不去重；orig_filename 不会把反斜杠、NUL 等别名规范成合法名称。
+        entries = archive.infolist()
+        if len(entries) != len(limits) or {e.orig_filename for e in entries} != limits.keys():
+            raise ValueError("Unexpected Windows ZIP layout or duplicate entries")
+        if sum(e.file_size for e in entries) > MAX_ZIP_SIZE:
+            raise ValueError("Uncompressed Windows ZIP is too large")
+        for entry in entries:
+            if (not 0 < entry.file_size <= limits[entry.orig_filename]
+                    or entry.flag_bits & 1 or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                    or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
+                    or entry.external_attr & (stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_DEVICE
+                                              | stat.FILE_ATTRIBUTE_REPARSE_POINT | 0x08)):
+                raise ValueError(f"Invalid Windows ZIP entry: {entry.orig_filename}")
+        damaged = archive.testzip()
+        if damaged:
+            raise ValueError(f"Corrupt ZIP entry: {damaged}")
 
 
 def find_release(repo, tag):
@@ -197,8 +196,26 @@ def find_release(repo, tag):
     return None
 
 
+def release_body(repo, version, notes, files):
+    commit = os.environ["GITHUB_SHA"]
+    archive = files[f"NetBurrow-{version}-win-x64.zip"]
+    downloads = f"https://github.com/{repo}/releases/download/v{version}"
+    notes += (f"\n## 下载与源码\n\n[Windows x64 便携版]({downloads}/{archive.name})，请完整解压。\n\n"
+              f"SHA-256: `{hashlib.sha256(archive.read_bytes()).hexdigest()}`\n\n")
+    if MAC_FEED in files:
+        mac = files[f"NetBurrow-{version}-macos-arm64.zip"]
+        notes += (f"[Apple Silicon · macOS 12+]({downloads}/{mac.name})，临时签名，未经 Apple 公证。"
+                  f"[使用说明](https://github.com/{repo}/blob/{commit}/docs/macos.md)\n\n"
+                  f"SHA-256: `{hashlib.sha256(mac.read_bytes()).hexdigest()}`\n\n")
+    return notes + (f"构建源码：[{commit}](https://github.com/{repo}/commit/{commit})。\n\n"
+                    "GitHub 自动生成的 Source code 压缩包是源码，不是客户端。\n")
+
+
 def publish(repo, version, title, notes, files, latest, dry_run, *, legacy=False):
-    validate_assets(version, files, legacy=legacy)
+    # 先核对原始更新说明，下载链接、源码及哈希只追加到 GitHub 页面。
+    validate_assets(version, files, notes, legacy=legacy)
+    if not legacy:
+        notes = release_body(repo, version, notes, files)
     for name, path in files.items():
         print(f"{repo} v{version}: {name} {digest(path.read_bytes())}", flush=True)
     if dry_run:
@@ -291,23 +308,10 @@ def main():
         version, notes = current_notes()
         archive = Path(f".local/dist/NetBurrow-{version}-win-x64.zip")
         updates = Path(f".local/dist/updates/{version}")
-        commit = os.environ["GITHUB_SHA"]
-        files = {archive.name: archive}
-        files.update({name: updates / name for name in [
-            "latest.json", "releases.win.json", "releases.win.json.sig", f"NetBurrow-{version}-full.nupkg",
-        ]})
+        files = {archive.name: archive, WIN_FEED: updates / WIN_FEED,
+                 WIN_FEED + ".sig": updates / (WIN_FEED + ".sig")}
         if args.macos:
             files.update(macos_assets(version, notes))
-        downloads = f"https://github.com/{repo}/releases/download/v{version}"
-        notes += (f"\n## 下载与源码\n\n[Windows x64 便携版]({downloads}/{archive.name})，请完整解压。\n\n"
-                  f"SHA-256: `{hashlib.sha256(archive.read_bytes()).hexdigest()}`\n\n")
-        if args.macos:
-            mac = files[f"NetBurrow-{version}-macos-arm64.zip"]
-            notes += (f"[Apple Silicon · macOS 12+]({downloads}/{mac.name})，临时签名，未经 Apple 公证。"
-                      f"[使用说明](https://github.com/{repo}/blob/{commit}/docs/macos.md)\n\n"
-                      f"SHA-256: `{hashlib.sha256(mac.read_bytes()).hexdigest()}`\n\n")
-        notes += (f"构建源码：[{commit}](https://github.com/{repo}/commit/{commit})。\n\n"
-                  "GitHub 自动生成的 Source code 压缩包是源码，不是客户端。\n")
         publish(repo, version, f"NetBurrow v{version}", notes, files, True, args.dry_run)
         return
     if not args.source or not args.tags or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.source):

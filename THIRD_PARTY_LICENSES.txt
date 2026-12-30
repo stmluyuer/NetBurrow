@@ -2,9 +2,9 @@ NETBURROW THIRD-PARTY LICENSES AND NOTICES
 
 Base inventory: python scripts/generate-third-party-licenses.py
 Apple target supplement: locked registry sources and the SPDX terms noted below.
-Cargo.lock SHA256: a486ac552f2748949ae79b5acc542d84c8125f87d263b1efeaab9bfba71e270d
-Inventory: 544 locked third-party packages; 329 distinct notice texts.
-Upstream supplement: 59 packages, using pinned upstream commits.
+Cargo.lock SHA256: b5cd2c873a8a6abd7c9269b134a6f1415d95f1e4ee81d1c99b4958156b5bed7d
+Inventory: 516 locked third-party packages; 316 distinct notice texts.
+Upstream supplement: 58 packages, using pinned upstream commits.
 Embedded Khronos XML notices: 9 occurrences (identical texts deduplicated).
 
 SCOPE
@@ -130,16 +130,6 @@ Declared license: MIT
 Repository: https://github.com/miklelappo/android-properties
 Notice SHA256: e6cf2125132847ba7e2f46d64e64869873d0c097493329e2b4af3db04793151f
   Origin: crate:android-properties 0.2.2/LICENSE
-
-PACKAGE: anyhow 1.0.104
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/dtolnay/anyhow
-Notice SHA256: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
-  Origin: crate:anyhow 1.0.104/LICENSE-APACHE
-Notice SHA256: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
-  Origin: crate:anyhow 1.0.104/LICENSE-MIT
 
 PACKAGE: arboard 3.6.1
 Source: registry+https://github.com/rust-lang/crates.io-index
@@ -931,16 +921,6 @@ Notice SHA256: edd65bdd88957a205c47d53fa499eed8865a70320f0f03f6391668cb304ea376
 Notice SHA256: 231c837c45eb53f108fb48929e488965bc4fcc14e9ea21d35f50e6b99d98685b
   Origin: crate:deranged 0.5.9/LICENSE-MIT
 
-PACKAGE: derivative 2.2.0
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: fcc3dd5e9e9c0b295d6e1e4d811fb6f157d5ffd784b8d202fc62eac8035a770b
-Declared license: MIT/Apache-2.0
-Repository: https://github.com/mcarton/rust-derivative
-Notice SHA256: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
-  Origin: crate:derivative 2.2.0/LICENSE-APACHE
-Notice SHA256: e94997ba9934ce993406caf5d5002a99ac7b0692363cb801e777b961d1934b98
-  Origin: crate:derivative 2.2.0/LICENSE-MIT
-
 PACKAGE: digest 0.10.7
 Source: registry+https://github.com/rust-lang/crates.io-index
 Cargo checksum: 9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292
@@ -1549,16 +1529,6 @@ Notice SHA256: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
 Notice SHA256: 3252fc481fda4d2bad9e1ae675065889abd35c8abb500499ac01e70aaffa02b9
   Origin: crate:glifo 0.1.1/LICENSE-MIT
 
-PACKAGE: glob 0.3.4
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/rust-lang/glob
-Notice SHA256: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
-  Origin: crate:glob 0.3.4/LICENSE-APACHE
-Notice SHA256: 6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb
-  Origin: crate:glob 0.3.4/LICENSE-MIT
-
 PACKAGE: glow 0.17.0
 Source: registry+https://github.com/rust-lang/crates.io-index
 Cargo checksum: 29038e1c483364cc6bb3cf78feee1816002e127c331a1eec55a4d202b9e1adb5
@@ -1723,26 +1693,6 @@ Notice SHA256: a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5
   Origin: crate:hmac 0.13.0/LICENSE-APACHE
 Notice SHA256: 9e0dfd2dd4173a530e238cb6adb37aa78c34c6bc7444e0e10c1ab5d8881f63ba
   Origin: crate:hmac 0.13.0/LICENSE-MIT
-
-PACKAGE: http 1.5.0
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/hyperium/http
-Notice SHA256: 8bb1b50b0e5c9399ae33bd35fab2769010fa6c14e8860c729a52295d84896b7a
-  Origin: crate:http 1.5.0/LICENSE-APACHE
-Notice SHA256: dc91f8200e4b2a1f9261035d4c18c33c246911a6c0f7b543d75347e61b249cff
-  Origin: crate:http 1.5.0/LICENSE-MIT
-
-PACKAGE: httparse 1.10.1
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/seanmonstar/httparse
-Notice SHA256: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
-  Origin: crate:httparse 1.10.1/LICENSE-APACHE
-Notice SHA256: 1626f2c950cee975b5809748e288468141d09aa420314c7c9b35e6e62b772b2d
-  Origin: crate:httparse 1.10.1/LICENSE-MIT
 
 PACKAGE: hybrid-array 0.4.15
 Source: registry+https://github.com/rust-lang/crates.io-index
@@ -2303,20 +2253,6 @@ Declared license: MIT
 Repository: https://github.com/Geal/nom
 Notice SHA256: 4dbda04344456f09a7a588140455413a9ac59b6b26a1ef7cdf9c800c012d87f0
   Origin: crate:nom 7.1.3/LICENSE
-
-PACKAGE: normpath 1.5.2
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: b11ce00d2594068e8a27c9146fdc5cf9f3ac38eb42c7cd34d05fea618873ac9f
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/dylni/normpath
-Notice SHA256: 5efa35ce336ac08bd7a1b54fca03b07b303167d85c209cdbeb8aac4016dfd538
-  Origin: crate:normpath 1.5.2/COPYRIGHT
-Notice SHA256: a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9
-  Origin: crate:normpath 1.5.2/LICENSE-APACHE
-Notice SHA256: e021c8dfcb52f12bc62d0405c14b5273fab253ae593852a23efc5a66b6bfc0f8
-  Origin: crate:normpath 1.5.2/LICENSE-MIT
-Notice SHA256: 6caa651183dd30c01d321ad676a7505ec533db132c8c0b081764621f77dfc6a0
-  Origin: crate:normpath 1.5.2/LICENSE-THIRD-PARTY
 
 PACKAGE: num-bigint 0.4.8
 Source: registry+https://github.com/rust-lang/crates.io-index
@@ -3596,16 +3532,6 @@ Notice SHA256: a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5
 Notice SHA256: b4eb00df6e2a4d22518fcaa6a2b4646f249b3a3c9814509b22bd2091f1392ff1
   Origin: crate:sha1 0.10.7/LICENSE-MIT
 
-PACKAGE: sha1 0.11.0
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/RustCrypto/hashes
-Notice SHA256: a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5
-  Origin: crate:sha1 0.11.0/LICENSE-APACHE
-Notice SHA256: 831e0f43ad0bf014c1c4fec5767aae470434c1d66d6e671be2d823e729063e25
-  Origin: crate:sha1 0.11.0/LICENSE-MIT
-
 PACKAGE: sha2 0.10.9
 Source: registry+https://github.com/rust-lang/crates.io-index
 Cargo checksum: a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283
@@ -3843,16 +3769,6 @@ Declared license: BSD-3-Clause
 Repository: https://github.com/dalek-cryptography/subtle
 Notice SHA256: cc0332a88c2ea21d5f3c1298f966120f4c95196871c3f6bb4fcf615508b93fa1
   Origin: crate:subtle 2.6.1/LICENSE
-
-PACKAGE: syn 1.0.109
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 72b64191b275b66ffe2469e8af2c1cfe3bafa67b529ead792a6d0160888b4237
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/dtolnay/syn
-Notice SHA256: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
-  Origin: crate:syn 1.0.109/LICENSE-APACHE
-Notice SHA256: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
-  Origin: crate:syn 1.0.109/LICENSE-MIT
 
 PACKAGE: syn 2.0.117
 Source: registry+https://github.com/rust-lang/crates.io-index
@@ -4202,26 +4118,6 @@ Repository: https://github.com/briansmith/untrusted
 Notice SHA256: 7abd9b6960dcf7d4d0a48606a5b71bfe37d472db68d70637f3a58a56785f1621
   Origin: crate:untrusted 0.9.0/LICENSE.txt
 
-PACKAGE: ureq 3.5.0
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: cde93ff05758a36a851a398a772b0b79a82fbe3c186a46f2696baaeaf84c966b
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/algesten/ureq
-Notice SHA256: c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
-  Origin: crate:ureq 3.5.0/LICENSE-APACHE
-Notice SHA256: 7e5886959f67f8c75063a9d55cd3cb08c5a8cbea9a944fa1df2d4ae038f53721
-  Origin: crate:ureq 3.5.0/LICENSE-MIT
-
-PACKAGE: ureq-proto 0.6.5
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 841583fc36089d7d59419568ae157f43a5a03a2e5a81ba87c77d1596ef46e922
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/algesten/ureq-proto
-Notice SHA256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
-  Origin: crate:ureq-proto 0.6.5/LICENSE-APACHE.txt
-Notice SHA256: 5b460f37be48ac4cf2181596181cc6cae432fc2caae05944873f380730829a4b
-  Origin: crate:ureq-proto 0.6.5/LICENSE-MIT.txt
-
 PACKAGE: url 2.5.8
 Source: registry+https://github.com/rust-lang/crates.io-index
 Cargo checksum: ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed
@@ -4231,16 +4127,6 @@ Notice SHA256: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
   Origin: crate:url 2.5.8/LICENSE-APACHE
 Notice SHA256: b38f11f6096706e6de553dabe2a7ed142d59b6fa8c97e290c67496154745cdd5
   Origin: crate:url 2.5.8/LICENSE-MIT
-
-PACKAGE: utf8-zero 0.8.1
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/algesten/utf8-zero
-Notice SHA256: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
-  Origin: crate:utf8-zero 0.8.1/LICENSE-APACHE
-Notice SHA256: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
-  Origin: crate:utf8-zero 0.8.1/LICENSE-MIT
 
 PACKAGE: utf8_iter 1.0.4
 Source: registry+https://github.com/rust-lang/crates.io-index
@@ -4284,14 +4170,6 @@ Notice SHA256: a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9
 Notice SHA256: adf157330f722fe7cfd5964a2a6974eff851b718228c6735724a11706e6f4dec
   Origin: crate:vello_cpu 0.0.9/LICENSE-MIT
 
-PACKAGE: velopack 1.2.161
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 4295172ffaad78f9adbab35f7ffefa97e4ceefee9d2c38bda37fdce4d6c66e5a
-Declared license: MIT
-Repository: https://github.com/velopack/velopack
-Notice SHA256: 91845db83551c877ebbb1118e0fb92e4e527290d23b995c55dcd438b3293943f
-  Origin: https://raw.githubusercontent.com/velopack/velopack/92d6a1c91716729d449034df5c50307dcce39493/LICENSE
-
 PACKAGE: version_check 0.9.5
 Source: registry+https://github.com/rust-lang/crates.io-index
 Cargo checksum: 0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a
@@ -4302,16 +4180,6 @@ Notice SHA256: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
 Notice SHA256: b7e650f3fce5c53249d1cdc608b54df156a97edd636cf9d23498d0cfe7aec63e
   Origin: crate:version_check 0.9.5/LICENSE-MIT
 
-PACKAGE: wait-timeout 0.2.1
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11
-Declared license: MIT/Apache-2.0
-Repository: https://github.com/alexcrichton/wait-timeout
-Notice SHA256: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
-  Origin: crate:wait-timeout 0.2.1/LICENSE-APACHE
-Notice SHA256: 378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397
-  Origin: crate:wait-timeout 0.2.1/LICENSE-MIT
-
 PACKAGE: waitgroup 0.1.2
 Source: registry+https://github.com/rust-lang/crates.io-index
 Cargo checksum: d1f50000a783467e6c0200f9d10642f4bc424e39efc1b770203e88b488f79292
@@ -4319,16 +4187,6 @@ Declared license: Apache-2.0
 Repository: https://github.com/laizy/waitgroup-rs
 Notice SHA256: c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
   Origin: crate:waitgroup 0.1.2/LICENSE
-
-PACKAGE: waitpid-any 0.3.0
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 18aa3ce681e189f125c4c1e1388c03285e2fd434ef52c7203084012ac29c5e4a
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/oxalica/waitpid-any
-Notice SHA256: 8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90
-  Origin: crate:waitpid-any 0.3.0/LICENSE-APACHE
-Notice SHA256: fd80a26fbb3f644af1fa994134446702932968519797227e07a1368dea80f0bc
-  Origin: crate:waitpid-any 0.3.0/LICENSE-MIT
 
 PACKAGE: walkdir 2.5.0
 Source: registry+https://github.com/rust-lang/crates.io-index
@@ -4525,14 +4383,6 @@ Notice SHA256: b0f7d40eaa9577d99132579866bf1eaf448577dc737582b8a34f1b3e7fab8994
   Origin: crate:webbrowser 1.2.1/LICENSE-APACHE
 Notice SHA256: 7f0f4f8802c102d35110806d1755b7681127575b644f64750810cc47fa78df5b
   Origin: crate:webbrowser 1.2.1/LICENSE-MIT
-
-PACKAGE: webpki-roots 1.0.11
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: f5f280bbb2b287bc8e7de7e3852945a0ff50d1bbcb5ed42b6c7a568c546df171
-Declared license: CDLA-Permissive-2.0
-Repository: https://github.com/rustls/webpki-roots
-Notice SHA256: e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8
-  Origin: crate:webpki-roots 1.0.11/LICENSE
 
 PACKAGE: webrtc 0.17.5
 Source: registry+https://github.com/rust-lang/crates.io-index
@@ -4734,66 +4584,6 @@ Notice SHA256: b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1
 Notice SHA256: 5b19674a1db628a475850a131956ed49521b744e3dda8f5a94141f9aba681219
   Origin: https://raw.githubusercontent.com/retep998/winapi-rs/9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa/LICENSE-MIT
 
-PACKAGE: windows 0.62.2
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/microsoft/windows-rs
-Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
-  Origin: crate:windows 0.62.2/license-apache-2.0
-Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
-  Origin: crate:windows 0.62.2/license-mit
-
-PACKAGE: windows-collections 0.3.2
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/microsoft/windows-rs
-Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
-  Origin: crate:windows-collections 0.3.2/license-apache-2.0
-Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
-  Origin: crate:windows-collections 0.3.2/license-mit
-
-PACKAGE: windows-core 0.62.2
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/microsoft/windows-rs
-Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
-  Origin: crate:windows-core 0.62.2/license-apache-2.0
-Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
-  Origin: crate:windows-core 0.62.2/license-mit
-
-PACKAGE: windows-future 0.3.2
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/microsoft/windows-rs
-Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
-  Origin: crate:windows-future 0.3.2/license-apache-2.0
-Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
-  Origin: crate:windows-future 0.3.2/license-mit
-
-PACKAGE: windows-implement 0.60.2
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/microsoft/windows-rs
-Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
-  Origin: crate:windows-implement 0.60.2/license-apache-2.0
-Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
-  Origin: crate:windows-implement 0.60.2/license-mit
-
-PACKAGE: windows-interface 0.59.3
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 3f316c4a2570ba26bbec722032c4099d8c8bc095efccdc15688708623367e358
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/microsoft/windows-rs
-Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
-  Origin: crate:windows-interface 0.59.3/license-apache-2.0
-Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
-  Origin: crate:windows-interface 0.59.3/license-mit
-
 PACKAGE: windows-link 0.2.1
 Source: registry+https://github.com/rust-lang/crates.io-index
 Cargo checksum: f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5
@@ -4803,36 +4593,6 @@ Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
   Origin: crate:windows-link 0.2.1/license-apache-2.0
 Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
   Origin: crate:windows-link 0.2.1/license-mit
-
-PACKAGE: windows-numerics 0.3.1
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/microsoft/windows-rs
-Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
-  Origin: crate:windows-numerics 0.3.1/license-apache-2.0
-Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
-  Origin: crate:windows-numerics 0.3.1/license-mit
-
-PACKAGE: windows-result 0.4.1
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/microsoft/windows-rs
-Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
-  Origin: crate:windows-result 0.4.1/license-apache-2.0
-Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
-  Origin: crate:windows-result 0.4.1/license-mit
-
-PACKAGE: windows-strings 0.5.1
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/microsoft/windows-rs
-Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
-  Origin: crate:windows-strings 0.5.1/license-apache-2.0
-Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
-  Origin: crate:windows-strings 0.5.1/license-mit
 
 PACKAGE: windows-sys 0.52.0
 Source: registry+https://github.com/rust-lang/crates.io-index
@@ -4893,16 +4653,6 @@ Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
   Origin: crate:windows-targets 0.53.5/license-apache-2.0
 Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
   Origin: crate:windows-targets 0.53.5/license-mit
-
-PACKAGE: windows-threading 0.2.1
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37
-Declared license: MIT OR Apache-2.0
-Repository: https://github.com/microsoft/windows-rs
-Notice SHA256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
-  Origin: crate:windows-threading 0.2.1/license-apache-2.0
-Notice SHA256: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
-  Origin: crate:windows-threading 0.2.1/license-mit
 
 PACKAGE: windows_aarch64_gnullvm 0.52.6
 Source: registry+https://github.com/rust-lang/crates.io-index
@@ -5186,14 +4936,6 @@ Notice SHA256: 875e64a5df9f892ebd29c71ad0b58a765b5789d7e9142aa70ec07fae74a67686
 Notice SHA256: 319736510aa7dbd6f49546f6ee57c787dbe2c7dfa0507dfbd543375f86a4416d
   Origin: crate:xkeysym 0.2.1/LICENSE-ZLIB
 
-PACKAGE: xml 1.4.0
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: 2f45bb2c13fec6a6cb4c0f76a7e94839e110a14ec803ec2940777a94c347bc52
-Declared license: MIT
-Repository: https://github.com/kornelski/xml-rs
-Notice SHA256: 0dc18d924dc0a5f41172a393012843a5eaaef338e795b3645da9cc3b6068220b
-  Origin: crate:xml 1.4.0/LICENSE
-
 PACKAGE: xml-rs 0.8.28
 Source: registry+https://github.com/rust-lang/crates.io-index
 Cargo checksum: 3ae8337f8a065cfc972643663ea4279e04e7256de865aa66fe25cec5fb912d3f
@@ -5320,14 +5062,6 @@ Repository: https://github.com/zip-rs/zip2
 Notice SHA256: 58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79
   Origin: crate:zip 8.6.0/LICENSE
 
-PACKAGE: zlib-rs 0.6.8
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112
-Declared license: Zlib
-Repository: https://github.com/trifectatechfoundation/zlib-rs
-Notice SHA256: e72111c52b7d96ebe25348dee19f0744f444d3c95ae6b1ecb6ccaecc5bce05ba
-  Origin: crate:zlib-rs 0.6.8/LICENSE
-
 PACKAGE: zmij 1.0.21
 Source: registry+https://github.com/rust-lang/crates.io-index
 Cargo checksum: b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa
@@ -5335,14 +5069,6 @@ Declared license: MIT
 Repository: https://github.com/dtolnay/zmij
 Notice SHA256: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
   Origin: crate:zmij 1.0.21/LICENSE-MIT
-
-PACKAGE: zopfli 0.8.3
-Source: registry+https://github.com/rust-lang/crates.io-index
-Cargo checksum: f05cd8797d63865425ff89b5c4a48804f35ba0ce8d125800027ad6017d2b5249
-Declared license: Apache-2.0
-Repository: https://github.com/zopfli-rs/zopfli
-Notice SHA256: 018b1cb87efdf7a04c2fcc13d57ed63f62149113fb207b27ea13430d64f13513
-  Origin: crate:zopfli 0.8.3/COPYING
 
 PACKAGE: zune-core 0.5.1
 Source: registry+https://github.com/rust-lang/crates.io-index
@@ -10041,28 +9767,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 END NOTICE SHA256: 231c837c45eb53f108fb48929e488965bc4fcc14e9ea21d35f50e6b99d98685b
 
-BEGIN NOTICE SHA256: e94997ba9934ce993406caf5d5002a99ac7b0692363cb801e777b961d1934b98
-Copyright (c) 2016 Martin Carton
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of
-this software and associated documentation files (the "Software"), to deal in
-the Software without restriction, including without limitation the rights to
-use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
-of the Software, and to permit persons to whom the Software is furnished to do
-so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-END NOTICE SHA256: e94997ba9934ce993406caf5d5002a99ac7b0692363cb801e777b961d1934b98
-
 BEGIN NOTICE SHA256: 9e0dfd2dd4173a530e238cb6adb37aa78c34c6bc7444e0e10c1ab5d8881f63ba
 Copyright (c) 2017 Artyom Pavlov
 
@@ -12816,260 +12520,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 END NOTICE SHA256: d288f9c9b4590446ec18c22ead8f8b5a12a3d4025b68f62dc9015063eb9cca69
 
-BEGIN NOTICE SHA256: 8bb1b50b0e5c9399ae33bd35fab2769010fa6c14e8860c729a52295d84896b7a
-                              Apache License
-                        Version 2.0, January 2004
-                     http://www.apache.org/licenses/
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-   "License" shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
-
-   "Licensor" shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
-
-   "Legal Entity" shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   "control" means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
-
-   "You" (or "Your") shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
-
-   "Source" form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
-
-   "Object" form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
-
-   "Work" shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
-
-   "Derivative Works" shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
-
-   "Contribution" shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, "submitted"
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as "Not a Contribution."
-
-   "Contributor" shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
-
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
-
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
-
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
-
-   (d) If the Work includes a "NOTICE" text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
-
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-   To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets "[]"
-   replaced with your own identifying information. (Don't include
-   the brackets!)  The text should be enclosed in the appropriate
-   comment syntax for the file format. We also recommend that a
-   file or class name and description of purpose be included on the
-   same "printed page" as the copyright notice for easier
-   identification within third-party archives.
-
-Copyright 2017 http-rs authors
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-	http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-END NOTICE SHA256: 8bb1b50b0e5c9399ae33bd35fab2769010fa6c14e8860c729a52295d84896b7a
-
-BEGIN NOTICE SHA256: dc91f8200e4b2a1f9261035d4c18c33c246911a6c0f7b543d75347e61b249cff
-Copyright (c) 2017 http-rs authors
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-END NOTICE SHA256: dc91f8200e4b2a1f9261035d4c18c33c246911a6c0f7b543d75347e61b249cff
-
-BEGIN NOTICE SHA256: 1626f2c950cee975b5809748e288468141d09aa420314c7c9b35e6e62b772b2d
-Copyright (c) 2015-2025 Sean McArthur
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-END NOTICE SHA256: 1626f2c950cee975b5809748e288468141d09aa420314c7c9b35e6e62b772b2d
-
 BEGIN NOTICE SHA256: f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2
 UNICODE LICENSE V3
 
@@ -15053,487 +14503,6 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 END NOTICE SHA256: 4dbda04344456f09a7a588140455413a9ac59b6b26a1ef7cdf9c800c012d87f0
-
-BEGIN NOTICE SHA256: 5efa35ce336ac08bd7a1b54fca03b07b303167d85c209cdbeb8aac4016dfd538
-Copyright (c) 2020 dylni (https://github.com/dylni)
-
-Some files also include explicit copyright notices.
-
-Licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or the MIT
-license <LICENSE-MIT>, at your option. All files in this project may not be
-copied, modified, or distributed except according to those terms.
-END NOTICE SHA256: 5efa35ce336ac08bd7a1b54fca03b07b303167d85c209cdbeb8aac4016dfd538
-
-BEGIN NOTICE SHA256: e021c8dfcb52f12bc62d0405c14b5273fab253ae593852a23efc5a66b6bfc0f8
-MIT License
-
-Copyright (c) 2020 dylni (https://github.com/dylni)
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-END NOTICE SHA256: e021c8dfcb52f12bc62d0405c14b5273fab253ae593852a23efc5a66b6bfc0f8
-
-BEGIN NOTICE SHA256: 6caa651183dd30c01d321ad676a7505ec533db132c8c0b081764621f77dfc6a0
-===============================================================================
-
-The Rust Programming Language
-https://github.com/rust-lang/rust/blob/b1277d04db0dc8009037e872a1be7cdc2bd74a43/LICENSE-MIT
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-===============================================================================
-
-The Rust Programming Language
-https://github.com/rust-lang/rust/blob/b1277d04db0dc8009037e872a1be7cdc2bd74a43/LICENSE-APACHE
-
-                              Apache License
-                        Version 2.0, January 2004
-                     http://www.apache.org/licenses/
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-   "License" shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
-
-   "Licensor" shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
-
-   "Legal Entity" shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   "control" means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
-
-   "You" (or "Your") shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
-
-   "Source" form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
-
-   "Object" form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
-
-   "Work" shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
-
-   "Derivative Works" shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
-
-   "Contribution" shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, "submitted"
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as "Not a Contribution."
-
-   "Contributor" shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
-
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
-
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
-
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
-
-   (d) If the Work includes a "NOTICE" text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
-
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-===============================================================================
-
-Fruity
-https://github.com/nvzqz/fruity/blob/320efcf715c2c5fbd2f3084f671f2be2e03a6f2b/LICENSE-MIT
-
-MIT License
-
-Copyright (c) 2020 Nikolai Vazquez
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-===============================================================================
-
-Fruity
-https://github.com/nvzqz/fruity/blob/320efcf715c2c5fbd2f3084f671f2be2e03a6f2b/LICENSE-APACHE
-
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      "License" shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      "Licensor" shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      "Legal Entity" shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      "control" means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      "You" (or "Your") shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      "Source" form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      "Object" form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      "Work" shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      "Derivative Works" shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      "Contribution" shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, "submitted"
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as "Not a Contribution."
-
-      "Contributor" shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a "NOTICE" text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an "AS IS" BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "[]"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright [yyyy] [name of copyright owner]
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-END NOTICE SHA256: 6caa651183dd30c01d321ad676a7505ec533db132c8c0b081764621f77dfc6a0
 
 BEGIN NOTICE SHA256: e2e245f2b566d0bfafb0f6a04c16b82d710c4e6e7d799e39bb4ef6e541b85b98
 Copyright (c) Jacob Pratt
@@ -20672,40 +19641,6 @@ BEGIN NOTICE SHA256: 7abd9b6960dcf7d4d0a48606a5b71bfe37d472db68d70637f3a58a56785
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 END NOTICE SHA256: 7abd9b6960dcf7d4d0a48606a5b71bfe37d472db68d70637f3a58a56785f1621
 
-BEGIN NOTICE SHA256: 7e5886959f67f8c75063a9d55cd3cb08c5a8cbea9a944fa1df2d4ae038f53721
-MIT License
-
-Copyright (c) 2019 Martin Algesten
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-END NOTICE SHA256: 7e5886959f67f8c75063a9d55cd3cb08c5a8cbea9a944fa1df2d4ae038f53721
-
-BEGIN NOTICE SHA256: 5b460f37be48ac4cf2181596181cc6cae432fc2caae05944873f380730829a4b
-Copyright 2022 Martin Algesten
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-END NOTICE SHA256: 5b460f37be48ac4cf2181596181cc6cae432fc2caae05944873f380730829a4b
-
 BEGIN NOTICE SHA256: c30152c94a6d75e021adbc52b3a52470366a46edb917e17deae3259251af244c
 Copyright Mozilla Foundation
 
@@ -20835,29 +19770,6 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 END NOTICE SHA256: adf157330f722fe7cfd5964a2a6974eff851b718228c6735724a11706e6f4dec
-
-BEGIN NOTICE SHA256: 91845db83551c877ebbb1118e0fb92e4e527290d23b995c55dcd438b3293943f
-Copyright © 2021 Caelan Sayler
-Copyright © 2024 Velopack Ltd.
-
-Permission is hereby granted,  free of charge,  to any person obtaining a
-copy of this software and associated documentation files (the "Software"),
-to deal in the Software without restriction, including without limitation
-the rights to  use, copy, modify, merge, publish, distribute, sublicense,
-and/or sell copies of the Software, and to permit persons to whom the
-Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-END NOTICE SHA256: 91845db83551c877ebbb1118e0fb92e4e527290d23b995c55dcd438b3293943f
 
 BEGIN NOTICE SHA256: b7e650f3fce5c53249d1cdc608b54df156a97edd636cf9d23498d0cfe7aec63e
 The MIT License (MIT)
@@ -21389,70 +20301,6 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 END NOTICE SHA256: 7f0f4f8802c102d35110806d1755b7681127575b644f64750810cc47fa78df5b
-
-BEGIN NOTICE SHA256: e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8
-# Community Data License Agreement - Permissive - Version 2.0
-
-This is the Community Data License Agreement - Permissive, Version
-2.0 (the "agreement"). Data Provider(s) and Data Recipient(s) agree
-as follows:
-
-## 1. Provision of the Data
-
-1.1. A Data Recipient may use, modify, and share the Data made
-available by Data Provider(s) under this agreement if that Data
-Recipient follows the terms of this agreement.
-
-1.2. This agreement does not impose any restriction on a Data
-Recipient's use, modification, or sharing of any portions of the
-Data that are in the public domain or that may be used, modified,
-or shared under any other legal exception or limitation.
-
-## 2. Conditions for Sharing Data
-
-2.1. A Data Recipient may share Data, with or without modifications, so
-long as the Data Recipient makes available the text of this agreement
-with the shared Data.
-
-## 3. No Restrictions on Results
-
-3.1. This agreement does not impose any restriction or obligations
-with respect to the use, modification, or sharing of Results.
-
-## 4. No Warranty; Limitation of Liability
-
-4.1. All Data Recipients receive the Data subject to the following
-terms:
-
-THE DATA IS PROVIDED ON AN "AS IS" BASIS, WITHOUT REPRESENTATIONS,
-WARRANTIES OR CONDITIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED
-INCLUDING, WITHOUT LIMITATION, ANY WARRANTIES OR CONDITIONS OF TITLE,
-NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
-
-NO DATA PROVIDER SHALL HAVE ANY LIABILITY FOR ANY DIRECT, INDIRECT,
-INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING
-WITHOUT LIMITATION LOST PROFITS), HOWEVER CAUSED AND ON ANY THEORY OF
-LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE DATA OR RESULTS,
-EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
-
-## 5. Definitions
-
-5.1. "Data" means the material received by a Data Recipient under
-this agreement.
-
-5.2. "Data Provider" means any person who is the source of Data
-provided under this agreement and in reliance on a Data Recipient's
-agreement to its terms.
-
-5.3. "Data Recipient" means any person who receives Data directly
-or indirectly from a Data Provider and agrees to the terms of this
-agreement.
-
-5.4. "Results" means any outcome obtained by computational analysis
-of Data, including for example machine learning models and models'
-insights.
-END NOTICE SHA256: e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8
 
 BEGIN NOTICE SHA256: 9e05d9ac94b39f32a4172436c510161b085a9468d0579a1808a23132665ad1ee
                               Apache License
@@ -22673,232 +21521,6 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 END NOTICE SHA256: 8c7516d4b27b1e495be5e38b612298b63de48d05f49cdac94f70f3cd70f8864b
-
-BEGIN NOTICE SHA256: e72111c52b7d96ebe25348dee19f0744f444d3c95ae6b1ecb6ccaecc5bce05ba
-(C) 2024 Trifecta Tech Foundation 
-
-This software is provided 'as-is', without any express or implied
-warranty. In no event will the authors be held liable for any damages
-arising from the use of this software.
-
-Permission is granted to anyone to use this software for any purpose,
-including commercial applications, and to alter it and redistribute it
-freely, subject to the following restrictions:
-
-1. The origin of this software must not be misrepresented; you must not
-   claim that you wrote the original software. If you use this software
-   in a product, an acknowledgment in the product documentation would be
-   appreciated but is not required.
-
-2. Altered source versions must be plainly marked as such, and must not be
-   misrepresented as being the original software.
-
-3. This notice may not be removed or altered from any source distribution.
-END NOTICE SHA256: e72111c52b7d96ebe25348dee19f0744f444d3c95ae6b1ecb6ccaecc5bce05ba
-
-BEGIN NOTICE SHA256: 018b1cb87efdf7a04c2fcc13d57ed63f62149113fb207b27ea13430d64f13513
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      "License" shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      "Licensor" shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      "Legal Entity" shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      "control" means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      "You" (or "Your") shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      "Source" form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      "Object" form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      "Work" shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      "Derivative Works" shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      "Contribution" shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, "submitted"
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as "Not a Contribution."
-
-      "Contributor" shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a "NOTICE" text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an "AS IS" BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "[]"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright 2011 Google Inc.
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-END NOTICE SHA256: 018b1cb87efdf7a04c2fcc13d57ed63f62149113fb207b27ea13430d64f13513
 
 BEGIN NOTICE SHA256: d30047bca3b516639339a3c279bb84c3483124fb5a9dafe3c75056a85090e745
 MIT License
